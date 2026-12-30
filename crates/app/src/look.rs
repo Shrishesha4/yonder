@@ -4,7 +4,7 @@ use crate::icons::{self, Icon, icon};
 use crate::state::{off, yonder};
 use crate::style::{Ui, ui};
 use crate::thumbs;
-use crate::widgets::{running, scrollbar};
+use crate::widgets::{Look, button, running, scrollbar};
 use gpui::{prelude::*, *};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -36,6 +36,8 @@ enum Shown {
     },
     Bytes(SharedString),
     Text(SharedString),
+    /// Only an administrator may read it.
+    Refused(SharedString),
 }
 
 pub struct Quick {
@@ -49,6 +51,8 @@ pub struct Quick {
     wanted: Option<(Location, u32)>,
     /// Code has the colours of this theme
     theme: Option<Rc<Theme>>,
+    /// Read with an administrator's rights, until something else is shown
+    as_admin: bool,
 }
 
 enum Made {
@@ -68,6 +72,7 @@ impl Quick {
             at: ScrollHandle::new(),
             wanted: None,
             theme: None,
+            as_admin: false,
         }
     }
 
@@ -97,15 +102,28 @@ impl Quick {
             return;
         }
         self.item = item;
+        self.as_admin = false;
+        self.load(false, cx);
+    }
+
+    fn show_as_admin(&mut self, cx: &mut Context<Self>) {
+        self.as_admin = true;
+        if let Some((place, _)) = &self.item {
+            crate::jobs::end_rights_later(place.source.with_root(true), cx);
+        }
         self.load(false, cx);
     }
 
     /// `again` is for new colours of the same file. Then what is shown stays where it is until they are there.
     fn load(&mut self, again: bool, cx: &mut Context<Self>) {
-        let Some((place, entry)) = self.item.clone() else {
+        let Some((mut place, entry)) = self.item.clone() else {
             self.clear(cx);
             return cx.notify();
         };
+        if self.as_admin {
+            place = place.with_root(true);
+        }
+        let path = place.path.clone();
         self.busy = true;
         let (hub, theme) = (yonder(cx).hub.clone(), ui(cx).theme.clone());
         self.theme = Some(theme.clone());
@@ -120,6 +138,9 @@ impl Quick {
                 this.clear(cx);
                 this.shown = Some(match made {
                     Ok(made) => shown(made),
+                    Err(e) if yonder_core::ops::helped_by_admin(&e, &path).is_some() => {
+                        Shown::Refused(yonder_core::fs::plain(&e, &path).into())
+                    }
                     Err(e) => Shown::Text(crate::folder::plain(&e).into()),
                 });
                 if !again {
@@ -199,7 +220,7 @@ impl Quick {
                         .gap_2()
                         .h(ui.row)
                         .px_4()
-                        .child(icon(*which, px(15.), if *which == Icon::folder { ui.folder } else { ui.muted }))
+                        .child(icon(*which, ui.px(15.), if *which == Icon::folder { ui.folder } else { ui.muted }))
                         .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                         .child(div().flex_none().text_color(ui.muted).child(detail.clone()))
                 });
@@ -232,6 +253,17 @@ impl Quick {
                 .text_color(ui.muted)
                 .child(hex.clone())
                 .into_any_element(),
+            Shown::Refused(text) => middle()
+                .flex_col()
+                .gap_3()
+                .text_color(ui.muted)
+                .child(icon(Icon::lock, ui.px(38.), ui.warning))
+                .child(text.clone())
+                .child(
+                    button("as-admin", "Show it as administrator", Look::Main, ui)
+                        .on_click(cx.listener(|this, _, _, cx| this.show_as_admin(cx))),
+                )
+                .into_any_element(),
             Shown::Text(text) => {
                 let which = self.item.as_ref().map_or(Icon::file, |(p, e)| icons::of_class(class(p, e)));
                 let _ = cx;
@@ -239,7 +271,7 @@ impl Quick {
                     .flex_col()
                     .gap_3()
                     .text_color(ui.muted)
-                    .child(icon(which, px(56.), ui.muted.opacity(0.7)))
+                    .child(icon(which, ui.px(56.), ui.muted.opacity(0.7)))
                     .child(text.clone())
                     .into_any_element()
             }
@@ -415,7 +447,7 @@ impl Render for Quick {
                 let class = class(place, entry);
                 (
                     place.path.file_name().map(text::show).unwrap_or_else(|| place.name()),
-                    Some(icon(icons::of_class(class), px(16.), ui.class(class))),
+                    Some(icon(icons::of_class(class), ui.px(16.), ui.class(class))),
                 )
             }
             None => ("Preview".into(), None),
@@ -430,7 +462,7 @@ impl Render for Quick {
                     .flex_none()
                     .items_center()
                     .gap_2()
-                    .h(px(38.))
+                    .h(ui.px(38.))
                     .px_3()
                     .border_b_1()
                     .border_color(ui.border)

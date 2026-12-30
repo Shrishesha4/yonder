@@ -40,12 +40,12 @@ pub fn head(which: Icon, title: impl Into<SharedString>, detail: impl Into<Share
         .flex_none()
         .items_center()
         .gap_2()
-        .h(px(44.))
+        .h(ui.px(44.))
         .pl_4()
         .pr_2()
         .border_b_1()
         .border_color(ui.border)
-        .child(icon(which, px(18.), ui.accent))
+        .child(icon(which, ui.px(18.), ui.accent))
         .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(title.into()))
         .child(
             div()
@@ -64,7 +64,7 @@ pub fn head(which: Icon, title: impl Into<SharedString>, detail: impl Into<Share
 
 /// The line at the bottom
 pub fn foot(ui: &Rc<Ui>) -> Div {
-    div().flex().flex_none().items_center().gap_2().min_h(px(46.)).px_4().py_2().border_t_1().border_color(ui.border)
+    div().flex().flex_none().items_center().gap_2().min_h(ui.px(46.)).px_4().py_2().border_t_1().border_color(ui.border)
 }
 
 /// Something with a short label in front of it
@@ -88,7 +88,7 @@ pub fn choice(id: impl Into<ElementId>, name: impl Into<SharedString>, on: bool,
         .flex()
         .flex_none()
         .items_center()
-        .h(px(24.))
+        .h(ui.px(24.))
         .px_2()
         .rounded(ui.inner())
         .bg(if on { ui.accent.opacity(0.2) } else { ui.muted.opacity(0.1) })

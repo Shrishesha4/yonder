@@ -223,7 +223,7 @@ impl Twins {
                 .gap_2()
                 .h(ui.row)
                 .px_2()
-                .child(icon(icons::of_class(class), px(15.), ui.class(class)))
+                .child(icon(icons::of_class(class), ui.px(15.), ui.class(class)))
                 .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(text::show(name)))
                 .child(div().flex_none().text_size(ui.small()).text_color(ui.muted).child(format!(
                     "{} times {}, {} too much",
@@ -249,11 +249,11 @@ impl Twins {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(16.))
+                    .size(ui.px(16.))
                     .rounded(px(4.))
                     .border_1()
                     .border_color(if going { ui.danger } else { ui.muted.opacity(0.5) })
-                    .when(going, |d| d.bg(ui.danger.opacity(0.18)).child(icon(Icon::trash, px(11.), ui.danger))),
+                    .when(going, |d| d.bg(ui.danger.opacity(0.18)).child(icon(Icon::trash, ui.px(11.), ui.danger))),
             )
             .child(
                 div()
@@ -268,7 +268,7 @@ impl Twins {
             .child(div().flex_none().text_size(ui.small()).text_color(ui.muted).child(clock.date(file.modified)))
             .child(
                 crate::widgets::tool(("show-twin", at), Icon::folder, false, ui)
-                    .size(px(20.))
+                    .size(ui.px(20.))
                     .aria_label("Show in its folder")
                     .tooltip(tip("Show in its folder"))
                     .on_click(move |_, window, cx| {
@@ -372,11 +372,11 @@ impl Render for Twins {
                     .when(!self.groups.is_empty(), |d| {
                         d.child(
                             button("mark", "Mark all but the oldest", Look::Plain, &ui)
-                                .h(px(24.))
+                                .h(ui.px(24.))
                                 .on_click(cx.listener(|this, _, _, cx| this.mark_all(cx))),
                         )
                         .child(
-                            button("unmark", "Mark none", Look::Plain, &ui).h(px(24.)).on_click(cx.listener(
+                            button("unmark", "Mark none", Look::Plain, &ui).h(ui.px(24.)).on_click(cx.listener(
                                 |this, _, _, cx| {
                                     this.gone.clear();
                                     cx.notify();

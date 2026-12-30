@@ -11,13 +11,13 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use yonder_core::config::{Files, Layout, View};
 use yonder_core::filter::{self, About, Filter};
-use yonder_core::fs::{Fs, Space};
+use yonder_core::fs::{Fs, Space, is_stopped};
 use yonder_core::git::{self, Mark, Status};
 use yonder_core::ops::Clash;
 use yonder_core::sort::{self, Sort, SortKey};
 use yonder_core::ssh::Lane;
 use yonder_core::tags::{Tag, Tags};
-use yonder_core::{Entry, Kind, Listing, Location, text, walk};
+use yonder_core::{Entry, Kind, Listing, Location, Source, text, walk};
 
 /// What went wrong with opening a folder.
 #[derive(Clone, Debug)]
@@ -25,6 +25,8 @@ pub struct Problem {
     pub text: String,
     /// An administrator might be let in.
     pub denied: bool,
+    /// macOS keeps Yonder out, and a switch in the system's settings would change that.
+    pub private: bool,
     pub lost: bool,
 }
 
@@ -166,12 +168,12 @@ impl Folder {
         let jobs = yonder(cx).jobs.clone();
         let done = cx.subscribe(&jobs, |this: &mut Self, _: Entity<Jobs>, event, cx| match event {
             JobEvent::Changed(places) => {
-                if places.contains(&this.place) {
+                if places.iter().any(|p| p.is_same_place(&this.place)) {
                     this.refresh(cx);
                 }
             }
             JobEvent::Arrived(items) => {
-                let here = items.iter().filter(|i| i.parent().as_ref() == Some(&this.place));
+                let here = items.iter().filter(|i| i.parent().is_some_and(|p| p.is_same_place(&this.place)));
                 let names: Vec<_> = here.filter_map(|i| i.path.file_name().map(OsStr::to_os_string)).collect();
                 if !names.is_empty() {
                     this.wanted = Some(names);
@@ -180,6 +182,12 @@ impl Folder {
         });
         let handle = cx.weak_entity();
         cx.global_mut::<Yonder>().open.push(handle);
+        cx.on_release(|this, cx| {
+            if this.place.source.is_root() {
+                crate::jobs::end_rights_later(this.place.source.clone(), cx);
+            }
+        })
+        .detach();
         let refresher = cx.spawn(async move |this, cx| {
             loop {
                 let seconds = cx.update(|cx| yonder(cx).settings.ssh.refresh_seconds);
@@ -313,10 +321,22 @@ impl Folder {
     }
 
     pub fn go_up(&mut self, cx: &mut Context<Self>) {
-        if let Some(parent) = self.place.parent() {
-            let name = self.place.path.file_name().map(OsStr::to_os_string);
+        // From where it is going, so that pressing twice goes up twice, however slow the server is.
+        let mut from = self.heading().clone();
+        if !from.path.has_root()
+            && let Some(fs) = yonder(cx).hub.open(&from.source)
+        {
+            from.path = fs.resolve(&from.path);
+        }
+        if let Some(parent) = from.parent() {
+            let name = from.path.file_name().map(OsStr::to_os_string);
             self.open(parent, Way::New, name.map(|n| vec![n]), cx);
         }
+    }
+
+    /// All the way up, to `/`
+    pub fn go_top(&mut self, cx: &mut Context<Self>) {
+        self.go(top(self.heading()), cx);
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -417,6 +437,9 @@ impl Folder {
         }
         let old = std::mem::replace(&mut self.place, place);
         let same = old == self.place;
+        if old.source.is_root() && old.source != self.place.source {
+            crate::jobs::end_rights_later(old.source.clone(), cx);
+        }
         match way {
             Way::New if !same => {
                 self.back.push(old.clone());
@@ -736,6 +759,11 @@ impl Folder {
         picked.map(|i| (self.location(i), self.listing.entries[i])).collect()
     }
 
+    /// What is selected, if it is only one thing
+    pub fn the_one(&self) -> Option<(Location, Entry)> {
+        (self.picked == 1).then(|| self.chosen().pop()).flatten()
+    }
+
     pub fn chosen_places(&self) -> Vec<Location> {
         self.chosen().into_iter().map(|(l, _)| l).collect()
     }
@@ -934,10 +962,11 @@ impl Folder {
         }
         let (from, to) = (self.place.join(&renaming.name), self.place.join(OsStr::new(&new)));
         self.wanted = Some(vec![new.clone().into()]);
-        let hub = yonder(cx).hub.clone();
         let (a, b) = (from.clone(), to.clone());
-        let work = off(move || hub.fs(&a.source, Lane::Browse)?.rename(&a.path, &b.path, false));
-        self.after(work, cx, move |_, cx| {
+        let what = format!("You don't have the rights to rename “{}”.", from.name());
+        let work = state::small_change(&from, Lane::Browse, what, move |fs| fs.rename(&a.path, &b.path, false), cx);
+        self.after(work, cx, move |_, source, cx| {
+            let (from, to) = (from.with_root(source.is_root()), to.with_root(source.is_root()));
             let jobs = yonder(cx).jobs.clone();
             let what = format!("Renamed to “{new}”");
             state::change_tags(|tags| tags.moved(&[(from.clone(), to.clone())]), cx);
@@ -948,24 +977,29 @@ impl Folder {
     /// Waits for a small piece of work, then refreshes, or says what went wrong.
     fn after(
         &mut self,
-        work: blocking::Task<std::io::Result<()>>,
+        work: Task<(std::io::Result<()>, Source)>,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, &Source, &mut Context<Self>) + 'static,
     ) {
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let (result, source) = work.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => then(this, cx),
-                    Err(e) => {
-                        this.wanted = None;
-                        toast(Tone::Bad, plain(&e), None, cx);
-                    }
+                    Ok(()) => then(this, &source, cx),
+                    Err(e) => this.didnt_work(&e, cx),
                 }
                 this.refresh(cx);
             });
         })
         .detach();
+    }
+
+    fn didnt_work(&mut self, e: &std::io::Error, cx: &mut Context<Self>) {
+        self.wanted = None;
+        // Whoever said no to doing it as administrator knows that it wasn't done.
+        if !is_stopped(e) {
+            toast(Tone::Bad, plain(e), None, cx);
+        }
     }
 
     /// Makes a folder or an empty file with a free name, and lets the person type the real one.
@@ -982,21 +1016,17 @@ impl Folder {
         }
         let place = self.place.join(&name);
         self.wanted = Some(vec![name.clone()]);
-        let hub = yonder(cx).hub.clone();
-        let made = place.clone();
-        let work = off(move || {
-            let fs = hub.fs(&place.source, Lane::Browse)?;
-            if dir { fs.make_dir(&place.path) } else { fs.writer(&place.path, 0o644)?.finish() }
-        });
+        let what = format!("You don't have the rights to make something new in “{}”.", self.place.name());
+        let path = place.path.clone();
+        let make = move |fs: &dyn Fs| if dir { fs.make_dir(&path) } else { fs.writer(&path, 0o644)?.finish() };
+        let work = state::small_change(&place, Lane::Browse, what, make, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let result = work.await;
+            let (result, source) = work.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Err(e) => {
-                    this.wanted = None;
-                    toast(Tone::Bad, plain(&e), None, cx);
-                }
+                Err(e) => this.didnt_work(&e, cx),
                 Ok(()) => {
                     let jobs = yonder(cx).jobs.clone();
+                    let made = place.with_root(source.is_root());
                     let what = format!("Made {}", made.name());
                     jobs.update(cx, |jobs, _| jobs.undo.push(crate::jobs::Undo::Remove { items: vec![made], what }));
                     // The name can be changed as soon as the new thing is in the list.
@@ -1128,10 +1158,14 @@ fn sorted(listing: &Listing, by: Sort, sizes: &[Option<u64>]) -> Vec<u32> {
 }
 
 fn load(hub: &yonder_core::ssh::Hub, place: &Location, by: Sort, sizes: &[Option<u64>]) -> Result<Loaded, Problem> {
-    let problem = |e: std::io::Error, fs: Option<&Arc<dyn Fs>>| Problem {
-        denied: e.kind() == std::io::ErrorKind::PermissionDenied,
-        lost: fs.is_some_and(|f| f.lost().is_some()),
-        text: plain(&e),
+    let problem = |e: std::io::Error, fs: Option<&Arc<dyn Fs>>| {
+        let private = cfg!(target_os = "macos") && e.raw_os_error() == Some(1);
+        Problem {
+            denied: e.kind() == std::io::ErrorKind::PermissionDenied && !private,
+            private,
+            lost: fs.is_some_and(|f| f.lost().is_some()),
+            text: plain(&e),
+        }
     };
     let fs = hub.fs(&place.source, Lane::Browse).map_err(|e| problem(e, None))?;
     let mut path = fs.resolve(&place.path);
@@ -1155,21 +1189,16 @@ fn load(hub: &yonder_core::ssh::Hub, place: &Location, by: Sort, sizes: &[Option
     Ok(Loaded { place: Location::new(place.source.clone(), path), listing: Arc::new(listing), sorted, space, fs, file })
 }
 
+/// The top of the disk or server that `place` is on
+pub fn top(place: &Location) -> Location {
+    let top = place.way().swap_remove(0);
+    // Where `~` leads isn't known yet, but every server has a `/`.
+    if top.path.has_root() { top } else { Location::new(top.source, "/") }
+}
+
 /// An error in words, without the number.
 pub fn plain(e: &std::io::Error) -> String {
-    use std::io::ErrorKind::*;
-    match e.kind() {
-        PermissionDenied if e.raw_os_error() == Some(1) && cfg!(target_os = "macos") => {
-            "macOS doesn't let Yonder in here. You can allow it in System Settings, under Privacy & Security, Full Disk Access.".into()
-        }
-        PermissionDenied if e.raw_os_error().is_some() => "You don't have permission to do that".into(),
-        NotFound if e.raw_os_error().is_some() => "That isn't there (any more)".into(),
-        AlreadyExists if e.raw_os_error().is_some() => "Something with that name is already there".into(),
-        _ => {
-            let text = e.to_string();
-            text.split(" (os error").next().unwrap_or(&text).to_string()
-        }
-    }
+    yonder_core::fs::plain(e, &yonder_core::config::home())
 }
 
 /// For the question whether to replace something.

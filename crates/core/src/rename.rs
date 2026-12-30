@@ -209,7 +209,8 @@ pub fn apply(fs: &dyn Fs, dir: &Path, pairs: &[(OsString, OsString)], progress: 
             *progress.current.lock() = to.file_name().unwrap_or_default().to_string_lossy().into_owned();
             fs.rename(&from, &to, false).map_err(|e| {
                 let name = to.file_name().unwrap_or_default().to_string_lossy();
-                io::Error::new(e.kind(), format!("{name}: {e}"))
+                let text = format!("{name}: {}", crate::fs::plain(&e, &to));
+                crate::fs::reworded(e, text)
             })?;
             done.push((from, to));
             progress.files.fetch_add(1, Relaxed);
@@ -222,7 +223,8 @@ pub fn apply(fs: &dyn Fs, dir: &Path, pairs: &[(OsString, OsString)], progress: 
     if stuck == 0 {
         return Err(e);
     }
-    Err(io::Error::new(e.kind(), format!("{e}. {stuck} files couldn't get their old names back.")))
+    let text = format!("{e}. {stuck} files couldn't get their old names back.");
+    Err(io::Error::new(e.kind(), text))
 }
 
 /// Names in the folder that aren't about to change

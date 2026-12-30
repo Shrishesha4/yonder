@@ -680,16 +680,24 @@ fn system_trash(path: &Path) -> io::Result<Option<PathBuf>> {
     objc2::rc::autoreleasepool(|_| {
         let url = NSURL::from_file_path(path).ok_or(io::ErrorKind::InvalidInput)?;
         let mut went: Option<Retained<NSURL>> = None;
-        NSFileManager::defaultManager()
-            .trashItemAtURL_resultingItemURL_error(&url, Some(&mut went))
-            .map_err(|e| io::Error::other(e.localizedDescription().to_string()))?;
+        NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, Some(&mut went)).map_err(|e| {
+            match e.code() {
+                // NSFileReadNoPermissionError and NSFileWriteNoPermissionError
+                257 | 513 => io::Error::from_raw_os_error(libc::EACCES),
+                _ => io::Error::other(e.localizedDescription().to_string()),
+            }
+        })?;
         Ok(went.and_then(|u| u.to_file_path()))
     })
 }
 
 #[cfg(not(target_os = "macos"))]
 fn system_trash(path: &Path) -> io::Result<Option<PathBuf>> {
-    trash::delete(path).map_err(io::Error::other)?;
+    trash::delete(path).map_err(|e| match e {
+        #[cfg(unix)]
+        trash::Error::FileSystem { source, .. } => source,
+        e => io::Error::other(e),
+    })?;
     Ok(None)
 }
 

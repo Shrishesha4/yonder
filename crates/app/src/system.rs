@@ -2,7 +2,7 @@
 
 use crate::folder::plain;
 use crate::jobs;
-use crate::state::{Clip, Tone, Yonder, change_places, off, rewatch, toast, toast_with, yonder};
+use crate::state::{Clip, Tone, Yonder, change_places, off, rewatch, small_change, toast, toast_with, yonder};
 use gpui::*;
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -196,12 +196,14 @@ pub fn copies_changed(dirs: &HashSet<PathBuf>, cx: &mut App) {
 
 /// Puts a changed copy back on its server. Unless `force`d, only if nobody changed the original in the meantime.
 pub fn send_back(place: Location, force: bool, cx: &mut App) {
-    let hub = yonder(cx).hub.clone();
     let Some(edit) = yonder(cx).edits.0.iter().find(|e| e.place == place) else { return };
     let (copy, seen) = (edit.copy.clone(), (!force).then_some(edit.seen));
     let was = stamp(&copy);
     let at = place.clone();
-    let work = off(move || {
+    let what = format!("You don't have the rights to save “{}” on {}.", place.name(), place.source.label());
+    let stamp_of = copy.clone();
+    let quiet = off(move || {
+        let copy = stamp_of;
         // Editors write in several steps. Wait until the file has been quiet for a moment.
         let mut last = stamp(&copy);
         for _ in 0..20 {
@@ -212,11 +214,14 @@ pub fn send_back(place: Location, force: bool, cx: &mut App) {
             }
             last = now;
         }
-        let fs = hub.fs(&at.source, Lane::Transfer)?;
-        save_back(&copy, &*fs, &at.path, seen.as_ref()).map(|r| (r, last))
+        last
     });
     cx.spawn(async move |cx| {
-        let result = work.await;
+        let last = quiet.await;
+        let path = at.path.clone();
+        let save = move |fs: &dyn yonder_core::Fs| save_back(&copy, fs, &path, seen.as_ref()).map(|r| (r, last));
+        let work = cx.update(|cx| small_change(&at, Lane::Transfer, what, save, cx));
+        let (result, _) = work.await;
         cx.update(|cx| {
             let edits = &mut cx.global_mut::<Yonder>().edits.0;
             let Some(edit) = edits.iter_mut().find(|e| e.place == place) else { return };
@@ -248,7 +253,10 @@ pub fn send_back(place: Location, force: bool, cx: &mut App) {
                 Err(e) => {
                     edit.was = was;
                     let action: Box<dyn Action> = Box::new(ReplaceOriginal(place.to_string().into()));
-                    let detail = format!("{} Your copy is safe.", plain(&e));
+                    let detail = match yonder_core::fs::is_stopped(&e) {
+                        true => "Your copy is safe.".to_string(),
+                        false => format!("{}. Your copy is safe.", plain(&e).trim_end_matches('.')),
+                    };
                     toast_with(
                         Tone::Bad,
                         format!("{name} was not saved on the server"),
@@ -267,6 +275,11 @@ pub fn send_back(place: Location, force: bool, cx: &mut App) {
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = yonder, no_json)]
 pub struct ReplaceOriginal(pub SharedString);
+
+/// The switch that lets Yonder into all folders of this Mac
+pub fn open_access_settings(cx: &mut App) {
+    cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles");
+}
 
 fn open_path(path: &Path, edit: bool, cx: &mut App) {
     let editor = yonder(cx).settings.apps.editor.clone().filter(|_| edit);

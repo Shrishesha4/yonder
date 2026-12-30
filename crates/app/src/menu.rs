@@ -145,7 +145,7 @@ impl Render for Menu {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(24.))
+                            .size(ui.px(24.))
                             .rounded_full()
                             .hover(|d| d.bg(ui.hover))
                             .tooltip(tip(colour.label()))
@@ -158,10 +158,10 @@ impl Render for Menu {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(14.))
+                                    .size(ui.px(14.))
                                     .rounded_full()
                                     .bg(ui.tag(colour))
-                                    .when(on, |d| d.child(icon(Icon::check, px(11.), white()))),
+                                    .when(on, |d| d.child(icon(Icon::check, ui.px(11.), white()))),
                             )
                     });
                     div().flex().px_2().py(px(2.)).gap(px(2.)).children(dots).into_any_element()
@@ -176,8 +176,8 @@ impl Render for Menu {
                         .aria_label(name.clone())
                         .flex()
                         .items_center()
-                        .gap(px(9.))
-                        .h(px(27.))
+                        .gap(ui.px(9.))
+                        .h(ui.px(27.))
                         .px_2()
                         .mx_1()
                         .rounded(ui.inner())
@@ -192,7 +192,7 @@ impl Render for Menu {
                         .on_click(cx.listener(move |this, _, window, cx| this.choose(at, window, cx)))
                         .child(icon(
                             if *on { Icon::check } else { *which },
-                            px(15.),
+                            ui.px(15.),
                             if let Some(tint) = tint {
                                 *tint
                             } else if *danger {
@@ -215,7 +215,7 @@ impl Render for Menu {
             .track_focus(&self.focus)
             .key_context("Menu")
             .role(Role::Menu)
-            .min_w(px(210.))
+            .min_w(ui.px(210.))
             .py_1()
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 cx.stop_propagation();
@@ -313,6 +313,26 @@ pub fn for_files(folder: &Folder, at: Point<Pixels>, window: &mut Window, cx: &m
         items.push(Item::Line);
     }
     items.push(Item::command("delete", Icon::trash).danger());
+    open(at, items, window, cx);
+}
+
+/// For a folder in the path bar
+pub fn for_place(place: &Location, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let split = Shell::of(window).is_some_and(|s| s.read(cx).panes.len() > 1);
+    let run = |name: &'static str, which: Icon, run: fn(&Location, &mut Window, &mut App)| {
+        let place = place.clone();
+        Item::run(name, which, move |window, cx| run(&place, window, cx))
+    };
+    let mut items = vec![run("Open in a new tab", Icon::plus, |p, window, cx| Shell::go(p.clone(), true, window, cx))];
+    if split {
+        items.push(run("Open in the other half", Icon::move_to, |p, window, cx| {
+            Shell::go_beside(p.clone(), window, cx)
+        }));
+    }
+    items.push(run("Copy its path", Icon::link, |p, _, cx| system::copy_paths(std::slice::from_ref(p), cx)));
+    if !place.source.is_storage() {
+        items.push(run("Open a terminal", Icon::terminal, |p, _, cx| system::terminal(p, cx)));
+    }
     open(at, items, window, cx);
 }
 

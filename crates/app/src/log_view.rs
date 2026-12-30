@@ -228,7 +228,7 @@ impl Render for LogView {
             .gap_1p5()
             .text_size(ui.small())
             .text_color(ui.muted)
-            .child(div().size(px(7.)).rounded_full().bg(color))
+            .child(div().size(ui.px(7.)).rounded_full().bg(color))
             .child(state);
         let tools = div()
             .flex()
@@ -240,7 +240,7 @@ impl Render for LogView {
             .child(
                 field(&ui, self.filter.focus_handle(cx).is_focused(window))
                     .flex_1()
-                    .child(icon(Icon::filter, px(14.), ui.muted))
+                    .child(icon(Icon::filter, ui.px(14.), ui.muted))
                     .child(self.filter.clone()),
             )
             .child(segments(
@@ -356,8 +356,8 @@ impl Render for LogView {
 fn list_bar(id: &'static str, state: &ListState, ui: &Rc<crate::style::Ui>) -> impl IntoElement + use<> {
     let (hidden, bounds) = (state.max_offset_for_scrollbar().y, state.viewport_bounds());
     let height = bounds.size.height;
-    let needed = hidden > px(1.) && height > px(40.);
-    let long = if needed { (height * (height / (height + hidden))).max(px(28.)) } else { px(0.) };
+    let needed = hidden > px(1.) && height > ui.px(40.);
+    let long = if needed { (height * (height / (height + hidden))).max(ui.px(28.)) } else { px(0.) };
     let at = -state.scroll_px_offset_for_scrollbar().y;
     let top = if needed { (height - long) * (at / hidden).clamp(0.0, 1.0) } else { px(0.) };
     let color = ui.muted;
@@ -371,7 +371,7 @@ fn list_bar(id: &'static str, state: &ListState, ui: &Rc<crate::style::Ui>) -> i
         })
     };
     let drag = go.clone();
-    div().id(id).absolute().top_0().right_0().h_full().w(px(11.)).when(needed, |d| {
+    div().id(id).absolute().top_0().right_0().h_full().w(ui.px(11.)).when(needed, |d| {
         d.occlude()
             .on_mouse_down(MouseButton::Left, move |e, window, cx| {
                 cx.stop_propagation();
@@ -379,6 +379,6 @@ fn list_bar(id: &'static str, state: &ListState, ui: &Rc<crate::style::Ui>) -> i
             })
             .on_drag(Held, |_, _, _, cx| cx.new(|_| Empty))
             .on_drag_move::<Held>(move |e, window, _| drag(e.event.position.y, window))
-            .child(div().absolute().top(top).right(px(2.)).w(px(6.)).h(long).rounded_full().bg(color.opacity(0.4)))
+            .child(div().absolute().top(top).right(px(2.)).w(ui.px(6.)).h(long).rounded_full().bg(color.opacity(0.4)))
     })
 }

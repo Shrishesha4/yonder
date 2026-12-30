@@ -151,7 +151,7 @@ impl Names {
             .h(ui.row)
             .px_2()
             .child(div().flex_1().min_w_0().truncate().text_ellipsis_middle().text_color(ui.muted).child(old))
-            .child(icon(Icon::right, px(11.), ui.muted.opacity(if same { 0.3 } else { 0.9 })))
+            .child(icon(Icon::right, ui.px(11.), ui.muted.opacity(if same { 0.3 } else { 0.9 })))
             .child(
                 div()
                     .flex_1()
@@ -183,7 +183,7 @@ impl Render for Names {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = ui(cx);
         let input = |input: &Entity<Input>| {
-            field(&ui, input.focus_handle(cx).is_focused(window)).h(px(30.)).child(input.clone())
+            field(&ui, input.focus_handle(cx).is_focused(window)).h(ui.px(30.)).child(input.clone())
         };
         let flips = [
             ("case", "Aa", "Tell large and small letters apart", self.rules.case),
@@ -301,7 +301,7 @@ impl Render for Names {
                             .child(labelled("New name", W, input(&self.pattern), &ui).flex_1())
                             .children(parts)
                             .child(div().text_color(ui.muted).child("Count from"))
-                            .child(input(&self.first).w(px(70.))),
+                            .child(input(&self.first).w(ui.px(70.))),
                     )
                     .child(labelled("Letters", W, div().flex().child(letters), &ui)),
             )

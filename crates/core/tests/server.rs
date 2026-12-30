@@ -200,6 +200,40 @@ fn as_administrator() {
     assert_eq!(docker("stat -c '%U %G %a' /opt/theirs; cat /opt/theirs"), "bob ada 640\nshort");
     assert!(matches!(save_back(&copy, &*fs, theirs, Some(&seen)).unwrap(), SavedBack::Changed(_)));
 
+    // What the usual user may not do is finished as administrator, and only that.
+    let (two, asked) = hub(&[Some("right password")]);
+    docker(
+        "mkdir -p /home/ada/mix/shut && echo old > /home/ada/mix/shut/old && chown -R ada: /home/ada/mix && chown -R root: /home/ada/mix/shut",
+    );
+    std::fs::create_dir_all(here.path.join("mix/shut")).unwrap();
+    std::fs::write(here.path.join("mix/open"), "open").unwrap();
+    std::fs::write(here.path.join("mix/shut/new"), "new").unwrap();
+    let copy = Task::new(Action::Copy, vec![here.join(OsStr::new("mix"))], Some(far("box", "/home/ada")));
+    let progress = Progress::default();
+    let out = run(&two, &copy, &progress, &|_| Some((Choice::Replace, false)));
+    assert_eq!(out.refused.iter().collect::<Vec<_>>(), [&Source::ssh("box")], "{:?}", out.problems);
+    let more = copy.as_admin(&out, &progress).unwrap();
+    assert!(more.items[0].source == Source::LOCAL && more.into.as_ref().unwrap().source == root("box"));
+    let out = run(&two, &more, &Progress::default(), &|_| panic!("asked again"));
+    assert!(out.problems.is_empty() && out.done.len() == 1 && asked.lock().len() == 1, "{:?}", out.problems);
+    let owners = docker("cd /home/ada/mix && stat -c '%n %U' open shut/new shut/old");
+    assert_eq!(owners, "open ada\nshut/new root\nshut/old root\n", "what had arrived isn't copied again");
+    // Moved away from there: the copy is complete, but the original can't be removed.
+    let away = Task::new(Action::Move, vec![far("box", "/home/ada/mix/shut/old")], Some(here.clone()));
+    let progress = Progress::default();
+    let out = run(&two, &away, &progress, &|_| panic!("asked"));
+    assert!(out.done.is_empty() && here.path.join("old").exists());
+    let out = run(&two, &away.as_admin(&out, &progress).unwrap(), &Progress::default(), &|_| panic!("asked"));
+    assert!(out.problems.is_empty() && out.done.len() == 1, "{:?}", out.problems);
+    assert_eq!(docker("ls /home/ada/mix/shut"), "new\n");
+    // Who can't sign in for it gets a plain answer, and no copy that waits to go on.
+    let (no, _) = hub(&[None]);
+    let shadow = Task::new(Action::Copy, vec![far("box", "/etc/shadow")], Some(here.clone()));
+    let progress = Progress::default();
+    let out = run(&no, &shadow, &progress, &|_| panic!("asked"));
+    let out = run(&no, &shadow.as_admin(&out, &progress).unwrap(), &Progress::default(), &|_| panic!("asked"));
+    assert!(out.unfinished.is_none() && out.problems[0].1.contains("cancelled"), "{:?}", out.problems);
+
     let (without, asked) = hub(&[]);
     assert!(without.fs(&root("bob"), Lane::Browse).unwrap().list(Path::new("/root")).is_ok());
     assert!(asked.lock().is_empty(), "no password is needed there, so none is asked for");

@@ -149,7 +149,7 @@ impl Render for Welcome {
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .size(px(20.))
+                        .size(ui.px(20.))
                         .rounded_full()
                         .bg(ui.accent.opacity(0.18))
                         .text_size(ui.small())
@@ -173,7 +173,7 @@ impl Render for Welcome {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(icon(Icon::check, px(17.), ui.success))
+                        .child(icon(Icon::check, ui.px(17.), ui.success))
                         .child("Yonder may see all your files."),
                 ),
                 _ => d
@@ -193,7 +193,7 @@ impl Render for Welcome {
             .aria_label("Access and new versions")
             .flex()
             .flex_col()
-            .w(px(540.))
+            .w(ui.px(540.))
             .on_action(cx.listener(|_, _: &Cancel, window, cx| sheet::close(window, cx)))
             .child(sheet::head(Icon::shield, if mac { "Welcome to Yonder" } else { "New versions" }, "", &ui))
             .child(
@@ -228,11 +228,10 @@ impl Render for Welcome {
                             .on_click(|_, window, cx| sheet::close(window, cx)),
                     )
                     .when(mac && self.access != Some(true), |d| {
-                        d.child(button("open-settings", "Open System Settings", Look::Main, &ui).on_click(
-                            |_, _, cx| {
-                                cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
-                            },
-                        ))
+                        d.child(
+                            button("open-settings", "Open System Settings", Look::Main, &ui)
+                                .on_click(|_, _, cx| crate::system::open_access_settings(cx)),
+                        )
                     }),
             )
     }

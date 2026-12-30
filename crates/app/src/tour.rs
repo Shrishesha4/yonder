@@ -11,8 +11,8 @@ use crate::state::{self, Tone, toast, yonder};
 use crate::twins::Twins;
 use crate::{icons, prefs::Section};
 use gpui::{
-    AnyWindowHandle, App, AppContext, Context, Entity, FileDropEvent, Modifiers, MouseButton, Pixels, Point, Window,
-    WindowHandle, point, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FileDropEvent, Modifiers, MouseButton, Pixels, Point,
+    Window, WindowHandle, point, px, size,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -88,6 +88,59 @@ impl Tour {
         self.picture(picture);
         self.cx.simulate_mouse_up(window, to, MouseButton::Left, none);
         self.wait(50);
+    }
+
+    fn click(&mut self, at: Point<Pixels>) {
+        let window = self.any();
+        self.cx.simulate_mouse_move(window, at, None, Modifiers::default());
+        self.cx.simulate_click(window, at, Modifiers::default());
+        self.wait(50);
+    }
+
+    /// Where something is drawn right now
+    fn at(&mut self, name: &str) -> Option<Bounds<Pixels>> {
+        crate::widgets::SEEN.with_borrow_mut(|seen| seen.clear());
+        for _ in 0..3 {
+            self.wait(20);
+            self.with(|_, window, cx| {
+                window.refresh();
+                window.defer(cx, |window, cx| window.draw(cx).clear(cx));
+            });
+        }
+        crate::widgets::SEEN.with_borrow(|seen| seen.get(name).copied())
+    }
+
+    /// Nothing above the files lies on top of something else, and the path can be read.
+    fn check_tools(&mut self, when: &str) {
+        // The sidebar may still be on its way.
+        let mut settled = false;
+        for _ in 0..40 {
+            self.at("steps");
+            let same = self.with(|s, _, cx| s.panes.iter().all(|p| p.read(cx).is_settled()));
+            if same && settled {
+                break;
+            }
+            settled = same;
+        }
+        let room = f32::from(self.at("steps").expect("the steps").size.width);
+        self.check(&format!("{when}, there is room for the path ({room})"), room >= 40.);
+        let row = ["path", "filter", "more"].map(|name| self.at(name).unwrap_or_else(|| panic!("{name} is there")));
+        self.check(&format!("{when}, it isn't drawn again and again"), settled);
+        self.check(&format!("{when}, nothing covers the path"), row[0].right() <= row[1].left());
+        self.check(&format!("{when}, nothing covers the filter"), row[1].right() <= row[2].left());
+        let bar = self.at("path-bar").expect("the path bar");
+        let top = self.at("way-0").expect("its first step");
+        self.check(
+            &format!("{when}, the way to the top is in sight"),
+            top.left() >= bar.left() && top.right() < bar.right(),
+        );
+        self.check(&format!("{when}, the buttons stay in their half"), row[2].right() <= bar.right());
+        for chip in ["end-admin", "host", "read-only", "branch"] {
+            if let Some(chip) = self.at(chip) {
+                let inside = chip.left() >= row[0].left() && chip.right() <= row[0].right();
+                self.check(&format!("{when}, {chip:?} stays in the field"), inside);
+            }
+        }
     }
 
     fn drop_from_outside(&mut self, paths: gpui::ExternalPaths, at: Point<Pixels>) {
@@ -331,6 +384,50 @@ fn moving(t: &mut Tour, home: &Path) {
         t.keys("escape");
         t.see("escape selects only one", &|s, cx| chosen(s, cx).len() <= 1);
     });
+    t.part("too few rights", |t| {
+        let shut = home.join("Documents/shut");
+        fs::create_dir_all(&shut).expect("makes a folder");
+        fs::write(shut.join("keep.txt"), "stays").expect("writes");
+        let close = |mode| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shut, fs::Permissions::from_mode(mode)).expect("changes the rights");
+        };
+        close(0o555);
+        t.go(&project);
+        t.keys("r e a cmd-c");
+        t.go(&shut);
+        t.keys("cmd-v");
+        t.see("a copy that is refused asks for more rights", &|s, _| s.dialogs.len() == 1);
+        t.picture("needs-admin");
+        let toasts = t.cx.update(|cx| yonder(cx).toasts.len());
+        t.keys("escape");
+        t.see("the answer can be no", &|s, cx| {
+            s.dialogs.is_empty() && yonder(cx).jobs.read(cx).list.last().is_some_and(|j| !j.is_running())
+        });
+        let same = t.cx.update(|cx| yonder(cx).toasts.len()) <= toasts;
+        t.check("and then nobody complains about it", same);
+        t.keys("cmd-j");
+        t.see("the list keeps the offer", &|s, cx| {
+            s.transfers && yonder(cx).jobs.read(cx).list.last().is_some_and(|j| j.refused.is_some())
+        });
+        t.picture("needs-admin-later");
+        t.keys("cmd-j");
+        t.keys("cmd-shift-n");
+        t.see("so does a new folder", &|s, _| s.dialogs.len() == 1);
+        t.keys("escape");
+        t.keys("home f2 x enter");
+        t.see("and a new name", &|s, _| s.dialogs.len() == 1);
+        t.keys("escape");
+        t.keys("home cmd-backspace");
+        t.see("and what is meant for the trash", &|s, _| s.dialogs.len() == 1);
+        t.picture("needs-admin-trash");
+        t.keys("escape");
+        t.check("nothing was changed", fs::read_to_string(shut.join("keep.txt")).is_ok_and(|t| t == "stays"));
+        t.check("nothing was added", fs::read_dir(&shut).expect("reads").count() == 1);
+        close(0o755);
+        t.go(home.join("Documents"));
+        fs::remove_dir_all(&shut).expect("removes it");
+    });
     t.part("tabs", |t| {
         let before = t.with(|s, _, cx| s.pane().read(cx).tabs.len());
         t.keys("cmd-t");
@@ -361,6 +458,50 @@ fn moving(t: &mut Tour, home: &Path) {
         t.wait(200);
         t.picture("missing-folder");
         t.keys("cmd-[");
+    });
+    t.part("the whole way up", |t| {
+        let top = |s: &Shell, cx: &App| s.folder(cx).read(cx).place().path == Path::new("/");
+        t.go(&project);
+        t.keys("cmd-l");
+        t.write("/");
+        t.keys("enter");
+        t.see("a typed / is the top of the disk", &top);
+        t.check_tools("at the top");
+        t.go(home);
+        t.keys("cmd-up");
+        let above = home.parent().expect("a folder above").to_path_buf();
+        t.see("home isn't the end", &|s, cx| s.folder(cx).read(cx).place().path == above);
+        t.go(&project);
+        t.keys("home down");
+        t.picture("path-bar");
+        let first = t.at("way-0").expect("the first step of the path bar");
+        t.click(first.center());
+        t.see("the path bar leads to the top", &top);
+        t.keys("cmd-[");
+        t.see("and back", &|s, cx| s.folder(cx).read(cx).place().path == project);
+        t.keys("cmd-alt-up");
+        t.see("keys do too", &top);
+        t.go(&project);
+        t.cx.update(|cx| state::change_settings(|s| s.look.path_bar = false, cx));
+        let gone = t.at("path-bar").is_none();
+        t.check("it can be hidden", gone);
+        t.cx.update(|cx| state::change_settings(|s| s.look.path_bar = true, cx));
+    });
+    t.part("narrow halves", |t| {
+        t.go(&project);
+        t.keys("cmd-\\");
+        for (sidebar, name) in [(212., "narrow"), (320., "narrower"), (420., "narrowest")] {
+            t.cx.update(|cx| state::change_state(|s| s.sidebar = Some(sidebar), cx));
+            t.wait(300);
+            t.check_tools(name);
+            t.keys("cmd-f");
+            t.write("a");
+            t.check_tools(&format!("{name} with a filter"));
+            t.picture(name);
+            t.keys("escape escape");
+        }
+        t.keys("cmd-\\");
+        t.cx.update(|cx| state::change_state(|s| s.sidebar = None, cx));
     });
     t.part("find", |t| {
         t.go(home.join("Projects"));
@@ -567,6 +708,38 @@ fn settings(t: &mut Tour, _: &Path) {
         }
         t.keys("escape");
         t.see("escape closes the settings", &|s, _| s.prefs.is_none());
+    });
+    t.part("sliders", |t| {
+        t.with(|shell, window, cx| shell.open_prefs(Section::Look, window, cx));
+        t.wait(500);
+        let look = |t: &mut Tour| t.cx.update(|cx| yonder(cx).settings.look.clone());
+        let before = look(t);
+        let slider = t.at("font-size").expect("the slider for the size of the text");
+        let part =
+            |b: Bounds<Pixels>, part: f32| point(b.left() + px(7.) + (b.size.width - px(14.)) * part, b.center().y);
+        t.drag(part(slider, 3. / 14.), part(slider, 1.), "slider-held");
+        let after = look(t);
+        t.check(&format!("the text is as large as it gets ({})", after.font_size), after.font_size == 24.);
+        t.check(&format!("and the corners stay as they were ({})", after.radius), after.radius == before.radius);
+        t.picture("text-largest-settings");
+        t.cx.update(|cx| state::change_settings(|s| s.look.font_size = 13., cx));
+        let slider = t.at("radius").expect("the slider for the corners");
+        t.drag(part(slider, 7. / 16.), part(slider, 0.), "slider-corners");
+        let after = look(t);
+        t.check(&format!("square corners ({})", after.radius), after.radius == 0. && after.font_size == 13.);
+        t.keys("escape");
+        t.cx.update(|cx| state::change_settings(|s| s.look.font_size = 24., cx));
+        t.go(config::home().join("Projects/lighthouse"));
+        t.keys("home down");
+        t.check_tools("with the largest text");
+        t.picture("text-largest");
+        t.keys("cmd-l");
+        t.picture("text-largest-go-to");
+        t.keys("escape");
+        t.cx.update(|cx| state::change_settings(|s| (s.look.font_size, s.look.radius) = (10., 16.), cx));
+        t.check_tools("with the smallest text");
+        t.picture("text-smallest");
+        t.cx.update(|cx| state::change_settings(|s| s.look = before, cx));
     });
     t.part("themes", |t| {
         let themes = t.cx.update(|cx| {
@@ -1013,6 +1186,21 @@ fn places(t: &mut Tour, home: &Path) {
         });
         t.keys("escape");
     });
+    t.part("rights in a container", |t| {
+        let Some(user) = env("YONDER_TEST_USER") else { return t.check("a container with a usual user", false) };
+        let user = Source::docker(&user);
+        t.go(home.join("Projects"));
+        t.keys("home cmd-c");
+        show(t, Location::new(user.clone(), "/"));
+        t.keys("cmd-v");
+        t.see("copying to its top needs more rights", &|s, _| s.dialogs.len() == 1);
+        t.picture("container-needs-admin");
+        t.keys("enter");
+        t.see("and is done as root", &|s, cx| names(s, cx).contains(&"lighthouse".into()));
+        t.keys("cmd-j");
+        t.picture("container-did-as-admin");
+        t.keys("cmd-j");
+    });
     t.part("a container's log", |t| {
         let docker = yonder_core::programs::docker().expect("Docker is here");
         let say = |text: &str| {
@@ -1206,6 +1394,82 @@ fn servers(t: &mut Tour, home: &Path) {
         t.picture("server-root");
         t.keys("cmd-shift-. ctrl-cmd-a");
     });
+    t.part("rights on a server", |t| {
+        let asked = |s: &Shell, _: &App| s.dialogs.len() == 1;
+        let quiet =
+            |s: &Shell, cx: &App| s.dialogs.is_empty() && yonder(cx).jobs.read(cx).list.iter().all(|j| !j.is_running());
+        t.go(home.join("Projects"));
+        t.keys("l i g cmd-c");
+        show(t, "bob", "/opt");
+        t.see("a folder of root's", &at("bob", "/opt"));
+        t.keys("cmd-v");
+        t.see("copying there needs more rights", &asked);
+        t.picture("server-needs-admin");
+        t.keys("enter");
+        t.see("with a yes it is done", &|s, cx| names(s, cx).contains(&"lighthouse".into()));
+        t.see("and nothing more is asked", &quiet);
+        t.see("still as the usual user here", &|s, cx| !s.folder(cx).read(cx).place().source.is_root());
+        t.picture("server-did-as-admin");
+        t.keys("cmd-shift-n");
+        t.see("a new folder needs them too", &asked);
+        t.keys("enter");
+        t.see("and is made", &|s, cx| s.folder(cx).read(cx).renaming.is_some());
+        t.write("lamps");
+        t.keys("enter");
+        t.see("its name asks again", &asked);
+        t.keys("enter");
+        t.see("and is changed", &|s, cx| names(s, cx).contains(&"lamps".into()));
+        t.keys("l a m cmd-alt-backspace");
+        t.see("deleting is confirmed", &asked);
+        t.keys("enter");
+        t.wait(300);
+        t.see("and needs more rights", &asked);
+        t.keys("enter");
+        t.see("then it is gone", &|s, cx| !names(s, cx).contains(&"lamps".into()));
+        t.keys("home cmd-i");
+        t.see("what is known about it is shown", &asked);
+        t.keys("escape");
+        let given_back = |_: &Shell, cx: &App| {
+            !yonder(cx).hub.is_open(&Source::ssh("bob").with_root(true)) && yonder(cx).hub.is_open(&Source::ssh("bob"))
+        };
+        t.wait(2000);
+        t.see("the rights are given back by themselves", &given_back);
+        // In both halves, as administrator, and hardly any room
+        t.go(&home.join("Projects"));
+        t.keys("cmd-\\");
+        show(t, "bob", "/srv/lighthouse");
+        t.see("the server is in one half", &at("bob", "/srv/lighthouse"));
+        t.keys("ctrl-cmd-a");
+        t.see("as administrator", &|s, cx| {
+            let folder = s.folder(cx).read(cx);
+            folder.place().source.is_root() && folder.loading.is_none() && !folder.listing.is_empty()
+        });
+        for (sidebar, name) in [(212., "narrow-server"), (330., "narrower-server"), (420., "narrowest-server")] {
+            t.cx.update(|cx| state::change_state(|s| s.sidebar = Some(sidebar), cx));
+            t.wait(300);
+            t.check_tools(name);
+            t.picture(name);
+        }
+        t.cx.update(|cx| state::change_state(|s| s.sidebar = None, cx));
+        let top = t.at("host").expect("the server's name");
+        t.click(top.center());
+        t.see("a click on its name leads to the top", &|s, cx| {
+            let place = s.folder(cx).read(cx).place();
+            place.path == Path::new("/") && place.source.host() == Some("bob")
+        });
+        t.keys("cmd-\\");
+        show(t, "bob", "~");
+        t.see("at home on the server", &at("bob", "/home/bob"));
+        t.wait(2000);
+        t.see("leaving administrator mode gives them back as well", &given_back);
+        t.keys("cmd-l");
+        t.write("/");
+        t.keys("enter");
+        t.see("a typed / is the top of the server", &at("bob", "/"));
+        t.picture("server-top");
+        t.keys("cmd-[ cmd-up cmd-up");
+        t.see("and going up ends there", &at("bob", "/"));
+    });
     t.part("unreachable", |t| {
         show(t, "nowhere", "~");
         t.see("says so", &|s, cx| s.folder(cx).read(cx).problem.is_some());
@@ -1378,6 +1642,10 @@ fn pictures(t: &mut Tour, home: &Path) {
         look(t, "Yonder Day", "Yonder Night", Mode::Dark);
         t.with(|shell, window, cx| shell.open_prefs(Section::Look, window, cx));
         t.wait(400);
+        // Down to the themes
+        t.with(|shell, _, cx| {
+            shell.prefs.as_ref().expect("the settings").read(cx).scroll.set_offset(point(px(0.), px(-548.)))
+        });
         t.picture("docs-themes");
     });
 }

@@ -21,7 +21,7 @@ impl Render for Tip {
                 .gap_2()
                 .px_2()
                 .py_1()
-                .max_w(px(420.))
+                .max_w(ui.px(420.))
                 .font_family(ui.font.clone())
                 .text_size(ui.small())
                 .text_color(ui.text)
@@ -98,11 +98,11 @@ pub fn tool(id: impl Into<ElementId>, which: Icon, on: bool, ui: &Rc<Ui>) -> Sta
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(26.))
+        .size(ui.px(26.))
         .rounded(ui.radius)
         .when(on, |d| d.bg(ui.accent.opacity(0.18)))
         .hover(move |d| d.bg(hover))
-        .child(icon(which, px(16.), if on { ui.accent } else { ui.muted }))
+        .child(icon(which, ui.px(16.), if on { ui.accent } else { ui.muted }))
 }
 
 /// A tool that does one of the commands.
@@ -138,7 +138,7 @@ pub fn button(id: impl Into<ElementId>, text: impl Into<SharedString>, look: Loo
         .items_center()
         .justify_center()
         .gap_1p5()
-        .h(px(28.))
+        .h(ui.px(28.))
         .px_3()
         .rounded(ui.radius)
         .bg(back)
@@ -151,6 +151,7 @@ pub fn button(id: impl Into<ElementId>, text: impl Into<SharedString>, look: Loo
 pub fn switch(id: impl Into<ElementId>, on: bool, label: impl Into<SharedString>, ui: &Rc<Ui>) -> Stateful<Div> {
     let id = id.into();
     let (from, spring) = (if on { 1.0_f32 } else { 0.0 }, ui.spring());
+    let travel = ui.px(34.) - ui.px(16.) - px(4.);
     let (accent, off, knob) = (ui.accent, ui.muted.opacity(0.35), if on { ui.on_accent } else { ui.raised });
     div()
         .id(id.clone())
@@ -158,15 +159,15 @@ pub fn switch(id: impl Into<ElementId>, on: bool, label: impl Into<SharedString>
         .aria_label(label)
         .aria_toggled(if on { Toggled::True } else { Toggled::False })
         .flex_none()
-        .w(px(34.))
-        .h(px(20.))
+        .w(ui.px(34.))
+        .h(ui.px(20.))
         .p(px(2.))
         .rounded_full()
         .bg(if on { accent } else { off })
-        .child(div().size(px(16.)).rounded_full().bg(knob).with_spring(
+        .child(div().size(ui.px(16.)).rounded_full().bg(knob).with_spring(
             (id, "knob"),
             SpringAnimation::new(spring).to(from),
-            |d, v: f32| d.ml(px(14. * v)),
+            move |d, v: f32| d.ml(travel * v),
         ))
 }
 
@@ -188,7 +189,7 @@ pub fn segments<T: Copy + PartialEq + 'static>(
                 .aria_label(name)
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .px_2p5()
-                .h(px(24.))
+                .h(ui.px(24.))
                 .flex()
                 .items_center()
                 .rounded(ui.inner())
@@ -201,7 +202,34 @@ pub fn segments<T: Copy + PartialEq + 'static>(
     )
 }
 
-/// A value on a line. Works by dragging, clicking, and with the arrow buttons beside it.
+/// Notes where something is drawn, for the walk through the window. Does nothing in the program itself.
+pub trait Seen: ParentElement + Sized {
+    #[cfg(not(feature = "tour"))]
+    fn seen(self, _: &str) -> Self {
+        self
+    }
+
+    #[cfg(feature = "tour")]
+    fn seen(self, name: &str) -> Self {
+        let name = name.to_string();
+        let note = move |b: Bounds<Pixels>, _: &mut Window, _: &mut App| {
+            SEEN.with_borrow_mut(|seen| _ = seen.insert(name, b));
+        };
+        self.child(canvas(note, |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+    }
+}
+
+impl<T: ParentElement + Sized> Seen for T {}
+
+#[cfg(feature = "tour")]
+thread_local! {
+    pub static SEEN: std::cell::RefCell<std::collections::HashMap<String, Bounds<Pixels>>> = Default::default();
+}
+
+/// What is being dragged is this one, and not another one on the same page.
+struct Sliding(&'static str);
+
+/// A value on a line. Changes at once while the pointer moves.
 pub fn slider(
     id: &'static str,
     value: f32,
@@ -209,36 +237,38 @@ pub fn slider(
     step: f32,
     ui: &Rc<Ui>,
     set: impl Fn(f32, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> Stateful<Div> {
+    const THUMB: f32 = 14.;
     let (low, high) = (*range.start(), *range.end());
     let part = ((value - low) / (high - low)).clamp(0.0, 1.0);
-    let set = Rc::new(set);
     let bounds: Rc<std::cell::Cell<Bounds<Pixels>>> = Rc::default();
-    let at = {
-        let (set, bounds) = (set.clone(), bounds.clone());
-        Rc::new(move |x: Pixels, window: &mut Window, cx: &mut App| {
-            let b = bounds.get();
-            let part = ((x - b.left()) / b.size.width).clamp(0.0, 1.0);
-            let value = low + (((high - low) * part) / step).round() * step;
-            set(value.clamp(low, high), window, cx);
-        })
-    };
-    let (down, moved) = (at.clone(), at);
-    struct Held;
+    let at = Rc::new(move |x: Pixels, b: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        // The middle of the thumb is what follows the pointer.
+        let part = ((x - b.left() - px(THUMB / 2.)) / (b.size.width - px(THUMB))).clamp(0.0, 1.0);
+        let value = low + (((high - low) * part) / step).round() * step;
+        set(value.clamp(low, high), window, cx);
+    });
+    let (down, seen) = (at.clone(), bounds.clone());
     div()
         .id(id)
+        .seen(id)
         .role(Role::Slider)
         .aria_numeric_value(value as f64)
         .aria_min_numeric_value(low as f64)
         .aria_max_numeric_value(high as f64)
         .relative()
+        .flex_none()
         .w(px(180.))
         .h(px(20.))
         .flex()
         .items_center()
-        .on_mouse_down(MouseButton::Left, move |e, window, cx| down(e.position.x, window, cx))
-        .on_drag(Held, |_, _, _, cx| cx.new(|_| Empty))
-        .on_drag_move::<Held>(move |e, window, cx| moved(e.event.position.x, window, cx))
+        .on_mouse_down(MouseButton::Left, move |e, window, cx| down(e.position.x, seen.get(), window, cx))
+        .on_drag(Sliding(id), |_, _, _, cx| cx.new(|_| Empty))
+        .on_drag_move::<Sliding>(move |e, window, cx| {
+            if e.drag(cx).0 == id {
+                at(e.event.position.x, e.bounds, window, cx);
+            }
+        })
         .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
         .child(
             div()
@@ -252,8 +282,8 @@ pub fn slider(
             div()
                 .absolute()
                 .left(relative(part))
-                .ml(px(-7.))
-                .size(px(14.))
+                .ml(px(-THUMB * part))
+                .size(px(THUMB))
                 .rounded_full()
                 .bg(ui.accent)
                 .border_2()
@@ -295,7 +325,7 @@ pub fn field(ui: &Rc<Ui>, focused: bool) -> Div {
         .flex()
         .items_center()
         .gap_1p5()
-        .h(px(28.))
+        .h(ui.px(28.))
         .px_2()
         .rounded(ui.radius)
         .bg(ui.field)
@@ -309,7 +339,8 @@ pub fn scrollbar(id: &'static str, handle: &ScrollHandle, ui: &Rc<Ui>) -> impl I
     let (bounds, hidden) = (handle.bounds(), handle.max_offset().y);
     let height = bounds.size.height;
     let needed = hidden > px(1.) && height > px(40.);
-    struct Held;
+    /// By where it is, because both halves of the window have bars with the same name.
+    struct Held(Bounds<Pixels>);
     let long = if needed { (height * (height / (height + hidden))).max(px(28.)) } else { px(0.) };
     let top = if needed { (height - long) * (-handle.offset().y / hidden).clamp(0.0, 1.0) } else { px(0.) };
     let go = move |y: Pixels, window: &mut Window| {
@@ -326,8 +357,12 @@ pub fn scrollbar(id: &'static str, handle: &ScrollHandle, ui: &Rc<Ui>) -> impl I
                 cx.stop_propagation();
                 go(e.position.y, window)
             })
-            .on_drag(Held, |_, _, _, cx| cx.new(|_| Empty))
-            .on_drag_move::<Held>(move |e, window, _| drag(e.event.position.y, window))
+            .on_drag(Held(bounds), |_, _, _, cx| cx.new(|_| Empty))
+            .on_drag_move::<Held>(move |e, window, cx| {
+                if e.drag(cx).0 == bounds {
+                    drag(e.event.position.y, window)
+                }
+            })
             .group("scrollbar")
             .child(
                 div()

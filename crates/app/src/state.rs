@@ -17,19 +17,63 @@ use yonder_core::config::{self, PLACES, Places, SETTINGS, STATE, Settings, State
 use yonder_core::docker::Container;
 use yonder_core::ops::{Clash, ClashAnswer};
 use yonder_core::s3::Key;
-use yonder_core::ssh::{self, Host, Hub, Options, Question};
+use yonder_core::ssh::{self, Host, Hub, Lane, Options, Question};
 use yonder_core::tags::{Tag, Tags};
 use yonder_core::theme::{self, Choice};
 use yonder_core::watch::Watch;
-use yonder_core::{Location, Source};
+use yonder_core::{Fs, Location, Source};
 use zeroize::Zeroizing;
 
 /// A question from a thread that waits for the answer.
 pub enum Asking {
     Ssh(Question, crossbeam_channel::Sender<Option<Zeroizing<String>>>),
     Clash(Box<Clash>, crossbeam_channel::Sender<ClashAnswer>),
+    /// Whether to do something as administrator, after the usual user was refused
+    Admin(NeedsAdmin, crossbeam_channel::Sender<bool>),
     /// The key for a storage account, which only the window's thread can get from the system
     Key(String, crossbeam_channel::Sender<std::io::Result<Key>>),
+}
+
+/// Something the usual user isn't allowed to do
+pub struct NeedsAdmin {
+    /// The place that refused
+    pub source: Source,
+    /// What couldn't be done, as a sentence
+    pub what: String,
+    /// It deletes for good.
+    pub deletes: bool,
+}
+
+/// Asks whether to do something as administrator, from the thread that wants to do it. No if nobody can answer.
+pub fn may_be_admin(asker: &UnboundedSender<Asking>, needs: NeedsAdmin) -> bool {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    asker.unbounded_send(Asking::Admin(needs, tx)).is_ok() && rx.recv().unwrap_or(false)
+}
+
+/// Does something short with a file. If the person has too few rights, asks whether to do it as administrator, and says
+/// `what` couldn't be done. Also tells as who it was done, or fails as stopped if the answer was no.
+pub fn small_change<T: Send + 'static>(
+    place: &Location,
+    lane: Lane,
+    what: String,
+    work: impl Fn(&dyn Fs) -> std::io::Result<T> + Send + 'static,
+    cx: &App,
+) -> Task<(std::io::Result<T>, Source)> {
+    let (hub, asker, place) = (yonder(cx).hub.clone(), yonder(cx).asker(), place.clone());
+    let usual = place.source.clone();
+    let work = off(move || {
+        let may = |refused: &Source| {
+            may_be_admin(&asker, NeedsAdmin { source: refused.clone(), what: what.clone(), deletes: false })
+        };
+        yonder_core::ops::with_rights(&hub, &place.source, lane, &place.path, may, work)
+    });
+    cx.spawn(async move |cx| {
+        let (result, by) = work.await;
+        if by != usual {
+            cx.update(|cx| crate::jobs::end_rights_later(by.clone(), cx));
+        }
+        (result, by)
+    })
 }
 
 pub struct Clip {
@@ -511,6 +555,17 @@ impl Yonder {
 
     pub fn is_host(&self, name: &str) -> bool {
         self.hosts.iter().any(|h| h.name == name)
+    }
+
+    /// What the top of a disk or a server is called.
+    pub fn top_of(&self, source: &Source) -> String {
+        static DISK: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+            yonder_core::local::volumes().into_iter().find(|v| v.path == std::path::Path::new("/")).map(|v| v.name)
+        });
+        match source {
+            Source::Local { .. } => DISK.clone().unwrap_or_else(|| source.label()),
+            _ => source.label(),
+        }
     }
 
     /// The name of a saved view or favourite, or the folder's own.

@@ -294,7 +294,7 @@ impl Compare {
         };
         div()
             .flex_none()
-            .w(px(170.))
+            .w(ui.px(170.))
             .truncate()
             .text_size(ui.small())
             .text_color(if newer { ui.text } else { ui.muted })
@@ -325,7 +325,7 @@ impl Compare {
         sheet::line(at, false, ui)
             .role(Role::ListItem)
             .aria_label(format!("{}: {about}", row.path))
-            .child(icon(crate::icons::of_class(class), px(15.), ui.class(class)))
+            .child(icon(crate::icons::of_class(class), ui.px(15.), ui.class(class)))
             .child(
                 div()
                     .flex()
@@ -352,12 +352,12 @@ impl Compare {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .w(px(44.))
-                    .h(px(20.))
+                    .w(ui.px(44.))
+                    .h(ui.px(20.))
                     .rounded_full()
                     .bg(color.opacity(0.14))
                     .tooltip(tip(about))
-                    .child(icon(which, px(13.), color))
+                    .child(icon(which, ui.px(13.), color))
                     .when(!fixed, |d| {
                         d.hover(|d| d.bg(color.opacity(0.3)))
                             .on_click(cx.listener(move |this, _, _, cx| this.turn_way(i, cx)))
@@ -398,13 +398,13 @@ impl Render for Compare {
                 .min_w_0()
                 .items_center()
                 .gap_2()
-                .h(px(30.))
+                .h(ui.px(30.))
                 .px_2()
                 .rounded(ui.radius)
                 .bg(ui.muted.opacity(0.1))
-                .child(icon(which, px(15.), color))
+                .child(icon(which, ui.px(15.), color))
                 .child(div().flex_1().min_w_0().truncate().text_ellipsis_start().child(yonder(cx).short(place)))
-                .when(locked, |d| d.child(icon(Icon::lock, px(13.), ui.warning)))
+                .when(locked, |d| d.child(icon(Icon::lock, ui.px(13.), ui.warning)))
         };
         let plans = segments(
             "plan",
@@ -530,7 +530,7 @@ impl Render for Compare {
                             .child(div().text_color(ui.muted).child("Without"))
                             .child(
                                 field(&ui, self.without.focus_handle(cx).is_focused(window))
-                                    .w(px(150.))
+                                    .w(ui.px(150.))
                                     .child(self.without.clone()),
                             ),
                     ),

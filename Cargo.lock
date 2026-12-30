@@ -7313,7 +7313,7 @@ dependencies = [
 
 [[package]]
 name = "yonder"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "block2 0.6.2",
  "blocking",
@@ -7337,7 +7337,7 @@ dependencies = [
 
 [[package]]
 name = "yonder-core"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 dependencies = [
  "base64",
  "crossbeam-channel",

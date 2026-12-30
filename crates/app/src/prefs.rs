@@ -59,7 +59,7 @@ struct OwnForm {
 pub struct Prefs {
     pub section: Section,
     pub focus: FocusHandle,
-    scroll: ScrollHandle,
+    pub scroll: ScrollHandle,
     /// Themes that were read, to show their colours
     samples: HashMap<String, Theme>,
     find_theme: Entity<Input>,
@@ -76,6 +76,8 @@ pub struct Prefs {
     terminal: Entity<Input>,
     ssh_config: Entity<Input>,
     find_key: Entity<Input>,
+    /// The size of the text while its slider is held
+    text_size: Option<f32>,
     /// The command that waits for its new keys
     recording: Option<(&'static str, Subscription)>,
     /// The own command being written, and its place if it isn't new
@@ -157,6 +159,7 @@ impl Prefs {
             terminal,
             ssh_config,
             find_key,
+            text_size: None,
             recording: None,
             own: None,
             others: Vec::new(),
@@ -305,7 +308,7 @@ impl Prefs {
                 .role(Role::RadioButton)
                 .aria_label(name.clone())
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                .w(px(158.))
+                .w(ui.px(158.))
                 .rounded(ui.radius)
                 .overflow_hidden()
                 .border_2()
@@ -322,7 +325,7 @@ impl Prefs {
                                 .items_center()
                                 .gap_1()
                                 .child(div().flex_1().min_w_0().truncate().child(name))
-                                .child(icon(if choice.dark { Icon::moon } else { Icon::sun }, px(12.), ui.muted)),
+                                .child(icon(if choice.dark { Icon::moon } else { Icon::sun }, ui.px(12.), ui.muted)),
                         )
                         .child(div().truncate().text_size(ui.small()).text_color(ui.muted).child(from)),
                 )
@@ -402,8 +405,8 @@ impl Prefs {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .w(px(158.))
-                    .h(px(30.))
+                    .w(ui.px(158.))
+                    .h(ui.px(30.))
                     .px_2()
                     .rounded(ui.radius)
                     .border_1()
@@ -411,7 +414,7 @@ impl Prefs {
                     .hover(|d| d.bg(ui.hover))
                     .child(
                         div()
-                            .size(px(16.))
+                            .size(ui.px(16.))
                             .flex_none()
                             .rounded(px(4.))
                             .bg(hue(color))
@@ -419,7 +422,7 @@ impl Prefs {
                             .border_color(ui.border),
                     )
                     .child(div().flex_1().truncate().child(name.replace('_', " ")))
-                    .when(own.contains_key(name), |d| d.child(div().size(px(6.)).rounded_full().bg(ui.accent)))
+                    .when(own.contains_key(name), |d| d.child(div().size(ui.px(6.)).rounded_full().bg(ui.accent)))
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_color(name, cx)))
             })
             .collect();
@@ -440,7 +443,7 @@ impl Prefs {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().w(px(76.)).text_color(ui.muted).child(title))
+                    .child(div().w(ui.px(76.)).text_color(ui.muted).child(title))
                     .child(slider)
             };
             let what = Colors::NAMES.iter().find(|(n, _)| *n == name).map_or("", |(_, w)| w);
@@ -478,7 +481,7 @@ impl Prefs {
                         .flex_col()
                         .gap_2()
                         .child(div().text_color(ui.muted).child(what))
-                        .child(field(ui, false).w(px(130.)).child(self.hex.clone()))
+                        .child(field(ui, false).w(ui.px(130.)).child(self.hex.clone()))
                         .child(button("reset-color", "Back to the theme's", Look::Plain, ui).on_click(cx.listener(
                             move |this, _, _, cx| {
                                 change_settings(|s| _ = s.theme.colors.remove(name), cx);
@@ -514,9 +517,32 @@ impl Prefs {
             ui,
             |v, _, cx| change_settings(|s| s.look.motion = v, cx),
         );
-        let size = slider("font-size", s.look.font_size, 10.0..=24., 1., ui, |v, _, cx| {
-            change_settings(|s| s.look.font_size = v, cx)
+        // The new size counts once the slider is let go. Otherwise everything would move below the pointer, the slider too.
+        let shown_size = self.text_size.unwrap_or(s.look.font_size);
+        let me = cx.entity();
+        let size = slider("font-size", shown_size, 10.0..=24., 1., ui, move |v, _, cx| {
+            me.update(cx, |this, cx| {
+                this.text_size = Some(v);
+                cx.notify();
+            })
         });
+        let let_go = |this: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
+            if let Some(size) = this.text_size.take() {
+                change_settings(|s| s.look.font_size = size, cx);
+                cx.notify();
+            }
+        };
+        let size = size
+            .on_mouse_up(MouseButton::Left, cx.listener(let_go))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(let_go));
+        let example = div()
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .line_height(px(30.))
+            .text_size(px(shown_size))
+            .text_color(ui.text)
+            .child("Aa");
         let radius =
             slider("radius", s.look.radius, 0.0..=16., 1., ui, |v, _, cx| change_settings(|s| s.look.radius = v, cx));
         let changed = !s.theme.colors.is_empty();
@@ -528,6 +554,40 @@ impl Prefs {
                 on_off("see-through", s.theme.see_through, |s, v| s.theme.see_through = v, ui),
                 ui,
             ),
+            title("Text and shape", ui),
+            line(
+                "Text size",
+                "",
+                div().flex().items_center().gap_3().child(example).child(valued(size, format!("{shown_size:.0}"), ui)),
+                ui,
+            ),
+            line(
+                "Font",
+                "The name of an installed font.",
+                field(ui, false).w(ui.px(200.)).child(self.font.clone()),
+                ui,
+            ),
+            line("Font for code", "", field(ui, false).w(ui.px(200.)).child(self.mono.clone()), ui),
+            line("Space between rows", "", density, ui),
+            line("Round corners", "", valued(radius, format!("{:.0}", s.look.radius), ui), ui),
+            line(
+                "Colourful icons",
+                "Shows the kind of a file by the colour of its icon.",
+                on_off("colorful", s.look.colorful_icons, |s, v| s.look.colorful_icons = v, ui),
+                ui,
+            ),
+            line(
+                "Path bar",
+                "Shows the whole way to a folder below its files.",
+                on_off("path-bar", s.look.path_bar, |s, v| s.look.path_bar = v, ui),
+                ui,
+            ),
+            line(
+                "Movement",
+                if cfg!(target_os = "macos") { "None if the Mac is set to reduce motion." } else { "" },
+                motion,
+                ui,
+            ),
             title("Theme", ui),
             div()
                 .flex()
@@ -535,8 +595,8 @@ impl Prefs {
                 .pb_3()
                 .child(
                     field(ui, false)
-                        .w(px(260.))
-                        .child(icon(Icon::search, px(14.), ui.muted))
+                        .w(ui.px(260.))
+                        .child(icon(Icon::search, ui.px(14.), ui.muted))
                         .child(self.find_theme.clone()),
                 )
                 .child(
@@ -557,8 +617,8 @@ impl Prefs {
                 .py_2()
                 .child(
                     field(ui, false)
-                        .w(px(260.))
-                        .child(icon(Icon::search, px(14.), ui.muted))
+                        .w(ui.px(260.))
+                        .child(icon(Icon::search, ui.px(14.), ui.muted))
                         .child(self.search.clone()),
                 )
                 .child(
@@ -583,24 +643,6 @@ impl Prefs {
                     ))
                 })
                 .into_any_element(),
-            title("Text and shape", ui),
-            line("Text size", "", valued(size, format!("{:.0}", s.look.font_size), ui), ui),
-            line("Font", "The name of an installed font.", field(ui, false).w(px(200.)).child(self.font.clone()), ui),
-            line("Font for code", "", field(ui, false).w(px(200.)).child(self.mono.clone()), ui),
-            line("Space between rows", "", density, ui),
-            line("Round corners", "", valued(radius, format!("{:.0}", s.look.radius), ui), ui),
-            line(
-                "Colourful icons",
-                "Shows the kind of a file by the colour of its icon.",
-                on_off("colorful", s.look.colorful_icons, |s, v| s.look.colorful_icons = v, ui),
-                ui,
-            ),
-            line(
-                "Movement",
-                if cfg!(target_os = "macos") { "None if the Mac is set to reduce motion." } else { "" },
-                motion,
-                ui,
-            ),
         ]
     }
 
@@ -661,10 +703,10 @@ impl Prefs {
             line(
                 "Editor",
                 "For “Edit”. An app's name, or the path to a program.",
-                field(ui, false).w(px(220.)).child(self.editor.clone()),
+                field(ui, false).w(ui.px(220.)).child(self.editor.clone()),
                 ui,
             ),
-            line("Terminal", "", field(ui, false).w(px(220.)).child(self.terminal.clone()), ui),
+            line("Terminal", "", field(ui, false).w(ui.px(220.)).child(self.terminal.clone()), ui),
         ];
         if let Some(access) = crate::welcome::has_access() {
             let about = if access {
@@ -708,7 +750,7 @@ impl Prefs {
                 if s.ssh.refresh_seconds == 0 { "never".into() } else { format!("{} s", s.ssh.refresh_seconds) };
             rows.extend([
                 note(&found, ui),
-                line("Configuration", "", field(ui, false).w(px(260.)).child(self.ssh_config.clone()), ui),
+                line("Configuration", "", field(ui, false).w(ui.px(260.)).child(self.ssh_config.clone()), ui),
                 line(
                     "One connection for everything",
                     "Copying uses the connection that is already open, so you sign in once.",
@@ -820,8 +862,8 @@ impl Prefs {
                 .py_3()
                 .child(
                     field(ui, false)
-                        .w(px(260.))
-                        .child(icon(Icon::search, px(14.), ui.muted))
+                        .w(ui.px(260.))
+                        .child(icon(Icon::search, ui.px(14.), ui.muted))
                         .child(self.find_key.clone()),
                 )
                 .child(
@@ -856,21 +898,21 @@ impl Prefs {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(30.))
+                    .h(ui.px(30.))
                     .border_b_1()
                     .border_color(ui.border.opacity(0.6))
                     .child(div().flex_1().child(command.title))
                     .child(div().text_color(if recording { ui.accent } else { ui.muted }).child(shown))
                     .child(
                         tool(("record", rows.len()), Icon::pencil, recording, ui)
-                            .size(px(22.))
+                            .size(ui.px(22.))
                             .aria_label("Change these keys")
                             .tooltip(tip("Change these keys"))
                             .on_click(cx.listener(move |this, _, window, cx| this.record(name, window, cx))),
                     )
                     .child(
                         tool(("usual", rows.len()), Icon::undo, false, ui)
-                            .size(px(22.))
+                            .size(ui.px(22.))
                             .aria_label("Back to the usual keys")
                             .when(!changed, |d| d.invisible())
                             .tooltip(tip("Back to the usual keys"))
@@ -991,7 +1033,7 @@ impl Prefs {
             );
             return rows;
         };
-        let wide = |input: &Entity<Input>| field(ui, false).w(px(380.)).child(input.clone());
+        let wide = |input: &Entity<Input>| field(ui, false).w(ui.px(380.)).child(input.clone());
         let show = form.show;
         rows.extend([
             title(if form.at.is_some() { "Change this command" } else { "A new command" }, ui),
@@ -1000,7 +1042,7 @@ impl Prefs {
             line(
                 "Keys",
                 "Not needed. Written like cmd-alt-1.",
-                field(ui, false).w(px(160.)).child(form.keys.clone()),
+                field(ui, false).w(ui.px(160.)).child(form.keys.clone()),
                 ui,
             ),
             line(
@@ -1286,7 +1328,7 @@ impl Prefs {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .h(px(46.))
+                    .h(ui.px(46.))
                     .border_b_1()
                     .border_color(ui.border.opacity(0.6))
                     .child(
@@ -1298,13 +1340,13 @@ impl Prefs {
                                 .child(yonder(cx).short(&yonder_core::Location::local(&m.known.path))),
                         ),
                     )
-                    .child(div().w(px(110.)).child(crate::widgets::bar(
+                    .child(div().w(ui.px(110.)).child(crate::widgets::bar(
                         size.map(|_| part),
                         ui.archive,
                         ui,
                         ("other", at),
                     )))
-                    .child(div().w(px(70.)).flex().justify_end().child(shown))
+                    .child(div().w(ui.px(70.)).flex().justify_end().child(shown))
                     .child(
                         button(("empty", at), if m.emptying { "Emptying…" } else { "Empty…" }, Look::Plain, ui)
                             .when(!m.emptying && size.is_some(), |d| d.on_click(ask)),
@@ -1328,7 +1370,7 @@ impl Prefs {
                 .items_center()
                 .gap_4()
                 .py_4()
-                .child(icon(Icon::signpost, px(54.), ui.accent))
+                .child(icon(Icon::signpost, ui.px(54.), ui.accent))
                 .child(
                     div()
                         .child(div().text_size(ui.size * 1.7).font_weight(FontWeight::SEMIBOLD).child("Yonder"))
@@ -1443,19 +1485,23 @@ fn title(text: &str, ui: &Rc<Ui>) -> AnyElement {
 }
 
 fn note(text: &str, ui: &Rc<Ui>) -> AnyElement {
-    div().max_w(px(620.)).py_1().text_color(ui.muted).child(text.to_string()).into_any_element()
+    div().max_w(ui.px(620.)).py_1().text_color(ui.muted).child(text.to_string()).into_any_element()
 }
 
 fn line(name: &str, about: &str, control: impl IntoElement, ui: &Rc<Ui>) -> AnyElement {
     div()
         .flex()
+        // With large text in a small window, the control goes below its name.
+        .flex_wrap()
+        .justify_between()
         .items_center()
-        .gap_4()
-        .min_h(px(44.))
+        .gap_x_4()
+        .gap_y_2()
+        .min_h(ui.px(44.))
         .py_2()
         .border_b_1()
         .border_color(ui.border.opacity(0.6))
-        .child(div().flex_1().min_w_0().child(name.to_string()).when(!about.is_empty(), |d| {
+        .child(div().flex_1().min_w(ui.px(130.)).child(name.to_string()).when(!about.is_empty(), |d| {
             d.child(div().text_size(ui.small()).text_color(ui.muted).child(about.to_string()))
         }))
         .child(control)
@@ -1463,7 +1509,8 @@ fn line(name: &str, about: &str, control: impl IntoElement, ui: &Rc<Ui>) -> AnyE
 }
 
 fn valued(control: impl IntoElement, value: String, ui: &Rc<Ui>) -> Div {
-    div().flex().items_center().gap_3().child(control).child(div().w(px(56.)).text_color(ui.muted).child(value))
+    // The value comes first, so that the control ends where all the others do.
+    div().flex().items_center().gap_3().child(div().text_color(ui.muted).child(value)).child(control)
 }
 
 fn on_off(id: &'static str, on: bool, set: fn(&mut Settings, bool), ui: &Rc<Ui>) -> impl IntoElement + use<> {
@@ -1495,13 +1542,13 @@ impl Render for Prefs {
                 .flex()
                 .items_center()
                 .gap_2()
-                .h(px(30.))
+                .h(ui.px(30.))
                 .px_2()
                 .rounded(ui.radius)
                 .text_color(if on { ui.text } else { ui.muted })
                 .when(on, |d| d.bg(ui.selection_idle))
                 .when(!on, |d| d.hover(|d| d.bg(ui.hover)))
-                .child(icon(which, px(16.), if on { ui.accent } else { ui.muted }))
+                .child(icon(which, ui.px(16.), if on { ui.accent } else { ui.muted }))
                 .child(name)
                 .on_click(cx.listener(move |this, _, window, cx| this.show(section, window, cx)))
         });
@@ -1524,7 +1571,7 @@ impl Render for Prefs {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .h(px(46.))
+                    .h(ui.px(46.))
                     .px_4()
                     .border_b_1()
                     .border_color(ui.border)
@@ -1551,7 +1598,7 @@ impl Render for Prefs {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(150.))
+                            .w(ui.px(150.))
                             .p_3()
                             .flex()
                             .flex_col()
@@ -1574,7 +1621,7 @@ impl Render for Prefs {
                                     .pr_8()
                                     .pt_2()
                                     .pb_8()
-                                    .child(div().max_w(px(700.)).children(rows)),
+                                    .child(div().max_w(ui.px(700.)).children(rows)),
                             )
                             .child(scrollbar("prefs-bar", &self.scroll, &ui)),
                     ),

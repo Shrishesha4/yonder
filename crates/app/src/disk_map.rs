@@ -241,7 +241,7 @@ impl DiskMap {
                     })
                     .when(label, |d| {
                         d.child(
-                            div().px(px(5.)).pt(px(1.)).truncate().text_size(ui.small()).text_color(ui.text).child(
+                            div().px(ui.px(5.)).pt(px(1.)).truncate().text_size(ui.small()).text_color(ui.text).child(
                                 if rect.w > 130.0 { format!("{name}  {}", text::size(part.bytes)) } else { name },
                             ),
                         )
@@ -282,7 +282,7 @@ impl DiskMap {
                 sheet::line(at, on, ui)
                     .role(Role::ListItem)
                     .aria_label(format!("{}, {}", name_of(part), text::size(part.bytes)))
-                    .h(ui.row + px(6.))
+                    .h(ui.row + ui.px(6.))
                     .flex_col()
                     .items_stretch()
                     .justify_center()
@@ -297,9 +297,9 @@ impl DiskMap {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .when(dir, |d| d.child(icon(Icon::folder, px(14.), ui.folder)))
+                            .when(dir, |d| d.child(icon(Icon::folder, ui.px(14.), ui.folder)))
                             .when(!dir, |d| {
-                                d.child(div().flex_none().size(px(8.)).mx(px(3.)).rounded(px(2.)).bg(color))
+                                d.child(div().flex_none().size(ui.px(8.)).mx(px(3.)).rounded(px(2.)).bg(color))
                             })
                             .child(div().flex_1().min_w_0().truncate().child(name_of(part)))
                             .child(
@@ -322,7 +322,7 @@ impl DiskMap {
         div()
             .relative()
             .flex_none()
-            .w(px(250.))
+            .w(ui.px(250.))
             .h_full()
             .child(
                 div()
@@ -330,7 +330,7 @@ impl DiskMap {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .pr(px(8.))
+                    .pr(ui.px(8.))
                     .children(rows),
             )
             .child(scrollbar("usage-scroll", &self.scroll, ui))
@@ -364,7 +364,7 @@ impl Render for DiskMap {
                 .flex_none()
                 .items_center()
                 .gap_1()
-                .when(i > 0, |d| d.child(icon(Icon::right, px(10.), ui.muted)))
+                .when(i > 0, |d| d.child(icon(Icon::right, ui.px(10.), ui.muted)))
                 .child(
                     div()
                         .id(("map-step", i))
@@ -383,7 +383,7 @@ impl Render for DiskMap {
                 .gap_1p5()
                 .text_size(ui.small())
                 .text_color(ui.muted)
-                .child(div().size(px(9.)).rounded(px(2.)).bg(color_of(*sort, &ui).opacity(0.6)))
+                .child(div().size(ui.px(9.)).rounded(px(2.)).bg(color_of(*sort, &ui).opacity(0.6)))
                 .child(*name)
         });
         let total = self
@@ -420,7 +420,7 @@ impl Render for DiskMap {
                     .gap_3()
                     .child(div().text_size(ui.size * 1.6).child(text::size(sum.bytes)))
                     .child(div().text_color(ui.muted).child(format!("in {} so far", text::files(sum.files as usize))))
-                    .child(div().w(px(220.)).h(px(3.)).child(running(ui.accent, "measuring", &ui)))
+                    .child(div().w(ui.px(220.)).h(px(3.)).child(running(ui.accent, "measuring", &ui)))
                     .into_any_element()
             }
             (Some(node), _, _) if node.parts.is_empty() => div()

@@ -32,7 +32,8 @@ what was open last, and `themes/` the themes you added. A file may be a link int
     "density": "normal",       // compact, normal or roomy
     "radius": 7.0,
     "motion": "normal",        // off, quick or normal
-    "colorful_icons": true
+    "colorful_icons": true,
+    "path_bar": true           // the whole way to a folder, below its files
   },
   "files": {
     "show_hidden": false,

@@ -212,6 +212,17 @@ impl Shell {
         });
     }
 
+    /// Shows a folder in the half that isn't in front.
+    pub fn go_beside(place: Location, window: &mut Window, cx: &mut App) {
+        let Some(shell) = Shell::of(window) else { return };
+        shell.update(cx, |shell, cx| {
+            let lead = shell.lead;
+            if let Some(pane) = shell.panes.iter().enumerate().find(|(at, _)| *at != lead).map(|(_, p)| p.clone()) {
+                pane.read(cx).folder().clone().update(cx, |f, cx| f.go(place, cx));
+            }
+        });
+    }
+
     pub fn go_to_file(place: Location, window: &mut Window, cx: &mut App) {
         let (Some(shell), Some(parent), Some(name)) = (Shell::of(window), place.parent(), place.path.file_name())
         else {
@@ -652,8 +663,8 @@ impl Shell {
                 change_state(|s| s.sidebar = Some(width), cx);
             }
             Edge::Split => {
-                let left =
-                    if yonder(cx).state.sidebar_hidden { px(0.) } else { px(yonder(cx).state.sidebar.unwrap_or(212.)) };
+                let state = &yonder(cx).state;
+                let left = if state.sidebar_hidden { px(0.) } else { sidebar_width(state.sidebar, &ui(cx)) };
                 let room = window.viewport_size().width - left;
                 self.split_at = ((x - left) / room).clamp(0.2, 0.8);
             }
@@ -672,7 +683,7 @@ impl Shell {
                 .id(id)
                 .absolute()
                 .left(px(-3.))
-                .w(px(7.))
+                .w(ui.px(7.))
                 .h_full()
                 .occlude()
                 .cursor_col_resize()
@@ -683,56 +694,57 @@ impl Shell {
     }
 
     fn toasts(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let toasts: Vec<_> = yonder(cx)
-            .toasts
-            .iter()
-            .map(|t| {
-                let (which, color) = match t.tone {
-                    Tone::Good => (Icon::check, ui.success),
-                    Tone::Plain => (Icon::info, ui.accent),
-                    Tone::Bad => (Icon::warning, ui.danger),
-                };
-                let id = t.id;
-                let action = t.action.as_ref().map(|(name, action)| (name.clone(), action.boxed_clone()));
-                ui.floating()
-                    .id(("toast-box", id))
-                    .role(Role::Alert)
-                    .aria_label(t.text.clone())
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .py_2()
-                    .pl_3()
-                    .pr_2()
-                    .max_w(px(480.))
-                    .child(icon(which, px(17.), color))
-                    .child(
-                        div().flex_1().min_w_0().child(t.text.clone()).children(
+        let toasts: Vec<_> =
+            yonder(cx)
+                .toasts
+                .iter()
+                .map(|t| {
+                    let (which, color) = match t.tone {
+                        Tone::Good => (Icon::check, ui.success),
+                        Tone::Plain => (Icon::info, ui.accent),
+                        Tone::Bad => (Icon::warning, ui.danger),
+                    };
+                    let id = t.id;
+                    let action = t.action.as_ref().map(|(name, action)| (name.clone(), action.boxed_clone()));
+                    ui.floating()
+                        .id(("toast-box", id))
+                        .role(Role::Alert)
+                        .aria_label(t.text.clone())
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .py_2()
+                        .pl_3()
+                        .pr_2()
+                        .max_w(ui.px(480.))
+                        .child(icon(which, ui.px(17.), color))
+                        .child(div().flex_1().min_w_0().child(t.text.clone()).children(
                             t.detail.clone().map(|d| div().text_size(ui.small()).text_color(ui.muted).child(d)),
-                        ),
-                    )
-                    .children(action.map(|(name, action)| {
-                        button(("toast-action", id), name, Look::Plain, ui).h(px(24.)).on_click(move |_, window, cx| {
-                            dismiss(id, cx);
-                            window.dispatch_action(action.boxed_clone(), cx);
-                        })
-                    }))
-                    .child(
-                        tool(("toast-close", id), Icon::close, false, ui)
-                            .aria_label("Close")
-                            .size(px(22.))
-                            .on_click(move |_, _, cx| dismiss(id, cx)),
-                    )
-                    .with_animation(
-                        ("toast", id),
-                        Animation::new(ui.time(190)).with_easing(ease_out_quint()),
-                        |d, t| d.opacity(t).mt(px(14. * (1. - t))),
-                    )
-            })
-            .collect();
-        // Below a large tool, so that its last line can still be read
-        let up = if self.sheet.as_ref().is_some_and(|s| !s.small) { 10. } else { 38. };
-        div().absolute().bottom(px(up)).left_0().w_full().flex().flex_col().items_center().gap_2().children(toasts)
+                        ))
+                        .children(action.map(|(name, action)| {
+                            button(("toast-action", id), name, Look::Plain, ui).h(ui.px(24.)).on_click(
+                                move |_, window, cx| {
+                                    dismiss(id, cx);
+                                    window.dispatch_action(action.boxed_clone(), cx);
+                                },
+                            )
+                        }))
+                        .child(
+                            tool(("toast-close", id), Icon::close, false, ui)
+                                .aria_label("Close")
+                                .size(ui.px(22.))
+                                .on_click(move |_, _, cx| dismiss(id, cx)),
+                        )
+                        .with_animation(
+                            ("toast", id),
+                            Animation::new(ui.time(190)).with_easing(ease_out_quint()),
+                            |d, t| d.opacity(t).mt(px(14. * (1. - t))),
+                        )
+                })
+                .collect();
+        // Over the lines below the files, so that the last files stay in sight
+        let up = if self.sheet.as_ref().is_some_and(|s| !s.small) { px(10.) } else { px(5.) };
+        div().absolute().bottom(up).left_0().w_full().flex().flex_col().items_center().gap_2().children(toasts)
     }
 
     fn transfers(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -782,21 +794,21 @@ impl Shell {
                                 d.child(
                                     tool(("stop", id), Icon::close, false, ui)
                                         .aria_label("Stop")
-                                        .size(px(20.))
+                                        .size(ui.px(20.))
                                         .on_click(move |_, _, cx| jobs.update(cx, |j, _| j.stop(id))),
                                 )
                             })
                             .when(waits, |d| {
                                 d.child(
                                     button(("go-on", id), "Continue", Look::Plain, ui)
-                                        .h(px(22.))
+                                        .h(ui.px(22.))
                                         .on_click(move |_, _, cx| jobs::go_on(id, cx)),
                                 )
                                 .child(
                                     tool(("give-up", id), Icon::trash, false, ui)
                                         .aria_label("Forget it, and remove what is incomplete")
                                         .tooltip(crate::widgets::tip("Forget it, and remove what is incomplete"))
-                                        .size(px(20.))
+                                        .size(ui.px(20.))
                                         .on_click(move |_, _, cx| jobs::give_up(id, cx)),
                                 )
                             })
@@ -804,7 +816,7 @@ impl Shell {
                                 d.child(
                                     tool(("show", id), Icon::folder, false, ui)
                                         .aria_label("Show")
-                                        .size(px(20.))
+                                        .size(ui.px(20.))
                                         .on_click(move |_, window, cx| Shell::go(into.clone(), false, window, cx)),
                                 )
                             }),
@@ -812,21 +824,32 @@ impl Shell {
                     .child(bar(part, color, ui, ("bar", id)))
                     .child(div().text_size(ui.small()).text_color(ui.muted).child(job.detail()))
                     .children(problems)
+                    .when(job.refused.is_some(), |d| {
+                        d.child(
+                            div().flex().pt_1().child(
+                                button(("as-admin", id), "Do it as administrator", Look::Plain, ui)
+                                    .h(ui.px(24.))
+                                    .on_click(move |_, _, cx| jobs::as_admin(id, cx)),
+                            ),
+                        )
+                    })
             })
             .collect();
         let empty = shown.is_empty();
+        // The list that was asked for leaves the path below the files free. What comes by itself leaves the files free.
+        let below = ui.px(26.) + if yonder(cx).settings.look.path_bar { ui.px(24.) } else { px(0.) };
+        let up = if self.transfers { below + px(8.) } else { px(5.) };
         let clear = {
             let jobs: Entity<Jobs> = jobs.clone();
             button("clear", "Clear the list", Look::Plain, ui)
-                .h(px(24.))
+                .h(ui.px(24.))
                 .on_click(move |_, _, cx| jobs.update(cx, |j, cx| j.clear_finished(cx)))
         };
         let box_ = ui
             .floating()
             .absolute()
-            .bottom(px(36.))
-            .right(px(14.))
-            .w(px(330.))
+            .right(ui.px(14.))
+            .w(ui.px(330.))
             .when(self.transfers, |d| {
                 d.child(
                     div()
@@ -838,7 +861,7 @@ impl Shell {
                         .border_color(ui.border)
                         .child(div().flex_1().child(ui.heading("Transfers")))
                         .when(!empty, |d| d.child(clear))
-                        .child(command_tool("toggle_transfers", Icon::close, false, true, ui).size(px(22.))),
+                        .child(command_tool("toggle_transfers", Icon::close, false, true, ui).size(ui.px(22.))),
                 )
             })
             .child(
@@ -847,7 +870,7 @@ impl Shell {
                     .child(
                         div()
                             .id("jobs")
-                            .max_h(px(320.))
+                            .max_h(ui.px(320.))
                             .overflow_y_scroll()
                             .track_scroll(&self.transfers_scroll)
                             .py_1()
@@ -860,8 +883,8 @@ impl Shell {
                     )
                     .child(scrollbar("jobs-scroll", &self.transfers_scroll, ui)),
             )
-            .with_animation("transfers-in", Animation::new(ui.time(160)).with_easing(ease_out_quint()), |d, t| {
-                d.opacity(t).bottom(px(36. - 10. * (1. - t)))
+            .with_animation("transfers-in", Animation::new(ui.time(160)).with_easing(ease_out_quint()), move |d, t| {
+                d.opacity(t).bottom(up - px(10. * (1. - t)))
             });
         Some(box_.into_any_element())
     }
@@ -869,7 +892,8 @@ impl Shell {
     /// Something in the middle of the window, with the rest darkened behind it.
     fn over(&self, id: &'static str, top: bool, child: AnyElement, ui: &Rc<Ui>) -> AnyElement {
         let shade = if ui.theme.dark { 0.45 } else { 0.22 };
-        let box_ = div().child(child).with_animation(
+        // As wide as it wants to be, but never wider than the window
+        let box_ = div().flex().min_w_0().child(child).with_animation(
             id,
             Animation::new(ui.time(140)).with_easing(ease_out_quint()),
             |d, t| d.opacity(t).mt(px(-10. * (1. - t))),
@@ -881,6 +905,7 @@ impl Shell {
             .size_full()
             .flex()
             .justify_center()
+            .px(px(10.))
             .when(top, |d| d.items_start().pt(px(74.)))
             .when(!top, |d| d.items_center())
             .bg(black().opacity(if top { 0.0 } else { shade }))
@@ -902,8 +927,8 @@ impl Shell {
         Some(
             div()
                 .absolute()
-                .top(px(6.))
-                .right(px(8.))
+                .top(ui.px(6.))
+                .right(ui.px(8.))
                 .flex()
                 .gap_1()
                 .when(can.minimize, |d| {
@@ -936,6 +961,11 @@ pub fn moves_window<E: InteractiveElement>(element: E) -> E {
     })
 }
 
+/// As it was pulled, or else as wide as the usual names need
+fn sidebar_width(pulled: Option<f32>, ui: &Ui) -> Pixels {
+    pulled.map_or(ui.px(212.), px).clamp(px(NARROW), px(WIDE))
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // After a key press, the toolkit takes no notice of the pointer until the mouse moves. Dragging something in from
@@ -952,8 +982,10 @@ impl Render for Shell {
         }
         let ui = ui(cx);
         let mac = cfg!(target_os = "macos") && !window.is_fullscreen();
+        // Lengths in the layout that go with the size of the text
+        window.set_rem_size(ui.px(16.));
         let state = &yonder(cx).state;
-        let (hidden, width) = (state.sidebar_hidden, px(state.sidebar.unwrap_or(212.).clamp(NARROW, WIDE)));
+        let (hidden, width) = (state.sidebar_hidden, sidebar_width(state.sidebar, &ui));
         let sidebar = div()
             .flex_none()
             .h_full()
@@ -1005,6 +1037,7 @@ impl Render for Shell {
                     edge.into_iter().chain([half])
                 })
                 .collect();
+        let dock_width = ui.px(340.).min(window.viewport_size().width * 0.4);
         let dock = self.dock.clone().map(|dock| {
             div()
                 .flex_none()
@@ -1013,8 +1046,8 @@ impl Render for Shell {
                 .border_l_1()
                 .border_color(ui.border)
                 .bg(ui.sheet(ui.background))
-                .child(div().w(px(340.)).h_full().child(dock))
-                .with_spring("dock", SpringAnimation::new(ui.spring()).to(px(340.)).from(px(0.)), |d, w: Pixels| {
+                .child(div().w(dock_width).h_full().child(dock))
+                .with_spring("dock", SpringAnimation::new(ui.spring()).to(dock_width).from(px(0.)), |d, w: Pixels| {
                     d.w(w.max(px(0.)))
                 })
         });
@@ -1228,6 +1261,9 @@ impl Render for Shell {
             .on_action(cx.listener(|_, _: &ToggleSidebar, _, cx| {
                 change_state(|s| s.sidebar_hidden = !s.sidebar_hidden, cx);
                 cx.notify();
+            }))
+            .on_action(cx.listener(|_, _: &TogglePathBar, _, cx| {
+                change_settings(|s| s.look.path_bar = !s.look.path_bar, cx);
             }))
             .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
                 this.dock = match this.dock.take() {

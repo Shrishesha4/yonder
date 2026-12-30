@@ -6,9 +6,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 room=$(cd "$(mktemp -d)" && pwd -P)
 name="yonder-places-$$"
-trap 'docker rm -f "$name-alpine" "$name-debian" "$name-none" "$name-s3" >/dev/null 2>&1; rm -rf "$room"' EXIT
+trap 'docker rm -f "$name-alpine" "$name-user" "$name-debian" "$name-none" "$name-s3" >/dev/null 2>&1; rm -rf "$room"' EXIT
 
 docker run -d --init --name "$name-alpine" alpine:3 sleep 1d >/dev/null &
+docker run -d --init --user 1000:1000 --name "$name-user" alpine:3 sleep 1d >/dev/null &
 docker run -d --init --name "$name-debian" debian:13-slim sleep 1d >/dev/null &
 # An image without a shell: this one holds nothing but one small program.
 docker run -d --name "$name-none" registry.k8s.io/pause:3.10 >/dev/null &
@@ -32,7 +33,7 @@ aws_access_key_id = $key
 aws_secret_access_key = wrong
 KEYS
 export YONDER_TEST_ALPINE="$name-alpine" YONDER_TEST_DEBIAN="$name-debian" YONDER_TEST_SHELLLESS="$name-none"
-export YONDER_TEST_S3="$endpoint"
+export YONDER_TEST_S3="$endpoint" YONDER_TEST_USER="$name-user"
 if [ "${1:-}" = --window ]; then
     YONDER_TEST_KEYS="$room/home/.aws/credentials" packaging/tour.sh "${2:-places}"
 else

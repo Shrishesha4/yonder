@@ -206,6 +206,24 @@ fn alpine() {
     containers(&std::env::var("YONDER_TEST_ALPINE").unwrap())
 }
 
+fn as_root_where_it_is_needed() {
+    let name = std::env::var("YONDER_TEST_USER").unwrap();
+    let (hub, user) = (hub(Vec::new()), Source::docker(&name));
+    let room = tempfile::tempdir().unwrap();
+    std::fs::write(room.path().join("a"), "a").unwrap();
+    let copy = Task::new(
+        Action::Copy,
+        vec![Location::local(room.path().canonicalize().unwrap().join("a"))],
+        Some(Location::new(user.clone(), "/")),
+    );
+    let progress = Progress::default();
+    let out = run(&hub, &copy, &progress, &never);
+    assert_eq!(out.refused.iter().collect::<Vec<_>>(), [&user], "{:?}", out.problems);
+    let out = run(&hub, &copy.as_admin(&out, &progress).unwrap(), &Progress::default(), &never);
+    assert!(out.problems.is_empty(), "{:?}", out.problems);
+    assert_eq!(docker(&name, "stat -c '%U' /a; id -u"), "root\n1000\n");
+}
+
 fn debian() {
     containers(&std::env::var("YONDER_TEST_DEBIAN").unwrap())
 }
@@ -358,7 +376,8 @@ fn main() {
         println!("nothing to test with, so nothing to do here (see packaging/test-places.sh)");
         return;
     }
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 7] = [
+        ("as_root_where_it_is_needed", as_root_where_it_is_needed),
         ("alpine", alpine),
         ("debian", debian),
         ("no_container", no_container),

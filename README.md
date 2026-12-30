@@ -17,7 +17,8 @@ tenth of a second, and you can do everything without touching the mouse.
 
 - **Servers like folders.** Yonder can list the servers in your SSH configuration, if you allow it. Browse them, look into
   files, copy both ways, edit in your own editor. [More](docs/servers.md)
-- **Administrator mode.** Open a folder with `sudo`, here or on a server, clearly marked and only for that tab.
+- **Administrator mode.** Open a folder with `sudo`, here or on a server, clearly marked and only for that tab. If a single step
+  needs more rights than you have, Yonder offers to do just that one as administrator.
 - **Quick look.** <kbd>Space</kbd> shows code in colour, pictures, archives and folders, also from a server.
 - **Saved views.** Keep a folder with its filter, order and layout: `ext:log size:>1mb modified:<7d`
 - **Find.** A few letters find any file below a folder, while it is still being read. [Search inside files](docs/tools.md) too,
@@ -53,14 +54,14 @@ Privacy & Security → Open Anyway. Without Homebrew, take the `.zip` from the
 
 **Ubuntu 22.04, Debian 12 and newer**, on x86 (`amd64`) or ARM (`arm64`):
 
-    curl -LO https://github.com/Shrishesha4/yonder/releases/download/v0.2.0-alpha.1/yonder-0.2.0-alpha.1-linux-amd64.deb
-    sudo apt install ./yonder-0.2.0-alpha.1-linux-amd64.deb
+    curl -LO https://github.com/Shrishesha4/yonder/releases/download/v0.2.0-alpha.2/yonder-0.2.0-alpha.2-linux-amd64.deb
+    sudo apt install ./yonder-0.2.0-alpha.2-linux-amd64.deb
 
 **Other Linux** with glibc 2.35 or newer and a graphics driver for Vulkan. Take the `.tar.gz` that ends in `x86_64` or `arm64` from
 the [releases](https://github.com/Shrishesha4/yonder/releases), and copy what is in it into `~/.local`:
 
-    tar -xzf yonder-0.2.0-alpha.1-linux-x86_64.tar.gz
-    cp -r yonder-0.2.0-alpha.1-linux-x86_64/{bin,share} ~/.local/
+    tar -xzf yonder-0.2.0-alpha.2-linux-x86_64.tar.gz
+    cp -r yonder-0.2.0-alpha.2-linux-x86_64/{bin,share} ~/.local/
 
 If the window stays black, the graphics driver is too old. On Debian 12 without a graphics card, such as in a virtual machine,
 `sudo apt install -t bookworm-backports mesa-vulkan-drivers` helps, once

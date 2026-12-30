@@ -1,8 +1,9 @@
 //! Copies, moves and deletions while they run, and how to take them back.
 
 use crate::commands;
-use crate::state::{Asking, Tone, change_state, change_tags, off, toast, toast_with, yonder};
+use crate::state::{Asking, NeedsAdmin, Tone, change_state, change_tags, may_be_admin, off, toast, toast_with, yonder};
 use gpui::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -32,6 +33,8 @@ pub struct Job {
     journal: Option<Unfinished>,
     /// It broke off, and this is how to go on.
     pub unfinished: Option<Unfinished>,
+    /// What an administrator could still do, if the person said not now
+    pub refused: Option<Order>,
 }
 
 /// How to do a piece of work
@@ -62,7 +65,12 @@ pub struct Jobs {
     next: usize,
     ticking: bool,
     ticks: usize,
+    /// When an administrator's rights were last used for a single step
+    rights: HashMap<Source, Instant>,
 }
+
+/// How long the rights for a single step last, so that the next one doesn't need the password again
+const RIGHTS: Duration = Duration::from_secs(if cfg!(feature = "tour") { 2 } else { 5 * 60 });
 
 pub enum JobEvent {
     /// These folders have changed.
@@ -192,6 +200,7 @@ impl Jobs {
             last: (now, 0),
             journal: None,
             unfinished: None,
+            refused: None,
         });
         let idle = |j: &Job| !j.is_running() && j.unfinished.is_none();
         if self.list.iter().filter(|j| idle(j)).count() > 20
@@ -268,6 +277,47 @@ pub fn recall(cx: &mut App) {
         }
     });
     toast(Tone::Plain, text, Some(("Show".into(), Box::new(commands::ToggleTransfers))), cx);
+}
+
+/// Does what the usual user wasn't allowed to, after all.
+pub fn as_admin(id: usize, cx: &mut App) {
+    let jobs = yonder(cx).jobs.clone();
+    let found = jobs.update(cx, |jobs, _| {
+        let at = jobs.list.iter().position(|j| j.id == id && j.refused.is_some())?;
+        jobs.list.remove(at).refused
+    });
+    if let Some(order) = found {
+        start(order, cx);
+    }
+}
+
+/// Lets go of an administrator's rights a while after they were last used for a single step. Administrator mode that is
+/// on in a folder stays on.
+pub fn end_rights_later(root: Source, cx: &mut App) {
+    let jobs = yonder(cx).jobs.clone();
+    jobs.update(cx, |jobs, _| jobs.rights.insert(root.clone(), Instant::now()));
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(RIGHTS).await;
+            let over = cx.update(|cx| {
+                let y = yonder(cx);
+                let jobs = y.jobs.read(cx);
+                let Some(last) = jobs.rights.get(&root) else { return true };
+                let shown = y.open.iter().filter_map(|f| f.upgrade()).any(|f| f.read(cx).heading().source == root);
+                // Not in the middle of something. Then it is looked at again later.
+                if last.elapsed() < RIGHTS || shown || jobs.running() > 0 {
+                    return false;
+                }
+                y.hub.end_root(&root);
+                y.jobs.clone().update(cx, |jobs, _| jobs.rights.remove(&root));
+                true
+            });
+            if over {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 /// Goes on with a copy that broke off.
@@ -357,6 +407,10 @@ pub fn start_how(order: Order, how: How, cx: &mut App) {
     if let Some(into) = order.into.as_ref().filter(|_| copies) {
         title += &format!(" to {}", yonder(cx).name_of(into));
     }
+    if order.raised {
+        title += AS_ADMIN;
+    }
+    let cannot = cannot(&order, cx);
     // Copies of server files that are only looked at can be fetched again.
     let far = |l: &Location| l.source.is_remote();
     let passing =
@@ -391,6 +445,7 @@ pub fn start_how(order: Order, how: How, cx: &mut App) {
     changed.dedup();
     let action = order.action;
     let How { always, quiet, then } = how;
+    let mut order = order;
     let work = off(move || {
         let judge = |clash: &ops::Clash| {
             if let Some(always) = always {
@@ -400,19 +455,55 @@ pub fn start_how(order: Order, how: How, cx: &mut App) {
             asker.unbounded_send(Asking::Clash(Box::new(clash.clone()), tx)).ok()?;
             rx.recv().ok().flatten()
         };
-        ops::run(&hub, &order, &progress, &judge)
+        let mut outcome = ops::run(&hub, &order, &progress, &judge);
+        let mut answer = None;
+        if let Some(more) = order.as_admin(&outcome, &progress) {
+            let source = outcome.refused.first().cloned().unwrap_or(Source::LOCAL);
+            *progress.note.lock() = Some("Waiting for your answer".into());
+            let trash = order.action == Work::Trash;
+            let yes = may_be_admin(&asker, NeedsAdmin { source, what: cannot, deletes: trash });
+            *progress.note.lock() = None;
+            if yes && !trash {
+                progress.reset();
+                let refused = std::mem::take(&mut outcome.refused);
+                outcome.then(ops::run(&hub, &more, &progress, &judge));
+                outcome.refused = refused;
+            } else if yes {
+                // From here on it's a deletion, and not something for the trash.
+                outcome.problems.retain(|(place, _)| !more.items.iter().any(|i| place.is_inside(i)));
+            }
+            answer = Some(yes);
+            order = more;
+        }
+        (outcome, answer, order)
     });
     cx.spawn(async move |cx| {
-        let mut outcome = work.await;
+        let (mut outcome, answer, more) = work.await;
         cx.update(|cx| {
             if passing && let Some(rest) = outcome.unfinished.take() {
                 clean_up(rest, cx);
+            }
+            if answer == Some(true) {
+                let roots = outcome.refused.iter().map(|s| s.with_root(true)).collect::<Vec<_>>();
+                roots.into_iter().for_each(|root| end_rights_later(root, cx));
             }
             let said = match (action, &outcome.done[..]) {
                 (Work::Compress(_), [(_, Some(made))]) => format!("{done} {what} into “{}”", made.name()),
                 _ => format!("{done} {what}"),
             };
-            finished(id, action, &said, &outcome, changed, quiet, cx);
+            let how = Ended { quiet, declined: answer == Some(false) };
+            finished(id, action, &said, &outcome, changed, how, cx);
+            match answer {
+                Some(true) if action == Work::Trash => return start_how(more, How { always, quiet, then }, cx),
+                // What was meant for the trash is asked about each time.
+                Some(false) if !quiet && action != Work::Trash => yonder(cx).jobs.clone().update(cx, |jobs, cx| {
+                    if let Some(job) = jobs.list.iter_mut().find(|j| j.id == id) {
+                        job.refused = Some(more);
+                        cx.notify();
+                    }
+                }),
+                _ => {}
+            }
             if let Some(then) = then {
                 then(&outcome, cx);
             }
@@ -421,7 +512,40 @@ pub fn start_how(order: Order, how: How, cx: &mut App) {
     .detach();
 }
 
-fn finished(id: usize, action: Work, said: &str, outcome: &Outcome, changed: Vec<Location>, quiet: bool, cx: &mut App) {
+const AS_ADMIN: &str = " as administrator";
+
+/// What to say if the person isn't allowed to do this
+fn cannot(order: &Order, cx: &App) -> String {
+    let what = named(&order.items);
+    let into = order.into.as_ref().map(|into| {
+        let name = yonder(cx).name_of(into);
+        if into.source.is_remote() && name != into.source.label() {
+            format!("“{name}” on {}", into.source.label())
+        } else {
+            format!("“{name}”")
+        }
+    });
+    let into = into.unwrap_or_default();
+    let to = match order.action {
+        Work::Copy => format!("copy {what} to {into}"),
+        Work::Move => format!("move {what} to {into}"),
+        Work::Trash => format!("move {what} to the trash"),
+        Work::Delete => format!("delete {what}"),
+        Work::Rename => format!("rename {what}"),
+        Work::Extract => format!("unpack {what} in {into}"),
+        Work::Compress(_) => format!("pack {what} in {into}"),
+    };
+    format!("You don't have the rights to {to}.")
+}
+
+struct Ended {
+    quiet: bool,
+    /// The person was asked and said no, so they know that it didn't work.
+    declined: bool,
+}
+
+fn finished(id: usize, action: Work, said: &str, outcome: &Outcome, changed: Vec<Location>, how: Ended, cx: &mut App) {
+    let Ended { quiet, declined } = how;
     let jobs = yonder(cx).jobs.clone();
     let mut took = Duration::ZERO;
     let there = |(from, to): &(Location, Option<Location>)| Some((from.clone(), to.clone()?));
@@ -456,7 +580,7 @@ fn finished(id: usize, action: Work, said: &str, outcome: &Outcome, changed: Vec
         }
         cx.notify();
     });
-    if quiet && outcome.problems.is_empty() && outcome.unfinished.is_none() {
+    if declined || (quiet && outcome.problems.is_empty() && outcome.unfinished.is_none()) {
         return;
     }
     if outcome.unfinished.is_some() {

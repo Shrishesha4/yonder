@@ -96,14 +96,14 @@ impl Sidebar {
             .aria_selected(on)
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(ui.px(8.))
             .h(ui.row)
-            .px(px(8.))
+            .px(ui.px(8.))
             .rounded(ui.inner())
             .when(on, |d| d.bg(ui.selection_idle))
             .when(!on, |d| d.hover(|d| d.bg(ui.hover)))
             .active(|d| d.opacity(0.75))
-            .child(icon(which, px(16.), color))
+            .child(icon(which, ui.px(16.), color))
             .child(div().flex_1().min_w_0().truncate().child(name))
     }
 
@@ -123,8 +123,8 @@ impl Sidebar {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .px(px(8.))
-                    .h(px(24.))
+                    .px(ui.px(8.))
+                    .h(ui.px(24.))
                     .child(ui.heading(title))
                     .children(more),
             )
@@ -240,8 +240,8 @@ impl Sidebar {
                 ui,
             )
             .tooltip(tip(if locked { format!("{about}\nYonder changes nothing here") } else { about }))
-            .when(locked, |d| d.child(icon(Icon::lock, px(12.), ui.warning)))
-            .when(connected, |d| d.child(div().size(px(6.)).rounded_full().bg(ui.success)))
+            .when(locked, |d| d.child(icon(Icon::lock, ui.px(12.), ui.warning)))
+            .when(connected, |d| d.child(div().size(ui.px(6.)).rounded_full().bg(ui.success)))
             .on_click({
                 let place = place.clone();
                 move |e, window, cx| Shell::go(place.clone(), e.modifiers().secondary(cx), window, cx)
@@ -260,6 +260,10 @@ impl Sidebar {
             move |window, cx| Shell::go(place.clone(), true, window, cx)
         })];
         if !source.is_storage() {
+            let top = Location::new(source.clone(), "/");
+            items.push(Item::run("Open at the top, /", Icon::up, move |window, cx| {
+                Shell::go(top.clone(), false, window, cx)
+            }));
             let root = Location::new(source.with_root(true), "/");
             items.push(Item::run("Open as administrator", Icon::shield, move |window, cx| {
                 Shell::go(root.clone(), true, window, cx)
@@ -344,18 +348,18 @@ impl Sidebar {
                     .aria_label(colour.label())
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(ui.px(8.))
                     .h(ui.row)
-                    .px(px(8.))
+                    .px(ui.px(8.))
                     .rounded(ui.inner())
                     .hover(|d| d.bg(ui.hover))
                     .child(
                         div()
-                            .size(px(16.))
+                            .size(ui.px(16.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(div().size(px(10.)).rounded_full().bg(ui.tag(colour))),
+                            .child(div().size(ui.px(10.)).rounded_full().bg(ui.tag(colour))),
                     )
                     .child(div().flex_1().child(colour.label()))
                     .child(div().text_size(ui.small()).text_color(ui.muted).child(text::count(count)))
@@ -387,7 +391,7 @@ impl Sidebar {
                 };
                 div()
                     .flex_none()
-                    .w(px(34.))
+                    .w(ui.px(34.))
                     .h(px(4.))
                     .rounded_full()
                     .overflow_hidden()
@@ -402,7 +406,7 @@ impl Sidebar {
                 .when(volume.ejectable, |d| {
                     d.child(
                         tool("eject", Icon::eject, false, ui)
-                            .size(px(20.))
+                            .size(ui.px(20.))
                             .aria_label("Eject")
                             .tooltip(tip("Eject"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -416,7 +420,7 @@ impl Sidebar {
 }
 
 fn hint(text: impl Into<SharedString>, ui: &Rc<Ui>) -> AnyElement {
-    div().px(px(8.)).pb_1().text_size(ui.small()).text_color(ui.muted).child(text.into()).into_any_element()
+    div().px(ui.px(8.)).pb_1().text_size(ui.small()).text_color(ui.muted).child(text.into()).into_any_element()
 }
 
 pub fn set_read_only(source: &Source, on: bool, cx: &mut App) {
@@ -468,9 +472,9 @@ impl Render for Sidebar {
         let (favourites, views, disks) = (self.favourites(&ui, cx), self.views(&ui, cx), self.disks(&ui, cx));
         let tags = self.tags(&ui, cx);
         let servers = self.servers(&ui, cx);
-        let save = command_tool("save_view", Icon::plus, false, true, &ui).size(px(20.)).into_any_element();
+        let save = command_tool("save_view", Icon::plus, false, true, &ui).size(ui.px(20.)).into_any_element();
         let more = tool("more-places", Icon::plus, false, &ui)
-            .size(px(20.))
+            .size(ui.px(20.))
             .aria_label("Servers, containers and storage")
             .tooltip(tip("Servers, containers and storage"))
             .on_click(more_places)
@@ -486,13 +490,13 @@ impl Render for Sidebar {
                 .id(id)
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(ui.px(8.))
                 .h(ui.row)
-                .px(px(8.))
+                .px(ui.px(8.))
                 .rounded(ui.inner())
                 .text_color(ui.muted)
                 .hover(|d| d.bg(ui.hover).text_color(ui.text))
-                .child(icon(which, px(16.), ui.muted))
+                .child(icon(which, ui.px(16.), ui.muted))
                 .child(name)
                 .tooltip(tip(about))
         };
@@ -537,7 +541,7 @@ impl Render for Sidebar {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .px(px(8.))
+                    .px(ui.px(8.))
                     .child(favourites_area)
                     .child(self.section("Saved views", Some(save), views, &ui))
                     .child(self.section("Servers", Some(more), servers, &ui))

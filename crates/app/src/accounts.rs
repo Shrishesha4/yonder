@@ -242,7 +242,7 @@ impl Render for NewStorage {
         let ui = ui(cx);
         let this = cx.entity();
         let input = |input: &Entity<Input>| {
-            field(&ui, input.focus_handle(cx).is_focused(window)).h(px(30.)).child(input.clone())
+            field(&ui, input.focus_handle(cx).is_focused(window)).h(ui.px(30.)).child(input.clone())
         };
         let service = segments(
             "service",
@@ -305,7 +305,7 @@ impl Render for NewStorage {
             }))
             .flex()
             .flex_col()
-            .w(px(560.))
+            .w(ui.px(560.))
             .on_action(cx.listener(|_, _: &Cancel, window, cx| sheet::close(window, cx)))
             .child(sheet::head(Icon::bucket, "Add a storage", "", &ui))
             .child(
@@ -343,7 +343,7 @@ impl Render for NewStorage {
                             .flex_1()
                             .min_w_0()
                             .gap_2()
-                            .child(icon(Icon::warning, px(15.), ui.danger))
+                            .child(icon(Icon::warning, ui.px(15.), ui.danger))
                             .child(div().flex_1().min_w_0().text_color(ui.danger).child(problem.clone())),
                         None => div().flex_1(),
                     })

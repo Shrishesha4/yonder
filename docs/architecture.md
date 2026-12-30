@@ -21,6 +21,10 @@ a path.
 **Read-only.** Whoever asks for the files of a server, container or storage gets them through
 [`guard.rs`](../crates/core/src/guard.rs), which refuses every change if that place is locked. So a new feature can't forget it.
 
+**Too few rights.** An error that means “not allowed” carries the place that said so (`fs.rs`). The core never asks anyone:
+[`ops.rs`](../crates/core/src/ops.rs) works out what is left to do and as whom, and the window asks the person. That way the
+question is about the machine that refused, and nothing that already arrived is copied twice.
+
 **Listing.** A folder becomes a [`Listing`](../crates/core/src/entry.rs): one block of text with all names, and a small
 record per file. On macOS the system hands over names, sizes and dates of many files at once (`getattrlistbulk`). Elsewhere
 several threads share the work.
@@ -76,6 +80,8 @@ others, and report back. If you open another folder before the first has arrived
 - `prefs.rs`: the settings
 - `commands.rs`: every action with its name and keys. Menus, the command list and [the documentation](shortcuts.md) are made
   from it
+
+Lengths go through `ui.px()` in `style.rs`, so that they grow with the text. Fixed ones are for hairlines and scroll bars.
 
 Only what can be seen is laid out, so a folder with 100,000 files costs as much per frame as one with 30.
 

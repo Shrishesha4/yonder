@@ -6,18 +6,19 @@ use crate::icons::{Icon, icon};
 use crate::input::{Input, InputEvent};
 use crate::jobs::JobEvent;
 use crate::shell::Shell;
-use crate::state::{Asking, Tone, off, toast, yonder};
+use crate::state::{Asking, NeedsAdmin, Tone, off, small_change, toast, yonder};
 use crate::style::{Ui, ui};
-use crate::widgets::{Look, button, field, segments, switch};
+use crate::widgets::{Look, Seen, button, field, segments, switch};
 use gpui::{prelude::*, *};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use yonder_core::archive::Format;
+use yonder_core::fs::is_stopped;
 use yonder_core::ops::{Choice, Clash, ClashAnswer};
 use yonder_core::ssh::{Lane, Question, QuestionKind};
 use yonder_core::walk::Counting;
-use yonder_core::{Entry, Kind, Location, Meta, text};
+use yonder_core::{Entry, Kind, Location, Meta, Source, text};
 use zeroize::Zeroizing;
 
 type Yes = Box<dyn FnOnce(&mut Window, &mut App)>;
@@ -34,6 +35,10 @@ enum What {
         clash: Box<Clash>,
         all: bool,
         answer: crossbeam_channel::Sender<ClashAnswer>,
+    },
+    Admin {
+        needs: NeedsAdmin,
+        answer: crossbeam_channel::Sender<bool>,
     },
     Confirm {
         title: SharedString,
@@ -116,6 +121,7 @@ impl Dialog {
                 this
             }
             Asking::Clash(clash, answer) => Self::build(What::Clash { clash, all: false, answer }, cx),
+            Asking::Admin(needs, answer) => Self::build(What::Admin { needs, answer }, cx),
             Asking::Key(..) => unreachable!("nobody is asked for this"),
         }
     }
@@ -277,6 +283,7 @@ impl Dialog {
                 };
                 let _ = answer.send(Some(text));
             }
+            What::Admin { answer, .. } => _ = answer.send(true),
             What::Confirm { yes, .. } => {
                 if let Some(yes) = yes.take() {
                     window.defer(cx, yes);
@@ -311,6 +318,7 @@ impl Dialog {
         match &mut self.what {
             What::Ssh { answer, .. } => _ = answer.send(None),
             What::Clash { answer, .. } => _ = answer.send(None),
+            What::Admin { answer, .. } => _ = answer.send(false),
             What::Info(info) => info.stop.store(true, Relaxed),
             _ => {}
         }
@@ -330,17 +338,20 @@ impl Dialog {
         let new = old ^ bit;
         info.mode = Some(new);
         cx.notify();
-        let (place, hub) = (info.items[0].0.clone(), yonder(cx).hub.clone());
+        let place = info.items[0].0.clone();
         let parent = place.parent();
-        let work = off(move || hub.fs(&place.source, Lane::Browse)?.set_mode(&place.path, new));
+        let what = format!("Only its owner can change what others may do with “{}”.", place.name());
+        let work = small_change(&place.clone(), Lane::Browse, what, move |fs| fs.set_mode(&place.path, new), cx);
         cx.spawn(async move |this, cx| {
-            let result = work.await;
+            let (result, _) = work.await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(e) = result {
                     if let What::Info(info) = &mut this.what {
                         info.mode = Some(old);
                     }
-                    toast(Tone::Bad, plain(&e), None, cx);
+                    if !is_stopped(&e) {
+                        toast(Tone::Bad, plain(&e), None, cx);
+                    }
                 }
                 yonder(cx).jobs.clone().update(cx, |_, cx| cx.emit(JobEvent::Changed(parent.into_iter().collect())));
                 cx.notify();
@@ -375,15 +386,15 @@ impl Dialog {
             .child(question.text.trim().to_string());
         let input = input.as_ref().map(|i| {
             field(ui, i.focus_handle(cx).is_focused(window))
-                .h(px(32.))
-                .child(icon(Icon::lock, px(14.), ui.muted))
+                .h(ui.px(32.))
+                .child(icon(Icon::lock, ui.px(14.), ui.muted))
                 .child(i.clone())
         });
         let note = sudo.then(|| {
             div()
                 .text_size(ui.small())
                 .text_color(ui.muted)
-                .child("Yonder doesn't keep the password. The rights last until you end them or quit.")
+                .child("Yonder doesn't keep the password. The rights last as long as administrator mode does, and about five minutes after the last use.")
         });
         self.frame(which, color, title, ui).child(body).children(input).children(note).child(self.buttons(
             yes,
@@ -393,9 +404,42 @@ impl Dialog {
         ))
     }
 
+    fn admin(&self, needs: &NeedsAdmin, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Div {
+        let how = match &needs.source {
+            Source::Docker { .. } => "Yonder can do it as root in the container.".to_string(),
+            Source::Ssh { host, .. } => {
+                format!(
+                    "Yonder can do it as administrator, with sudo. If {host} wants a password for that, it asks next."
+                )
+            }
+            _ => "Yonder can do it as administrator, with sudo. It asks for your password next.".into(),
+        };
+        let text = |text: String| div().text_color(ui.muted).child(text);
+        let title = "That needs administrator rights";
+        let frame = self.frame(Icon::shield, ui.warning, title, ui).child(div().child(needs.what.clone()));
+        let (yes, look) = match needs.deletes {
+            true => ("Delete as administrator", Look::Danger),
+            false => ("Do it as administrator", Look::Main),
+        };
+        let note = needs
+            .deletes
+            .then(|| text("An administrator has no trash, so this deletes for good.".into()).text_color(ui.danger));
+        frame.child(text(how)).children(note).child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_1()
+                .child(button("no", "Not now", Look::Plain, ui).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
+                .child(
+                    button("yes", yes, look, ui).on_click(cx.listener(|this, _, window, cx| this.accept(window, cx))),
+                ),
+        )
+    }
+
     fn frame(&self, which: Icon, color: Hsla, title: impl Into<SharedString>, ui: &Rc<Ui>) -> Div {
-        div().flex().flex_col().gap_3().p_5().w(px(440.)).child(
-            div().flex().items_center().gap_2().child(icon(which, px(20.), color)).child(
+        div().relative().seen("dialog").flex().flex_col().gap_3().p_5().w(ui.px(440.)).child(
+            div().flex().items_center().gap_2().child(icon(which, ui.px(20.), color)).child(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -464,7 +508,7 @@ impl Dialog {
             );
         }
         self.frame(Icon::warning, ui.warning, format!("“{name}” is already there"), ui)
-            .w(px(520.))
+            .w(ui.px(520.))
             .child(div().flex().gap_2().child(side("Coming", true)).child(side("There", false)))
             .child(div().text_color(ui.muted).child(hint))
             .child(
@@ -522,7 +566,7 @@ impl Dialog {
             div()
                 .flex()
                 .gap_3()
-                .child(div().w(px(84.)).flex_none().text_color(ui.muted).child(name))
+                .child(div().w(ui.px(84.)).flex_none().text_color(ui.muted).child(name))
                 .child(div().flex_1().min_w_0().child(value))
         });
         let has_rights = (cfg!(unix) || first.source.is_remote()) && !first.source.is_storage();
@@ -537,7 +581,7 @@ impl Dialog {
                         .aria_label(format!("{who} may {what}"))
                         .aria_toggled(if on { Toggled::True } else { Toggled::False })
                         .px_2()
-                        .h(px(24.))
+                        .h(ui.px(24.))
                         .flex()
                         .items_center()
                         .rounded(ui.inner())
@@ -552,7 +596,7 @@ impl Dialog {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(div().w(px(84.)).mr_2().text_color(ui.muted).child(who))
+                    .child(div().w(ui.px(84.)).mr_2().text_color(ui.muted).child(who))
                     .child(cell("read", 4))
                     .child(cell("write", 2))
                     .child(cell(run, 1))
@@ -587,6 +631,7 @@ impl Drop for Dialog {
         match &self.what {
             What::Ssh { answer, .. } => _ = answer.try_send(None),
             What::Clash { answer, .. } => _ = answer.try_send(None),
+            What::Admin { answer, .. } => _ = answer.try_send(false),
             What::Info(info) => info.stop.store(true, Relaxed),
             _ => {}
         }
@@ -599,6 +644,7 @@ impl Render for Dialog {
         let body = match &self.what {
             What::Ssh { question, input, .. } => self.ssh(question, input, window, &ui, cx),
             What::Clash { clash, all, .. } => self.clash(clash, *all, &ui, cx),
+            What::Admin { needs, .. } => self.admin(needs, &ui, cx),
             What::Confirm { title, text, button, danger, .. } => {
                 let (which, color) = if *danger { (Icon::trash, ui.danger) } else { (Icon::info, ui.accent) };
                 self.frame(which, color, title.clone(), &ui)
@@ -608,7 +654,7 @@ impl Render for Dialog {
             What::Name { title, button, input, .. } => {
                 let focused = input.focus_handle(cx).is_focused(window);
                 self.frame(Icon::bookmark, ui.accent, title.clone(), &ui)
-                    .child(field(&ui, focused).h(px(32.)).child(input.clone()))
+                    .child(field(&ui, focused).h(ui.px(32.)).child(input.clone()))
                     .child(self.buttons(button.clone(), Look::Main, &ui, cx))
             }
             What::Pack { about, input, format, .. } => {
@@ -635,7 +681,7 @@ impl Render for Dialog {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(field(&ui, focused).h(px(32.)).flex_1().child(input.clone()))
+                            .child(field(&ui, focused).h(ui.px(32.)).flex_1().child(input.clone()))
                             .child(formats),
                     )
                     .child(self.buttons("Pack", Look::Main, &ui, cx))

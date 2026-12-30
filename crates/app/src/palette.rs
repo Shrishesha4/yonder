@@ -241,7 +241,19 @@ impl Palette {
                 known.push(place.clone());
             }
         }
-        all.extend(known.into_iter().map(|p| row(p, String::new(), cx)));
+        all.extend(known.iter().map(|p| row(p.clone(), String::new(), cx)));
+        let home = y.hub.open(&self.base.source).map(|fs| fs.home());
+        let home = home.or_else(|| (self.base.source == Source::LOCAL).then(yonder_core::config::home));
+        for (path, title, which) in [
+            ((cfg!(unix) || self.base.source.is_remote()).then(|| "/".into()), y.top_of(&self.base.source), None),
+            (home, "Home".into(), Some(Icon::home)),
+        ] {
+            let place = path.map(|path: std::path::PathBuf| Location::new(self.base.source.clone(), path));
+            let Some(place) = place.filter(|p| !known.contains(p) && *p != self.base) else { continue };
+            let detail = y.short(&place);
+            let (icon, color) = mark_of(&place, &ui);
+            all.push(Row { icon: which.unwrap_or(icon), color, title, detail, act: Act::Go(place) });
+        }
         let far = y.settings.storage.iter().map(|s| Location::new(Source::s3(&s.name), "/"));
         let far = far.chain(y.containers.iter().flatten().map(|c| Location::new(Source::docker(&c.name), "/")));
         for place in far {
@@ -417,8 +429,8 @@ impl Palette {
             .aria_selected(on)
             .flex()
             .items_center()
-            .gap(px(10.))
-            .h(ROW)
+            .gap(ui.px(10.))
+            .h(ui.px(ROW))
             .px_2()
             .rounded(ui.inner())
             .when(on, |d| d.bg(ui.accent.opacity(0.2)))
@@ -432,7 +444,7 @@ impl Palette {
                 this.marked = at;
                 this.accept(e.modifiers().secondary(cx), window, cx)
             }))
-            .child(icon(row.icon, px(16.), row.color))
+            .child(icon(row.icon, ui.px(16.), row.color))
             .child(div().flex_none().max_w(relative(0.62)).truncate().child(text::show(row.title.as_ref())))
             .child(
                 div()
@@ -450,10 +462,10 @@ impl Palette {
     }
 }
 
-const ROW: Pixels = px(32.);
+const ROW: f32 = 32.;
 
 impl Render for Palette {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = ui(cx);
         let count = self.count();
         self.marked = self.marked.min(count.saturating_sub(1));
@@ -475,7 +487,9 @@ impl Render for Palette {
             }
             _ => None,
         };
-        let height = ROW * count.min(11) as f32;
+        // What is above and below the rows has to fit in the window as well.
+        let most = (window.viewport_size().height - px(74.) - ui.px(110.)) / ui.px(ROW);
+        let height = ui.px(ROW) * (count.min(11) as f32).min(most.floor().max(1.));
         let rows = {
             let ui = ui.clone();
             uniform_list(
@@ -490,8 +504,7 @@ impl Render for Palette {
             .id("palette")
             .key_context("Palette")
             .role(Role::Dialog)
-            .w(px(620.))
-            .max_w(relative(0.94))
+            .w(ui.px(620.))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -517,11 +530,11 @@ impl Render for Palette {
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .h(px(46.))
+                    .gap(ui.px(10.))
+                    .h(ui.px(46.))
                     .px_4()
                     .text_size(ui.size * 1.15)
-                    .child(icon(which, px(18.), ui.accent))
+                    .child(icon(which, ui.px(18.), ui.accent))
                     .child(self.input.clone())
                     .when(busy, |d| {
                         d.child(div().absolute().bottom_0().left_0().w_full().h(px(2.)).child(running(

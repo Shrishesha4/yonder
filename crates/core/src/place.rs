@@ -69,6 +69,11 @@ impl Source {
         }
     }
 
+    /// Whether there is an administrator whose rights could be asked for.
+    pub fn can_be_root(&self) -> bool {
+        !self.is_root() && !self.is_storage() && (self.is_remote() || cfg!(unix))
+    }
+
     /// The server's name in the SSH configuration, if it is one.
     pub fn host(&self) -> Option<&str> {
         match self {
@@ -125,6 +130,23 @@ impl Location {
         // Above `~`, which a server hasn't looked up yet, nothing is known.
         let parent = self.path.parent().filter(|p| !p.as_os_str().is_empty())?;
         Some(Self { source: self.source.clone(), path: parent.to_path_buf() })
+    }
+
+    /// The same place, as administrator or as the usual user.
+    pub fn with_root(&self, root: bool) -> Self {
+        Self::new(self.source.with_root(root), self.path.clone())
+    }
+
+    /// Whether both are the same folder or file, whoever is asking.
+    pub fn is_same_place(&self, other: &Location) -> bool {
+        self.path == other.path && self.source.same_machine(&other.source)
+    }
+
+    /// All folders on the way here, from the top of the disk down to this one.
+    pub fn way(&self) -> Vec<Self> {
+        let mut way: Vec<Self> = std::iter::successors(Some(self.clone()), Location::parent).collect();
+        way.reverse();
+        way
     }
 
     pub fn name(&self) -> String {

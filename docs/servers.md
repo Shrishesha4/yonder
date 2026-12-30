@@ -37,10 +37,33 @@ moving, renaming, permissions. Some differences:
 - **Changes** made by others show up within ten seconds. How often Yonder looks is a setting.
 - **Terminal.** “Open a terminal here” signs in with `ssh` and starts in that folder.
 
+## Getting around
+
+A server opens in your home folder there. Everything above it is open to you too, as far as your rights go: click the server's
+name in front of the path for `/`, or any folder in the path bar below the files, or press <kbd>Cmd+Up</kbd> or
+<kbd>Alt+Up</kbd> for the enclosing folder. <kbd>Cmd+Option+Up</kbd> or <kbd>Ctrl+Alt+Home</kbd> goes straight to the top.
+
+## When you don't have the rights
+
+If a server, a container or your own computer refuses something, Yonder asks whether to do it as administrator. That goes for
+copying, moving, deleting, renaming, new files and folders, permissions, saving a file back, quick look, and opening a folder.
+Nothing happens before you say yes, and then only what was refused is done again. If you say no to a copy, a move or a
+deletion, the offer stays in the list of transfers.
+
+- On servers and on your own computer, it uses `sudo`, which may ask for your password. The rights end about five
+  minutes after the last step.
+- In containers, it works as root.
+- An administrator has no trash. What was meant for the trash is deleted for good, and the question says so.
+- A [read-only](#read-only-servers) place stays read-only, and there is no offer.
+- On a Mac, folders such as Documents can be closed to apps by the privacy settings. No administrator can change that from
+  outside, so Yonder shows you the way to the settings instead.
+
+[Your own commands](tools.md#your-own-commands) aren't covered by this. They run with the rights of the folder they start in.
+
 ## Administrator mode
 
-<kbd>Ctrl+Cmd+A</kbd> or <kbd>Ctrl+Shift+A</kbd> opens the same folder as root, here or on a server. The path gets a border in
-the warning colour and says “Administrator” for as long as it lasts. Click that to give the rights back.
+To look around with those rights, switch the whole tab over. <kbd>Ctrl+Cmd+A</kbd> or <kbd>Ctrl+Shift+A</kbd> opens the same folder as root, here or on a server. The path gets a border in
+the warning colour and a shield for as long as it lasts. Click the shield to give the rights back.
 
 It runs the `sftp-server` program of that computer with `sudo`. It asks for the password if `sudo` does. What you may do is
 decided by `sudo` there, not by Yonder. The rights belong to the tab, other tabs keep the usual ones. This needs `sudo`, so it

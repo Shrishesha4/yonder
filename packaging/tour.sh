@@ -10,6 +10,8 @@ mkdir -p "$out"
 rm -f "$out"/failed-*.png
 cargo build -p yonder --features tour --target-dir target/tour
 room=$(cd "$(mktemp -d)" && pwd -P)
+# The path to the made-up home folder can be seen in the pictures for the documentation.
+if [ "${1:-}" = pictures ]; then rm -rf "$room"; room=/private/tmp/people; mkdir "$room"; fi
 trap 'rm -rf "$room"' EXIT
 # macOS keeps compiled shaders in its own cache folder.
 caches=$(cd "$(getconf DARWIN_USER_CACHE_DIR)" && pwd -P)
@@ -20,8 +22,10 @@ rules="(version 1)(allow default)(deny file-write*)
 [ -n "${YONDER_TEST_ALPINE:-}" ] || export DOCKER_HOST="unix://$room/no-docker"
 
 walk() {
-    mkdir -p "$room/$1/home" "$room/$1/tmp"
-    HOME="$room/$1/home" YONDER_HOME="$room/$1/home" TMPDIR="$room/$1/tmp" YONDER_TOUR="$out" GROUP="$1" ONLY="${ONLY:-}" \
+    local home="$room/$1/home"
+    [ "$1" != pictures ] || home="$room/ada"
+    mkdir -p "$home" "$room/$1/tmp"
+    HOME="$home" YONDER_HOME="$home" TMPDIR="$room/$1/tmp" YONDER_TOUR="$out" GROUP="$1" ONLY="${ONLY:-}" \
         sandbox-exec -p "$rules" "$PWD/target/tour/debug/yonder" >"$room/$1.txt" 2>&1
 }
 failed=0

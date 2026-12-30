@@ -162,6 +162,8 @@ pub struct Look {
     pub motion: Motion,
     /// Icons in the colour of their kind, or all in the text's colour.
     pub colorful_icons: bool,
+    /// The whole path below the files
+    pub path_bar: bool,
 }
 
 impl Default for Look {
@@ -174,6 +176,7 @@ impl Default for Look {
             radius: 7.0,
             motion: Motion::Normal,
             colorful_icons: true,
+            path_bar: true,
         }
     }
 }

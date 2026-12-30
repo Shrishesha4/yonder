@@ -1,9 +1,10 @@
-//! Keeps servers that are set to read-only from being changed, whatever part of Yonder tries to.
+//! Keeps servers that are set to read-only from being changed, whatever part of Yonder tries to. Also notes on every
+//! refusal which place it came from, so that Yonder can offer to do the same as administrator there.
 //!
 //! Every file system that isn't on this computer's own disks is reached through this. So a new feature can't forget it.
 
 use crate::entry::Listing;
-use crate::fs::{Fs, Meta, Sink, Space, Ticker};
+use crate::fs::{Fs, Meta, Sink, Space, Ticker, from_place};
 use crate::place::Source;
 use parking_lot::RwLock;
 use std::collections::HashSet;
@@ -45,6 +46,22 @@ impl Guarded {
         self.locks.check(self.inner.source())?;
         Ok(&*self.inner)
     }
+
+    fn told<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        result.map_err(|e| from_place(e, self.inner.source()))
+    }
+}
+
+/// Some places only refuse once somebody starts to read.
+struct GuardedReader {
+    inner: Box<dyn Read + Send>,
+    source: Source,
+}
+
+impl Read for GuardedReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buffer).map_err(|e| from_place(e, &self.source))
+    }
 }
 
 /// Checks again with every piece of a file.
@@ -57,12 +74,12 @@ struct GuardedSink {
 impl Sink for GuardedSink {
     fn write(&mut self, data: &[u8]) -> io::Result<()> {
         self.locks.check(&self.source)?;
-        self.inner.write(data)
+        self.inner.write(data).map_err(|e| from_place(e, &self.source))
     }
 
     fn finish(self: Box<Self>) -> io::Result<()> {
         self.locks.check(&self.source)?;
-        self.inner.finish()
+        self.inner.finish().map_err(|e| from_place(e, &self.source))
     }
 }
 
@@ -82,83 +99,84 @@ impl Fs for Guarded {
     }
 
     fn list(&self, dir: &Path) -> io::Result<Listing> {
-        self.inner.list(dir)
+        self.told(self.inner.list(dir))
     }
 
     fn stat(&self, path: &Path, follow: bool) -> io::Result<Meta> {
-        self.inner.stat(path, follow)
+        self.told(self.inner.stat(path, follow))
     }
 
     fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
-        self.inner.read_link(path)
+        self.told(self.inner.read_link(path))
     }
 
     fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
-        self.inner.canonical(path)
+        self.told(self.inner.canonical(path))
     }
 
     fn space(&self, path: &Path) -> io::Result<Space> {
-        self.inner.space(path)
+        self.told(self.inner.space(path))
     }
 
     fn read_range(&self, path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>> {
-        self.inner.read_range(path, at, len)
+        self.told(self.inner.read_range(path, at, len))
     }
 
     fn reader_at(&self, path: &Path, at: u64) -> io::Result<Box<dyn Read + Send>> {
-        self.inner.reader_at(path, at)
+        let inner = self.told(self.inner.reader_at(path, at))?;
+        Ok(Box::new(GuardedReader { inner, source: self.inner.source().clone() }))
     }
 
     fn make_dir(&self, path: &Path) -> io::Result<()> {
-        self.open()?.make_dir(path)
+        self.told(self.open()?.make_dir(path))
     }
 
     fn writer(&self, path: &Path, mode: u32) -> io::Result<Box<dyn Sink>> {
-        Ok(self.sink(self.open()?.writer(path, mode)?))
+        Ok(self.sink(self.told(self.open()?.writer(path, mode))?))
     }
 
     fn overwrite(&self, path: &Path) -> io::Result<Box<dyn Sink>> {
-        Ok(self.sink(self.open()?.overwrite(path)?))
+        Ok(self.sink(self.told(self.open()?.overwrite(path))?))
     }
 
     fn append(&self, path: &Path, at: u64) -> io::Result<Box<dyn Sink>> {
-        Ok(self.sink(self.open()?.append(path, at)?))
+        Ok(self.sink(self.told(self.open()?.append(path, at))?))
     }
 
     fn make_link(&self, target: &Path, link: &Path) -> io::Result<()> {
-        self.open()?.make_link(target, link)
+        self.told(self.open()?.make_link(target, link))
     }
 
     fn rename(&self, from: &Path, to: &Path, replace: bool) -> io::Result<()> {
-        self.open()?.rename(from, to, replace)
+        self.told(self.open()?.rename(from, to, replace))
     }
 
     fn remove_file(&self, path: &Path) -> io::Result<()> {
-        self.open()?.remove_file(path)
+        self.told(self.open()?.remove_file(path))
     }
 
     fn remove_files(&self, paths: &[PathBuf], each: &mut dyn FnMut(&Path, io::Result<()>)) {
         match self.open() {
-            Ok(fs) => fs.remove_files(paths, each),
+            Ok(fs) => fs.remove_files(paths, &mut |path, result| each(path, self.told(result))),
             Err(_) => paths.iter().for_each(|p| each(p, Err(refused(self.source())))),
         }
     }
 
     fn remove_dir(&self, path: &Path) -> io::Result<()> {
-        self.open()?.remove_dir(path)
+        self.told(self.open()?.remove_dir(path))
     }
 
     fn set_mode(&self, path: &Path, mode: u32) -> io::Result<()> {
-        self.open()?.set_mode(path, mode)
+        self.told(self.open()?.set_mode(path, mode))
     }
 
     fn set_modified(&self, path: &Path, modified: i64) -> io::Result<()> {
-        self.open()?.set_modified(path, modified)
+        self.told(self.open()?.set_modified(path, modified))
     }
 
     fn copy_file(&self, from: &Path, to: &Path, ticker: &Ticker) -> Option<io::Result<()>> {
         match self.open() {
-            Ok(fs) => fs.copy_file(from, to, ticker),
+            Ok(fs) => fs.copy_file(from, to, ticker).map(|result| self.told(result)),
             Err(e) => Some(Err(e)),
         }
     }

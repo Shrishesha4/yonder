@@ -25,6 +25,8 @@ macro_rules! hues {
             pub font: SharedString,
             pub mono: SharedString,
             pub size: Pixels,
+            /// How much larger than usual the text is. What has text in it grows with it.
+            pub scale: f32,
             pub row: Pixels,
             pub radius: Pixels,
             /// How long movements take, compared with usual. 0 is no motion.
@@ -45,6 +47,7 @@ macro_rules! hues {
                     font: look.font.clone().unwrap_or_else(|| ".SystemUIFont".into()).into(),
                     mono: look.mono_font.clone().unwrap_or_else(|| MONO.into()).into(),
                     size: px(size),
+                    scale: (size / 13.0).max(0.85),
                     row: px((size * room).round()),
                     radius: px(look.radius.clamp(0.0, 16.0)),
                     pace: match look.motion {
@@ -137,6 +140,11 @@ impl Ui {
         SpringConfig::new(420.0 * speed * speed, 36.0 * speed, 1.0)
     }
 
+    /// A length that fits the size of the text
+    pub fn px(&self, length: f32) -> Pixels {
+        px((length * self.scale).round())
+    }
+
     pub fn small(&self) -> Pixels {
         self.size * 0.86
     }
@@ -144,6 +152,11 @@ impl Ui {
     /// Corners of things inside other things
     pub fn inner(&self) -> Pixels {
         (self.radius - px(2.0)).max(px(0.0))
+    }
+
+    /// Corners of boxes that hold other things. Square if the others are.
+    pub fn outer(&self) -> Pixels {
+        if self.radius > px(0.) { self.radius + px(3.0) } else { px(0.) }
     }
 
     pub fn class(&self, class: Class) -> Hsla {
@@ -189,7 +202,7 @@ impl Ui {
 
     /// A box that floats above the rest.
     pub fn floating(&self) -> Div {
-        div().bg(self.raised).border_1().border_color(self.border).rounded(self.radius + px(3.0)).shadow_lg().occlude()
+        div().bg(self.raised).border_1().border_color(self.border).rounded(self.outer()).shadow_lg().occlude()
     }
 
     pub fn heading(&self, text: impl Into<SharedString>) -> Div {

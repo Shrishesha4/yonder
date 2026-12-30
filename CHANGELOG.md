@@ -1,5 +1,19 @@
 # Changes
 
+## 0.2.0-alpha.2 (2026-12-31)
+
+- If you don't have the rights for something, Yonder offers to do it as administrator: copying, moving, deleting, renaming, new
+  files and folders, permissions, saving back, quick look and opening a folder. On servers and here with `sudo`, in containers
+  as root. Only what was refused is done again. If the Mac's privacy settings are the reason, it leads you there instead
+- A path bar below the files, all the way from the top. Click a folder in it to go there, or drop files on it
+- `/` is one click away, here, on servers and in containers: in the path bar, on the server's name, in “Go to”, or with
+  <kbd>Cmd+Option+Up</kbd> or <kbd>Ctrl+Alt+Home</kbd>
+- Everything grows and shrinks with the size of the text, not only the letters
+- Fixed: moving one slider in the settings moved the others too, and dragging one scroll bar scrolled other lists
+- Fixed: in narrow halves, the path was covered by the filter
+- Fixed: messages covered the last files of a list
+- Fixed: going up twice quickly on a slow server went up only once
+
 ## 0.2.0-alpha.1 (2026-12-30)
 
 New tools, more places, and packages to install.

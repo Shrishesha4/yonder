@@ -8,11 +8,11 @@
 
 use crate::config::Unfinished;
 use crate::entry::{Kind, extension};
-use crate::fs::{Fs, Meta, Ticker, is_stopped, stopped};
+use crate::fs::{Fs, Meta, Ticker, is_stopped, plain, refused_by, stopped};
 use crate::place::{Location, Source, join};
 use crate::ssh::{Hub, Lane};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -46,17 +46,47 @@ pub struct Task {
     pub targets: Vec<(Location, Location)>,
     /// What to call a new archive, without its ending
     pub name: String,
+    /// The second try, as administrator
+    pub raised: bool,
 }
 
 impl Task {
     pub fn new(action: Action, items: Vec<Location>, into: Option<Location>) -> Self {
-        Self { action, items, into, again: None, targets: Vec::new(), name: String::new() }
+        Self { action, items, into, again: None, targets: Vec::new(), name: String::new(), raised: false }
     }
 
     /// Goes on with a copy that broke off.
     pub fn again(from: Unfinished) -> Self {
         let action = if from.moving { Action::Move } else { Action::Copy };
         Self { again: Some(from.clone()), ..Self::new(action, from.items, Some(from.into)) }
+    }
+
+    /// What is left to do because rights were missing, as the administrator of the places that refused. None if that
+    /// isn't what went wrong. There is no trash for an administrator, so what was meant for it is deleted for good.
+    pub fn as_admin(&self, out: &Outcome, progress: &Progress) -> Option<Self> {
+        if self.raised || out.refused.is_empty() || out.stopped || out.unfinished.is_some() {
+            return None;
+        }
+        let up =
+            |l: &Location| l.with_root(l.source.is_root() || out.refused.iter().any(|r| r.same_machine(&l.source)));
+        let pairs = |all: &[(Location, Location)]| all.iter().map(|(a, b)| (up(a), up(b))).collect::<Vec<_>>();
+        let left = self.items.iter().filter(|i| !out.done.iter().any(|(done, _)| done == *i));
+        let items: Vec<Location> = left.map(up).collect();
+        let into = self.into.as_ref().map(up);
+        let action = if self.action == Action::Trash { Action::Delete } else { self.action };
+        // What has arrived already isn't copied a second time, and nobody is asked again where it goes.
+        let again = match (action, &into) {
+            (Action::Copy | Action::Move, Some(into)) => Some(Unfinished {
+                moving: action == Action::Move,
+                items: items.clone(),
+                into: into.clone(),
+                targets: pairs(&progress.targets.lock()),
+                parts: Vec::new(),
+            }),
+            _ => None,
+        };
+        let targets = pairs(&self.targets);
+        Some(Self { action, items, into, again, targets, name: self.name.clone(), raised: true })
     }
 }
 
@@ -75,6 +105,15 @@ pub struct Progress {
     pub parts: Mutex<HashSet<Location>>,
     /// Where each item goes, once that is decided
     pub targets: Mutex<Vec<(Location, Location)>>,
+}
+
+impl Progress {
+    /// Back to nothing done, for another try.
+    pub fn reset(&self) {
+        for number in [&self.ticker.bytes, &self.total_bytes, &self.files, &self.total_files] {
+            number.store(0, Relaxed);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,10 +154,54 @@ pub struct Outcome {
     /// How many of those replaced something or were put together with a folder that was there. That can't be undone.
     pub mixed: usize,
     pub problems: Vec<(Location, String)>,
+    /// Places where the person has too few rights, and an administrator may have enough
+    pub refused: BTreeSet<Source>,
     pub skipped: usize,
     pub stopped: bool,
     /// The connection broke, and this is how to go on.
     pub unfinished: Option<Unfinished>,
+}
+
+impl Outcome {
+    fn failed(&mut self, place: &Location, e: &io::Error) {
+        self.refused.extend(helped_by_admin(e, &place.path));
+        self.problems.push((place.clone(), plain(e, &place.path)));
+    }
+
+    /// Adds what the second try, as administrator, has done. It went through everything that hadn't worked.
+    pub fn then(&mut self, second: Outcome) {
+        self.done.extend(second.done);
+        self.mixed += second.mixed;
+        self.skipped += second.skipped;
+        (self.problems, self.refused) = (second.problems, second.refused);
+        (self.stopped, self.unfinished) = (second.stopped, second.unfinished);
+    }
+}
+
+/// The place whose administrator could do what just failed, if there is one.
+pub fn helped_by_admin(e: &io::Error, path: &Path) -> Option<Source> {
+    refused_by(e).filter(|source| source.can_be_root() && !crate::fs::is_private(e, path))
+}
+
+/// Does something with the files of `source`. If the person has too few rights for it, `may` asks whether to do it as
+/// administrator. Also tells as who it was done.
+pub fn with_rights<T>(
+    hub: &Hub,
+    source: &Source,
+    lane: Lane,
+    path: &Path,
+    may: impl FnOnce(&Source) -> bool,
+    work: impl Fn(&dyn Fs) -> io::Result<T>,
+) -> (io::Result<T>, Source) {
+    let first = hub.fs(source, lane).and_then(|fs| work(&*fs));
+    // A refusal by this computer, while it reads what is to be saved on a server, isn't the server's.
+    let refused = first.as_ref().err().and_then(|e| helped_by_admin(e, path)).filter(|r| r == source);
+    let Some(refused) = refused else { return (first, source.clone()) };
+    if !may(&refused) {
+        return (Err(stopped()), source.clone());
+    }
+    let root = source.with_root(true);
+    (hub.fs(&root, lane).and_then(|fs| work(&*fs)), root)
 }
 
 /// Whether an error means that the connection is gone, and not that something is wrong with the file.
@@ -172,8 +255,9 @@ fn transfer(
             }
             // Never got in at all, or isn't let in: waiting doesn't help.
             Err(e) if first || e.kind() == io::ErrorKind::PermissionDenied => {
-                out.problems.extend(items.iter().map(|i| ((*i).clone(), e.to_string())));
-                if first {
+                items.iter().for_each(|i| out.failed(i, &e));
+                // Not let in as administrator either: that isn't a copy which broke off.
+                if first || task.raised {
                     return;
                 }
                 break;
@@ -252,8 +336,7 @@ pub fn run(hub: &Hub, task: &Task, progress: &Progress, judge: Judge) -> Outcome
                 match fine {
                     Ok(()) => transfer(hub, task, &source, into, progress, judge, &mut out),
                     Err(e) => {
-                        let items = task.items.iter().filter(|i| i.source == source);
-                        out.problems.extend(items.map(|i| (i.clone(), e.to_string())));
+                        task.items.iter().filter(|i| i.source == source).for_each(|i| out.failed(i, &e));
                     }
                 }
             }
@@ -271,7 +354,7 @@ pub fn run(hub: &Hub, task: &Task, progress: &Progress, judge: Judge) -> Outcome
                 }
                 match crate::local::trash(&item.path) {
                     Ok(went) => out.done.push((item.clone(), went.map(Location::local))),
-                    Err(e) => out.problems.push((item.clone(), e.to_string())),
+                    Err(e) => out.failed(item, &e),
                 }
                 progress.files.fetch_add(1, Relaxed);
             }
@@ -287,10 +370,10 @@ pub fn run(hub: &Hub, task: &Task, progress: &Progress, judge: Judge) -> Outcome
                     Ok(problems) if problems.is_empty() => out.done.push((item.clone(), None)),
                     Ok(problems) => {
                         let at = |path| Location::new(item.source.clone(), path);
-                        out.problems.extend(problems.into_iter().map(|(path, e)| (at(path), e.to_string())));
+                        problems.into_iter().for_each(|(path, e)| out.failed(&at(path), &e));
                     }
                     Err(e) if is_stopped(&e) => break,
-                    Err(e) => out.problems.push((item.clone(), e.to_string())),
+                    Err(e) => out.failed(item, &e),
                 }
             }
         }
@@ -308,7 +391,7 @@ pub fn run(hub: &Hub, task: &Task, progress: &Progress, judge: Judge) -> Outcome
                 match crate::archive::extract(hub, item, into, progress) {
                     Ok(made) => out.done.push((item.clone(), Some(made))),
                     Err(e) if is_stopped(&e) => break,
-                    Err(e) => out.problems.push((item.clone(), e.to_string())),
+                    Err(e) => out.failed(item, &e),
                 }
             }
         }
@@ -328,8 +411,8 @@ pub fn run(hub: &Hub, task: &Task, progress: &Progress, judge: Judge) -> Outcome
 
 /// One problem for the work as a whole
 fn settle_all(out: &mut Outcome, items: &[Location], e: io::Error) {
-    if !is_stopped(&e) {
-        out.problems.extend(items.first().map(|i| (i.clone(), e.to_string())));
+    if let Some(first) = items.first().filter(|_| !is_stopped(&e)) {
+        out.failed(first, &e);
     }
 }
 
@@ -608,7 +691,7 @@ struct Transfer<'a> {
     far: bool,
     /// Why the connection is gone, if it is
     broken: Mutex<Option<String>>,
-    problems: Mutex<Vec<(Location, String)>>,
+    problems: Mutex<Vec<(Location, io::Error)>>,
     skipped: AtomicUsize,
 }
 
@@ -640,7 +723,7 @@ impl<'a> Transfer<'a> {
         if self.far && is_break(&e) {
             self.broken.lock().get_or_insert_with(|| e.to_string());
         } else if !is_stopped(&e) {
-            self.problems.lock().push((Location::new(self.from.source().clone(), path), e.to_string()));
+            self.problems.lock().push((Location::new(self.from.source().clone(), path), e));
         }
     }
 
@@ -666,11 +749,9 @@ impl<'a> Transfer<'a> {
                     out.done.push(((*item).clone(), Some(there(target))));
                 }
                 Ok(Some((target, way, false))) => {
-                    if self.far {
-                        let known = self.kept.lock().targets.insert(item.path.clone(), target.clone()).is_some();
-                        if !known || self.progress.targets.lock().iter().all(|(from, _)| from != *item) {
-                            self.progress.targets.lock().push(((*item).clone(), there(target.clone())));
-                        }
+                    let known = self.kept.lock().targets.insert(item.path.clone(), target.clone()).is_some();
+                    if !known || self.progress.targets.lock().iter().all(|(from, _)| from != *item) {
+                        self.progress.targets.lock().push(((*item).clone(), there(target.clone())));
                     }
                     todo.push(((*item).clone(), target, way))
                 }
@@ -737,7 +818,7 @@ impl<'a> Transfer<'a> {
                 out.done.push((item, Some(there(target))));
             }
         }
-        out.problems.extend(problems);
+        problems.iter().for_each(|(place, e)| out.failed(place, e));
         out.skipped += self.skipped.load(Relaxed);
     }
 
@@ -1350,6 +1431,50 @@ mod tests {
         assert!(matches!(again, SavedBack::Changed(_)));
         assert!(save_back(&room.at("copy"), &Local, &room.at("gone"), None).is_err());
         assert!(room.read("gone").is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn asks_for_more_rights_where_they_help() {
+        use std::os::unix::fs::PermissionsExt;
+        let room = Room::new(&[("a", "a"), ("tree/b", "b"), ("shut/kept", "k")]);
+        let rights = |mode| fs::set_permissions(room.at("shut"), fs::Permissions::from_mode(mode)).unwrap();
+        rights(0o555);
+        if fs::write(room.at("shut/x"), "").is_ok() {
+            return; // Root is never refused.
+        }
+        let root = Source::Local { root: true };
+        let items = vec![Location::local(room.at("a")), Location::local(room.at("tree"))];
+        let task = Task::new(Action::Copy, items, Some(Location::local(room.at("shut"))));
+        let progress = Progress::default();
+        let out = run(&room.hub, &task, &progress, NEVER);
+        assert_eq!((out.done.len(), out.problems.len()), (0, 2), "{:?}", out.problems);
+        assert_eq!(out.problems[0].1, "You don't have permission to do that");
+        let more = task.as_admin(&out, &progress).unwrap();
+        assert!(more.raised && more.items.iter().all(|i| i.source == root));
+        assert_eq!(more.into, Some(Location::new(root.clone(), room.at("shut"))));
+        assert_eq!(more.again.as_ref().unwrap().targets[0].1.path, room.at("shut/a"), "nobody is asked again");
+        assert!(more.as_admin(&out, &progress).is_none(), "there is nobody above the administrator");
+
+        let trash = Task::new(Action::Trash, vec![Location::local(room.at("shut/kept"))], None);
+        let out = Outcome { refused: [Source::LOCAL].into(), ..Default::default() };
+        assert_eq!(trash.as_admin(&out, &progress).unwrap().action, Action::Delete);
+        let fine = Outcome { done: vec![(trash.items[0].clone(), None)], ..Default::default() };
+        assert!(trash.as_admin(&fine, &progress).is_none());
+
+        let make = |may: bool| {
+            let path = room.at("shut/new");
+            let work = |fs: &dyn Fs| fs.make_dir(&path);
+            with_rights(&room.hub, &Source::LOCAL, Lane::Browse, &path, |_| may, work)
+        };
+        assert!(is_stopped(&make(false).0.unwrap_err()));
+        let far = Source::docker("lamp");
+        let elsewhere = |_: &dyn Fs| Err::<(), _>(crate::fs::from_place(io::ErrorKind::PermissionDenied.into(), &far));
+        let ask = |_: &Source| panic!("asked for the rights of another place");
+        assert!(with_rights(&room.hub, &Source::LOCAL, Lane::Browse, Path::new("/"), ask, elsewhere).0.is_err());
+        rights(0o755);
+        let (made, by) = make(false);
+        assert!(made.is_ok() && by == Source::LOCAL, "nobody is asked if it works");
     }
 
     #[test]

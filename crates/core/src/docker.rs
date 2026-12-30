@@ -119,7 +119,7 @@ fn trouble(text: &str) -> io::Error {
     } else if has("file exists") || has("cannot overwrite existing") || has("already there") {
         (io::ErrorKind::AlreadyExists, "Something with this name is already there".into())
     } else if has("read-only file system") {
-        (io::ErrorKind::PermissionDenied, "This part of the container is read-only".into())
+        (io::ErrorKind::ReadOnlyFilesystem, "This part of the container is read-only".into())
     } else if has("not empty") {
         (io::ErrorKind::DirectoryNotEmpty, "The folder isn't empty".into())
     } else if has("is a directory") {

@@ -61,6 +61,74 @@ pub fn is_stopped(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<Stopped>())
 }
 
+/// Not let in, or not allowed to, with the place that said so.
+#[derive(Debug)]
+struct Refused {
+    source: Source,
+    text: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Notes on a refusal which place it came from. Leaves other errors as they are.
+pub fn from_place(e: io::Error, source: &Source) -> io::Error {
+    if e.kind() != io::ErrorKind::PermissionDenied || refused_by(&e).is_some() {
+        return e;
+    }
+    io::Error::new(e.kind(), Refused { source: source.clone(), text: e.to_string() })
+}
+
+/// The place where the person has too few rights for something, if that is what went wrong. This computer's own errors
+/// come straight from the system, which numbers them.
+pub fn refused_by(e: &io::Error) -> Option<Source> {
+    if e.kind() != io::ErrorKind::PermissionDenied {
+        return None;
+    }
+    match e.get_ref().and_then(|e| e.downcast_ref::<Refused>()) {
+        Some(refused) => Some(refused.source.clone()),
+        None => e.raw_os_error().map(|_| Source::LOCAL),
+    }
+}
+
+/// The same error in other words.
+pub fn reworded(e: io::Error, text: String) -> io::Error {
+    match refused_by(&e) {
+        Some(source) => io::Error::new(e.kind(), Refused { source, text }),
+        None => io::Error::new(e.kind(), text),
+    }
+}
+
+/// Whether macOS keeps Yonder out of a folder of the person's own. An administrator's rights don't change that, only a
+/// switch in the system's settings does.
+pub fn is_private(e: &io::Error, path: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && e.raw_os_error() == Some(1)
+        && (path.starts_with(crate::config::home()) || path.starts_with("/Volumes"))
+}
+
+/// An error in words, without the number.
+pub fn plain(e: &io::Error, path: &Path) -> String {
+    use io::ErrorKind::*;
+    match e.kind() {
+        PermissionDenied if is_private(e, path) => {
+            "macOS doesn't let Yonder in here. You can allow it in System Settings, under Privacy & Security, Full Disk Access.".into()
+        }
+        PermissionDenied if e.raw_os_error().is_some() => "You don't have permission to do that".into(),
+        NotFound if e.raw_os_error().is_some() => "That isn't there (any more)".into(),
+        AlreadyExists if e.raw_os_error().is_some() => "Something with that name is already there".into(),
+        _ => {
+            let text = e.to_string();
+            text.split(" (os error").next().unwrap_or(&text).to_string()
+        }
+    }
+}
+
 /// Takes a file's contents in order. Nothing counts as written until `finish` says so.
 pub trait Sink: Send {
     fn write(&mut self, data: &[u8]) -> io::Result<()>;

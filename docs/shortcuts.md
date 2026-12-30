@@ -45,6 +45,7 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Back | <kbd>Cmd+[</kbd> | <kbd>Alt+Left</kbd> | `back` |
 | Forward | <kbd>Cmd+]</kbd> | <kbd>Alt+Right</kbd> | `forward` |
 | Enclosing folder | <kbd>Cmd+Up</kbd> | <kbd>Alt+Up</kbd> <kbd>Backspace</kbd> | `parent` |
+| Top of this disk or server | <kbd>Cmd+Option+Up</kbd> | <kbd>Ctrl+Alt+Home</kbd> | `top` |
 | Go to a folder or server | <kbd>Cmd+L</kbd> <kbd>Cmd+Shift+G</kbd> | <kbd>Ctrl+L</kbd> | `go_to` |
 | Find files below this folder | <kbd>Cmd+P</kbd> | <kbd>Ctrl+P</kbd> | `find` |
 | Search inside files | <kbd>Cmd+Shift+F</kbd> | <kbd>Ctrl+Shift+F</kbd> | `search_inside` |
@@ -70,6 +71,7 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Show or hide the sidebar | <kbd>Cmd+B</kbd> | <kbd>Ctrl+B</kbd> | `toggle_sidebar` |
 | Show or hide the preview | <kbd>Cmd+Option+P</kbd> | <kbd>Ctrl+Alt+P</kbd> | `toggle_preview` |
 | Split in two, or not | <kbd>Cmd+&#92;</kbd> | <kbd>Ctrl+&#92;</kbd> | `toggle_split` |
+| Show or hide the path bar |  |  | `toggle_path_bar` |
 | Show or hide transfers | <kbd>Cmd+J</kbd> | <kbd>Ctrl+J</kbd> | `toggle_transfers` |
 | Bigger text | <kbd>Cmd+=</kbd> <kbd>Cmd++</kbd> | <kbd>Ctrl+=</kbd> <kbd>Ctrl++</kbd> | `bigger` |
 | Smaller text | <kbd>Cmd+-</kbd> | <kbd>Ctrl+-</kbd> | `smaller` |

@@ -225,7 +225,7 @@ impl Contents {
                 let class = class_of(path.file_name().unwrap_or_default().as_encoded_bytes());
                 let dir = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
                 return Some(
-                    base.child(icon(icons::of_class(class), px(15.), ui.class(class)))
+                    base.child(icon(icons::of_class(class), ui.px(15.), ui.class(class)))
                         .child(
                             div()
                                 .flex_none()
@@ -274,7 +274,7 @@ impl Contents {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(44.))
+                            .w(ui.px(44.))
                             .flex()
                             .justify_end()
                             .text_color(ui.muted.opacity(0.7))
@@ -297,8 +297,8 @@ impl Render for Contents {
         let ui = ui(cx);
         let input = |input: &Entity<Input>, which: Icon| {
             field(&ui, input.focus_handle(cx).is_focused(window))
-                .h(px(32.))
-                .child(icon(which, px(15.), ui.muted))
+                .h(ui.px(32.))
+                .child(icon(which, ui.px(15.), ui.muted))
                 .child(input.clone())
         };
         let counts = self.search.as_ref().map(Search::counts);
@@ -380,7 +380,7 @@ impl Render for Contents {
                     .px_4()
                     .py_3()
                     .child(input(&self.wanted, Icon::search).flex_1())
-                    .child(input(&self.files, Icon::filter).w(px(230.)))
+                    .child(input(&self.files, Icon::filter).w(ui.px(230.)))
                     .children(options),
             )
             .child(
