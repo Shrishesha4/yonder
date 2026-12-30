@@ -1,7 +1,7 @@
 #!/bin/bash
 # Walks through the real window off screen, checks what each key does, and saves pictures to build/tour.
 # It uses made-up home folders, and can't write anywhere else. Names of groups (looking, moving, working,
-# settings, large) run only those, and ONLY=name only the parts with that in their name.
+# settings, tools, large) run only those, and ONLY=name only the parts with that in their name.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ "$(uname)" = Darwin ] || { echo "Only on macOS, for now" >&2; exit 1; }
@@ -16,6 +16,9 @@ caches=$(cd "$(getconf DARWIN_USER_CACHE_DIR)" && pwd -P)
 rules="(version 1)(allow default)(deny file-write*)
 (allow file-write* (subpath \"$room\") (subpath \"$out\") (subpath \"$caches/yonder\") (subpath \"/private/tmp/yonder-$(id -u)\") (literal \"/dev/null\") (literal \"/dev/tty\"))"
 
+# The containers on this computer are nobody's business here, except the throwaway ones that a test started.
+[ -n "${YONDER_TEST_ALPINE:-}" ] || export DOCKER_HOST="unix://$room/no-docker"
+
 walk() {
     mkdir -p "$room/$1/home" "$room/$1/tmp"
     HOME="$room/$1/home" YONDER_HOME="$room/$1/home" TMPDIR="$room/$1/tmp" YONDER_TOUR="$out" GROUP="$1" ONLY="${ONLY:-}" \
@@ -28,7 +31,7 @@ if [ $# -gt 0 ]; then
     cat "$room"/*.txt
     exit $failed
 fi
-for group in looking moving working settings; do
+for group in looking moving working settings tools; do
     walk "$group" & jobs+=($!)
 done
 for job in "${jobs[@]}"; do wait "$job" || failed=1; done

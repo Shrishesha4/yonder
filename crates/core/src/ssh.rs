@@ -3,9 +3,13 @@
 //! That way everything in `~/.ssh/config` works as it does in a terminal: jump hosts, agents, hardware keys,
 //! known hosts. Yonder itself never sees a private key, and never stores a password.
 
+use crate::config::Storage;
 use crate::fs::Fs;
+use crate::guard::{Guarded, Locks};
 use crate::local::Local;
 use crate::place::{Source, valid_host};
+use crate::s3::Key;
+use crate::script::{LONGEST, Script, on_a_leash};
 use crate::sftp::Sftp;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -125,7 +129,7 @@ fn included(pattern: &str, from: &Path) -> Vec<PathBuf> {
     let Some(dir) = path.parent() else { return Vec::new() };
     let Ok(listing) = Local.list(dir) else { return Vec::new() };
     let mut files: Vec<PathBuf> = (0..listing.len())
-        .filter(|&i| !listing.entries[i].is_hidden() && filter.matches(&listing, i))
+        .filter(|&i| !listing.entries[i].is_hidden() && filter.matches(&listing, i, &()))
         .map(|i| dir.join(listing.name(i)))
         .collect();
     files.sort();
@@ -159,7 +163,12 @@ pub struct Options {
     pub config: Option<PathBuf>,
     /// Run copies over the connection that is already open, so they start at once and ask for nothing.
     pub reuse: bool,
+    /// The storage accounts there are
+    pub storages: Vec<Storage>,
 }
+
+/// Finds the key for a storage account, wherever it is kept.
+pub type Keys = Arc<dyn Fn(&Storage) -> io::Result<Key> + Send + Sync>;
 
 /// What a connection is for. Large copies get their own, so that browsing stays quick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -179,6 +188,9 @@ pub struct Hub {
     slots: Mutex<HashMap<(Source, Lane), Slot>>,
     askpass: Option<askpass::Server>,
     local: Arc<dyn Fs>,
+    keys: Mutex<Keys>,
+    /// The places that are read-only
+    pub locks: Locks,
 }
 
 impl Hub {
@@ -186,7 +198,21 @@ impl Hub {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let id = format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
         let askpass = askpass::Server::start(ask.clone(), &id).ok();
-        Self { id, options: Mutex::new(options), ask, slots: Mutex::default(), askpass, local: Arc::new(Local) }
+        let keys: Keys = Arc::new(|storage| crate::s3::key_of_profile(storage.profile.as_deref().unwrap_or("default")));
+        Self {
+            id,
+            options: Mutex::new(options),
+            ask,
+            slots: Mutex::default(),
+            askpass,
+            local: Arc::new(Local),
+            keys: Mutex::new(keys),
+            locks: Locks::default(),
+        }
+    }
+
+    pub fn set_keys(&self, keys: Keys) {
+        *self.keys.lock() = keys;
     }
 
     pub fn set_options(&self, options: Options) {
@@ -198,15 +224,30 @@ impl Hub {
         if *source == Source::LOCAL {
             return Ok(self.local.clone());
         }
-        // Administrator mode asks for a password, so it keeps to one connection.
-        let lane = if source.is_root() { Lane::Browse } else { lane };
+        // Administrator mode asks for a password, so it keeps to one connection. The others don't get in their own way.
+        let lane = if source.is_root() || source.host().is_none() { Lane::Browse } else { lane };
         let slot = self.slots.lock().entry((source.clone(), lane)).or_default().clone();
         // Whoever comes second waits here, instead of connecting twice.
         let mut slot = slot.lock();
         if let Some(fs) = slot.as_ref().filter(|fs| fs.lost().is_none()) {
             return Ok(fs.clone());
         }
-        let fs: Arc<dyn Fs> = Arc::new(self.connect(source)?);
+        let inner: Arc<dyn Fs> = match source {
+            Source::Docker { .. } => Arc::new(crate::docker::Docker::connect(source.clone())?),
+            Source::S3 { account } => {
+                let storage = self.options.lock().storages.iter().find(|s| *s.name == **account).cloned();
+                let storage = storage.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("There is no storage named {account} in the settings"),
+                    )
+                })?;
+                let key = (self.keys.lock().clone())(&storage)?;
+                Arc::new(crate::s3::S3::connect(&storage, key)?)
+            }
+            _ => Arc::new(self.connect(source)?),
+        };
+        let fs: Arc<dyn Fs> = Arc::new(Guarded { inner, locks: self.locks.clone() });
         *slot = Some(fs.clone());
         Ok(fs)
     }
@@ -226,8 +267,58 @@ impl Hub {
     }
 
     /// Lets go of a server's connections. Work that still uses them finishes first.
-    pub fn close(&self, host: &str) {
-        self.slots.lock().retain(|(source, _), _| source.host() != Some(host));
+    pub fn close(&self, place: &Source) {
+        self.slots.lock().retain(|(source, _), _| !source.same_machine(place));
+    }
+
+    /// Whether scripts can run where these files are.
+    pub fn has_shell(&self, source: &Source) -> bool {
+        match source {
+            Source::Local { root } => cfg!(unix) && !root,
+            Source::Ssh { root, .. } => !root,
+            Source::Docker { .. } => true,
+            Source::S3 { .. } => false,
+        }
+    }
+
+    /// Runs a script where the files are. Names and other things from outside must have gone through [`quote`].
+    pub fn script(&self, source: &Source, script: &str) -> io::Result<Script> {
+        let unable = || io::Error::new(io::ErrorKind::Unsupported, "Commands can't run there");
+        if !self.has_shell(source) {
+            return Err(unable());
+        }
+        let script = on_a_leash(script);
+        if script.len() > LONGEST {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "That is too much for one command"));
+        }
+        let command = match source {
+            Source::Local { .. } => {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", &script]);
+                command
+            }
+            Source::Ssh { host, .. } => {
+                if !valid_host(host) {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "That isn't a server's name"));
+                }
+                let mut command = self.ssh(host);
+                if let Some(askpass) = &self.askpass {
+                    askpass.attach(&mut command, host);
+                }
+                // The login shell there can be any. Letters and digits mean the same to all of them.
+                use base64::Engine;
+                let script = base64::engine::general_purpose::STANDARD.encode(script);
+                command.args(["--", host]).arg(format!("exec /bin/sh -c 'eval \"$(echo {script} | base64 -d)\"'"));
+                command
+            }
+            Source::Docker { .. } => {
+                let mut command = crate::docker::exec(source, &["-i"])?;
+                command.args(["/bin/sh", "-c", &script]);
+                command
+            }
+            Source::S3 { .. } => return Err(unable()),
+        };
+        Script::start(command, source)
     }
 
     /// Ends administrator mode everywhere, or for one place.
@@ -263,6 +354,7 @@ impl Hub {
                 }
                 command
             }
+            _ => return Err(io::ErrorKind::Unsupported.into()),
         };
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
@@ -346,6 +438,24 @@ impl Hub {
             }
         }
         command
+    }
+
+    /// A terminal command that opens a shell in a folder of a container.
+    pub fn container_command(&self, source: &Source, dir: &Path) -> Option<String> {
+        let Source::Docker { name, root } = source else { return None };
+        let program = crate::programs::docker().filter(|_| valid_host(name))?;
+        let user = if *root { "-u 0 " } else { "" };
+        // The folder may be gone by then, which is no reason to have no shell.
+        let inside = format!(
+            "cd {} 2>/dev/null; [ -x /bin/bash ] && exec /bin/bash; exec /bin/sh",
+            quote(&dir.to_string_lossy())
+        );
+        Some(format!(
+            "{} exec -it {user}{} /bin/sh -c {}",
+            quote(&program.to_string_lossy()),
+            quote(name),
+            quote(&inside)
+        ))
     }
 
     /// A terminal command that opens a shell in a folder on a server.

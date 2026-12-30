@@ -2,12 +2,17 @@
 //!
 //! Three rules keep files safe. Nothing is overwritten unless the person said so. A file only gets its name once it has
 //! arrived completely. And when moving, an original is removed only after its copy is complete.
+//!
+//! A connection that breaks doesn't end a copy. It connects again, and a large file goes on where it stopped. If that
+//! doesn't help, [`Outcome::unfinished`] holds what is needed to go on another time.
 
+use crate::config::Unfinished;
 use crate::entry::{Kind, extension};
 use crate::fs::{Fs, Meta, Ticker, is_stopped, stopped};
 use crate::place::{Location, Source, join};
 use crate::ssh::{Hub, Lane};
 use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -22,6 +27,11 @@ pub enum Action {
     Trash,
     /// For good
     Delete,
+    /// Many at once, all in one folder. The new names are in [`Task::targets`].
+    Rename,
+    Extract,
+    /// Into one new archive called [`Task::name`]
+    Compress(crate::archive::Format),
 }
 
 #[derive(Clone, Debug)]
@@ -30,6 +40,24 @@ pub struct Task {
     pub items: Vec<Location>,
     /// The folder to copy or move into
     pub into: Option<Location>,
+    /// A copy that broke off earlier, to go on with
+    pub again: Option<Unfinished>,
+    /// Where items go, for those that don't simply go into `into`
+    pub targets: Vec<(Location, Location)>,
+    /// What to call a new archive, without its ending
+    pub name: String,
+}
+
+impl Task {
+    pub fn new(action: Action, items: Vec<Location>, into: Option<Location>) -> Self {
+        Self { action, items, into, again: None, targets: Vec::new(), name: String::new() }
+    }
+
+    /// Goes on with a copy that broke off.
+    pub fn again(from: Unfinished) -> Self {
+        let action = if from.moving { Action::Move } else { Action::Copy };
+        Self { again: Some(from.clone()), ..Self::new(action, from.items, Some(from.into)) }
+    }
 }
 
 #[derive(Default)]
@@ -41,6 +69,12 @@ pub struct Progress {
     /// Whether the totals are still growing
     pub counting: AtomicBool,
     pub current: Mutex<String>,
+    /// Said instead of the usual, such as while the connection is gone
+    pub note: Mutex<Option<String>>,
+    /// Files that are being written, and not complete yet
+    pub parts: Mutex<HashSet<Location>>,
+    /// Where each item goes, once that is decided
+    pub targets: Mutex<Vec<(Location, Location)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +117,120 @@ pub struct Outcome {
     pub problems: Vec<(Location, String)>,
     pub skipped: usize,
     pub stopped: bool,
+    /// The connection broke, and this is how to go on.
+    pub unfinished: Option<Unfinished>,
+}
+
+/// Whether an error means that the connection is gone, and not that something is wrong with the file.
+fn is_break(e: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionAborted | ConnectionReset | TimedOut | HostUnreachable | NetworkUnreachable | NetworkDown
+    )
+}
+
+/// How long to wait before each new try, in seconds. Together about two minutes.
+const WAITS: [u64; 7] = [1, 2, 5, 10, 20, 30, 45];
+
+/// Copies from one place, and goes on when the connection comes back.
+fn transfer(
+    hub: &Hub,
+    task: &Task,
+    source: &Source,
+    into: &Location,
+    progress: &Progress,
+    judge: Judge,
+    out: &mut Outcome,
+) {
+    let moving = task.action == Action::Move;
+    let mut items: Vec<&Location> = task.items.iter().filter(|i| i.source == *source).collect();
+    let kept = Mutex::new(Kept { again: task.again.is_some(), ..Default::default() });
+    progress.parts.lock().clear();
+    kept.lock().targets.extend(task.targets.iter().map(|(from, to)| (from.path.clone(), to.path.clone())));
+    if let Some(earlier) = &task.again {
+        progress.parts.lock().extend(earlier.parts.iter().cloned());
+        let mut kept = kept.lock();
+        kept.targets.extend(earlier.targets.iter().map(|(from, to)| (from.path.clone(), to.path.clone())));
+    }
+    let mut why = String::new();
+    for wait in WAITS.iter().map(Some).chain([None]) {
+        let ends = hub.fs(source, Lane::Transfer).and_then(|a| Ok((a, hub.fs(&into.source, Lane::Transfer)?)));
+        let first = !kept.lock().again;
+        match ends {
+            Ok((from, to)) => {
+                *progress.note.lock() = None;
+                let work = Transfer::new(&*from, &*to, moving, progress, judge, &kept);
+                let before = out.done.len();
+                work.run(&items, into, out);
+                let Some(broke) = work.broken.into_inner() else {
+                    // What broke off in between has arrived by now, or was removed.
+                    return progress.parts.lock().clear();
+                };
+                why = broke;
+                items.retain(|i| !out.done[before..].iter().any(|(done, _)| done == *i));
+            }
+            // Never got in at all, or isn't let in: waiting doesn't help.
+            Err(e) if first || e.kind() == io::ErrorKind::PermissionDenied => {
+                out.problems.extend(items.iter().map(|i| ((*i).clone(), e.to_string())));
+                if first {
+                    return;
+                }
+                break;
+            }
+            Err(e) => why = e.to_string(),
+        }
+        kept.lock().again = true;
+        let Some(wait) = wait else { break };
+        for left in (1..=*wait).rev() {
+            *progress.note.lock() = Some(format!("The connection broke. Trying again in {left} s"));
+            for _ in 0..10 {
+                if progress.ticker.check().is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        if progress.ticker.check().is_err() {
+            break;
+        }
+        *progress.note.lock() = Some("Connecting again…".into());
+    }
+    *progress.note.lock() = None;
+    if !out.problems.iter().any(|(p, _)| items.contains(&p)) && progress.ticker.check().is_ok() {
+        out.problems.extend(items.first().map(|i| ((*i).clone(), why)));
+    }
+    let rest: Vec<Location> = items.into_iter().cloned().collect();
+    if rest.is_empty() {
+        return;
+    }
+    let mut targets = progress.targets.lock().clone();
+    targets.retain(|(from, _)| rest.contains(from));
+    let parts = progress.parts.lock().iter().cloned().collect();
+    let more = Unfinished { moving, items: rest, into: into.clone(), targets, parts };
+    match &mut out.unfinished {
+        // Items can come from several servers.
+        Some(all) => {
+            all.items.extend(more.items);
+            all.targets.extend(more.targets);
+            all.parts.extend(more.parts);
+        }
+        None => out.unfinished = Some(more),
+    }
+}
+
+/// Removes the incomplete files of a copy that nobody wants to go on with.
+pub fn forget(hub: &Hub, unfinished: &Unfinished) -> io::Result<()> {
+    for part in &unfinished.parts {
+        // Only what has our own kind of name. A small file has its real one, and may be something else by now.
+        if part.path.file_name().is_some_and(is_part) {
+            match hub.fs(&part.source, Lane::Transfer)?.remove_file(&part.path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn run(hub: &Hub, task: &Task, progress: &Progress, judge: Judge) -> Outcome {
@@ -96,15 +244,17 @@ pub fn run(hub: &Hub, task: &Task, progress: &Progress, judge: Judge) -> Outcome
             sources.sort();
             sources.dedup();
             for source in sources {
-                let items: Vec<&Location> = task.items.iter().filter(|i| i.source == source).collect();
-                let ends = hub.fs(&source, Lane::Transfer).and_then(|a| Ok((a, hub.fs(&into.source, Lane::Transfer)?)));
-                match ends {
-                    Ok((from, to)) => {
-                        let moving = task.action == Action::Move;
-                        let work = Transfer::new(&*from, &*to, moving, progress, judge);
-                        work.run(&items, into, &mut out);
+                // Says so at once, instead of for each file, or after the copy when only the originals are left to remove.
+                let fine = hub.locks.check(&into.source).and_then(|()| match task.action {
+                    Action::Move => hub.locks.check(&source),
+                    _ => Ok(()),
+                });
+                match fine {
+                    Ok(()) => transfer(hub, task, &source, into, progress, judge, &mut out),
+                    Err(e) => {
+                        let items = task.items.iter().filter(|i| i.source == source);
+                        out.problems.extend(items.map(|i| (i.clone(), e.to_string())));
                     }
-                    Err(e) => out.problems.extend(items.iter().map(|i| ((*i).clone(), e.to_string()))),
                 }
             }
         }
@@ -128,7 +278,11 @@ pub fn run(hub: &Hub, task: &Task, progress: &Progress, judge: Judge) -> Outcome
         }
         Action::Delete => {
             for item in &task.items {
-                let result = hub.fs(&item.source, Lane::Transfer).and_then(|fs| delete(&*fs, &item.path, progress));
+                let result = hub
+                    .locks
+                    .check(&item.source)
+                    .and_then(|()| hub.fs(&item.source, Lane::Transfer))
+                    .and_then(|fs| delete(&*fs, &item.path, progress));
                 match result {
                     Ok(problems) if problems.is_empty() => out.done.push((item.clone(), None)),
                     Ok(problems) => {
@@ -140,10 +294,58 @@ pub fn run(hub: &Hub, task: &Task, progress: &Progress, judge: Judge) -> Outcome
                 }
             }
         }
+        Action::Rename => {
+            let result = rename(hub, task, progress);
+            match result {
+                Ok(()) => out.done.extend(task.targets.iter().map(|(from, to)| (from.clone(), Some(to.clone())))),
+                Err(e) => settle_all(&mut out, &task.items, e),
+            }
+        }
+        Action::Extract => {
+            let Some(into) = &task.into else { return out };
+            progress.counting.store(false, Relaxed);
+            for item in &task.items {
+                match crate::archive::extract(hub, item, into, progress) {
+                    Ok(made) => out.done.push((item.clone(), Some(made))),
+                    Err(e) if is_stopped(&e) => break,
+                    Err(e) => out.problems.push((item.clone(), e.to_string())),
+                }
+            }
+        }
+        Action::Compress(format) => {
+            let Some(into) = &task.into else { return out };
+            progress.counting.store(false, Relaxed);
+            match crate::archive::compress(hub, &task.items, into, &task.name, format, progress) {
+                Ok(made) => out.done.extend(task.items.first().map(|i| (i.clone(), Some(made)))),
+                Err(e) => settle_all(&mut out, &task.items, e),
+            }
+        }
     }
     progress.counting.store(false, Relaxed);
     out.stopped = progress.ticker.check().is_err();
     out
+}
+
+/// One problem for the work as a whole
+fn settle_all(out: &mut Outcome, items: &[Location], e: io::Error) {
+    if !is_stopped(&e) {
+        out.problems.extend(items.first().map(|i| (i.clone(), e.to_string())));
+    }
+}
+
+fn rename(hub: &Hub, task: &Task, progress: &Progress) -> io::Result<()> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidInput, "Only things in one folder can be renamed together");
+    let dir = task.items.first().and_then(Location::parent).ok_or_else(bad)?;
+    hub.locks.check(&dir.source)?;
+    let mut pairs = Vec::with_capacity(task.targets.len());
+    for (from, to) in &task.targets {
+        let names = from.path.file_name().zip(to.path.file_name()).ok_or_else(bad)?;
+        if from.parent().as_ref() != Some(&dir) || to.parent().as_ref() != Some(&dir) {
+            return Err(bad());
+        }
+        pairs.push((names.0.to_os_string(), names.1.to_os_string()));
+    }
+    crate::rename::apply(&*hub.fs(&dir.source, Lane::Transfer)?, &dir.path, &pairs, progress)
 }
 
 /// What became of a copy that was changed here and belongs back on its server.
@@ -324,20 +526,42 @@ pub fn copy_name(name: &OsStr, n: usize, dir: bool) -> OsString {
 }
 
 /// A name for a file that hasn't arrived completely.
-fn part_name() -> OsString {
+pub(crate) fn part_name() -> OsString {
     use std::hash::{BuildHasher, Hasher};
     let n = std::collections::hash_map::RandomState::new().build_hasher().finish();
     format!(".yonder-{n:016x}.part").into()
 }
 
+/// The same name each time for the same file on its way to the same place, so that it is found again.
+fn steady_name(from: &Location, meta: &Meta, to: &Path) -> OsString {
+    let to = to.to_string_lossy();
+    let key = crate::cache::Shelf::key(&[&from.to_string(), &meta.size, &meta.modified, &&*to]);
+    format!(".yonder-{}.part", &key[..16]).into()
+}
+
+fn is_part(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    name.strip_prefix(".yonder-")
+        .and_then(|n| n.strip_suffix(".part"))
+        .is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Files up to this size are written under their own name at once, which saves a question to the server.
 const SMALL: u64 = 256 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    New,
+    Replace,
+    /// It arrived before the connection broke.
+    Arrived,
+}
 
 struct FileJob {
     from: PathBuf,
     to: PathBuf,
     meta: Meta,
-    replace: bool,
+    how: How,
 }
 
 /// What to do about one name in the target folder
@@ -345,7 +569,31 @@ enum Way {
     Free(PathBuf),
     Replace(PathBuf),
     Merge(PathBuf),
+    Arrived(PathBuf),
     Skip,
+}
+
+/// What is remembered when a connection breaks and the work starts again.
+#[derive(Default)]
+struct Kept {
+    /// This isn't the first try.
+    again: bool,
+    /// Where items go that were started
+    targets: HashMap<PathBuf, PathBuf>,
+    /// Files that are in the totals, and those that are done. Only a number for each, because there can be millions.
+    counted: HashSet<u64>,
+    finished: HashSet<u64>,
+    /// Folders this copy made, which still have to get their dates
+    made: HashSet<PathBuf>,
+    /// The choice that goes for the rest
+    always: Option<Choice>,
+}
+
+fn number(path: &Path) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
 }
 
 struct Transfer<'a> {
@@ -354,30 +602,51 @@ struct Transfer<'a> {
     moving: bool,
     progress: &'a Progress,
     judge: Judge<'a>,
-    /// The choice that goes for the rest
-    always: Mutex<Option<Choice>>,
+    kept: &'a Mutex<Kept>,
+    /// Whether this goes on with something, and whether there is a connection that could break
+    again: bool,
+    far: bool,
+    /// Why the connection is gone, if it is
+    broken: Mutex<Option<String>>,
     problems: Mutex<Vec<(Location, String)>>,
     skipped: AtomicUsize,
 }
 
 impl<'a> Transfer<'a> {
-    fn new(from: &'a dyn Fs, to: &'a dyn Fs, moving: bool, progress: &'a Progress, judge: Judge<'a>) -> Self {
+    fn new(
+        from: &'a dyn Fs,
+        to: &'a dyn Fs,
+        moving: bool,
+        progress: &'a Progress,
+        judge: Judge<'a>,
+        kept: &'a Mutex<Kept>,
+    ) -> Self {
         Self {
             from,
             to,
             moving,
             progress,
             judge,
-            always: Mutex::new(None),
+            kept,
+            again: kept.lock().again,
+            far: from.source().is_remote() || to.source().is_remote(),
+            broken: Mutex::default(),
             problems: Mutex::default(),
             skipped: AtomicUsize::new(0),
         }
     }
 
     fn problem(&self, path: &Path, e: io::Error) {
-        if !is_stopped(&e) {
+        if self.far && is_break(&e) {
+            self.broken.lock().get_or_insert_with(|| e.to_string());
+        } else if !is_stopped(&e) {
             self.problems.lock().push((Location::new(self.from.source().clone(), path), e.to_string()));
         }
+    }
+
+    /// Whether there is no point in going on, for now or for good.
+    fn over(&self) -> bool {
+        self.progress.ticker.check().is_err() || self.broken.lock().is_some()
     }
 
     fn same_source(&self) -> bool {
@@ -386,19 +655,31 @@ impl<'a> Transfer<'a> {
 
     fn run(&self, items: &[&Location], into: &Location, out: &mut Outcome) {
         let into = self.to.resolve(&into.path);
+        let there = |path: PathBuf| Location::new(self.to.source().clone(), path);
         let mut todo = Vec::new();
         for item in items {
             match self.start(&item.path, &into) {
                 Ok(Some((target, way, true))) => {
-                    out.mixed += !matches!(way, Way::Free(_)) as usize;
+                    out.mixed += !matches!(way, Way::Free(_) | Way::Arrived(_)) as usize;
                     self.progress.total_files.fetch_add(1, Relaxed);
                     self.progress.files.fetch_add(1, Relaxed);
-                    out.done.push(((*item).clone(), Some(Location::new(self.to.source().clone(), target))));
+                    out.done.push(((*item).clone(), Some(there(target))));
                 }
-                Ok(Some((target, way, false))) => todo.push(((*item).clone(), target, way)),
+                Ok(Some((target, way, false))) => {
+                    if self.far {
+                        let known = self.kept.lock().targets.insert(item.path.clone(), target.clone()).is_some();
+                        if !known || self.progress.targets.lock().iter().all(|(from, _)| from != *item) {
+                            self.progress.targets.lock().push(((*item).clone(), there(target.clone())));
+                        }
+                    }
+                    todo.push(((*item).clone(), target, way))
+                }
                 Ok(None) => _ = self.skipped.fetch_add(1, Relaxed),
                 Err(e) if is_stopped(&e) => break,
                 Err(e) => self.problem(&item.path, e),
+            }
+            if self.over() {
+                break;
             }
         }
 
@@ -411,11 +692,18 @@ impl<'a> Transfer<'a> {
                 let rx = rx.clone();
                 scope.spawn(move || {
                     for job in rx {
-                        if self.progress.ticker.check().is_err() {
+                        if self.over() {
                             continue; // Empties the queue, so that nobody waits for it.
                         }
                         match self.file(&job) {
-                            Ok(()) => _ = self.progress.files.fetch_add(1, Relaxed),
+                            Ok(()) => {
+                                if !self.far || self.kept.lock().finished.insert(number(&job.from)) {
+                                    self.progress.files.fetch_add(1, Relaxed);
+                                    if job.how == How::Arrived {
+                                        self.progress.ticker.bytes.fetch_add(job.meta.size, Relaxed);
+                                    }
+                                }
+                            }
                             Err(e) => self.problem(&job.from, e),
                         }
                     }
@@ -429,11 +717,13 @@ impl<'a> Transfer<'a> {
         });
 
         // Folders get their dates last, because putting files in changes them. The deepest come last in the list.
-        let failed = !self.problems.lock().is_empty() || self.progress.ticker.check().is_err();
+        let failed = !self.problems.lock().is_empty() || self.over();
         for (from, to, meta, fresh) in dirs.iter().rev() {
+            if self.broken.lock().is_some() {
+                break;
+            }
             if *fresh {
-                let _ = self.to.set_mode(to, meta.mode & 0o777);
-                let _ = self.to.set_modified(to, meta.modified);
+                let _ = self.dress(to, meta);
             }
             // Only works on empty folders, so whatever was skipped or failed stays where it is.
             if self.moving && !failed {
@@ -443,8 +733,8 @@ impl<'a> Transfer<'a> {
         let problems = std::mem::take(&mut *self.problems.lock());
         for (item, target, way) in todo {
             if !failed && !problems.iter().any(|(p, _)| p.is_inside(&item)) {
-                out.mixed += !matches!(way, Way::Free(_)) as usize;
-                out.done.push((item, Some(Location::new(self.to.source().clone(), target))));
+                out.mixed += !matches!(way, Way::Free(_) | Way::Arrived(_)) as usize;
+                out.done.push((item, Some(there(target))));
             }
         }
         out.problems.extend(problems);
@@ -466,12 +756,17 @@ impl<'a> Transfer<'a> {
                 return Err(io::Error::other(format!("A folder can't be {what} into itself")));
             }
         }
-        let way = self.way(from, &to, &meta, false)?;
+        let known = self.kept.lock().targets.get(from).cloned();
+        let way = match &known {
+            // Decided before the connection broke. The folder that is there now is the one this copy made.
+            Some(to) => self.way(from, to, &meta, true)?,
+            None => self.way(from, &to, &meta, false)?,
+        };
         let target = match &way {
             Way::Skip => return Ok(None),
-            Way::Free(to) | Way::Replace(to) | Way::Merge(to) => to.clone(),
+            Way::Free(to) | Way::Replace(to) | Way::Merge(to) | Way::Arrived(to) => to.clone(),
         };
-        if self.moving && self.same_source() && !matches!(way, Way::Merge(_)) {
+        if self.moving && self.same_source() && matches!(way, Way::Free(_) | Way::Replace(_)) {
             match self.from.rename(from, &target, matches!(way, Way::Replace(_))) {
                 Ok(()) => return Ok(Some((target, way, true))),
                 // Another disk. Servers don't say so, only that it failed.
@@ -480,6 +775,15 @@ impl<'a> Transfer<'a> {
             }
         }
         Ok(Some((target, way, false)))
+    }
+
+    /// Whether a file is what an earlier try of this copy has left there.
+    fn has_arrived(&self, new: &Meta, old: &Meta) -> bool {
+        let same = new.kind == Kind::File && old.kind == Kind::File && new.size == old.size;
+        // Storage puts its own date on everything.
+        let date =
+            if self.to.source().is_storage() { old.modified >= new.modified } else { old.modified == new.modified };
+        same && date
     }
 
     /// `nested` is for files inside a folder the person already agreed to put together with another.
@@ -492,6 +796,15 @@ impl<'a> Transfer<'a> {
         if self.from.source().same_machine(self.to.source()) && self.is_same(from, to) {
             return if self.moving { Ok(Way::Skip) } else { self.free(to, new) };
         }
+        if self.again && nested {
+            if self.has_arrived(new, &old) {
+                return Ok(Way::Arrived(to.to_path_buf()));
+            }
+            // A small file that was cut off in the middle, under its own name
+            if self.progress.parts.lock().contains(&Location::new(self.to.source().clone(), to)) {
+                return Ok(Way::Replace(to.to_path_buf()));
+            }
+        }
         let clash = Clash {
             from: Location::new(self.from.source().clone(), from),
             to: Location::new(self.to.source().clone(), to),
@@ -503,8 +816,8 @@ impl<'a> Transfer<'a> {
         }
         let choice = {
             // One question at a time, and an answer for all also counts for those who waited.
-            let mut always = self.always.lock();
-            match *always {
+            let mut kept = self.kept.lock();
+            match kept.always {
                 Some(choice) if choice != Choice::Replace || clash.can_replace() => choice,
                 _ => {
                     self.progress.ticker.check()?;
@@ -513,7 +826,7 @@ impl<'a> Transfer<'a> {
                         return Err(stopped());
                     };
                     if all {
-                        *always = Some(choice);
+                        kept.always = Some(choice);
                     }
                     choice
                 }
@@ -538,16 +851,7 @@ impl<'a> Transfer<'a> {
     }
 
     fn free(&self, to: &Path, meta: &Meta) -> io::Result<Way> {
-        let (dir, name) = (to.parent().unwrap_or(to), to.file_name().unwrap_or_default());
-        for n in 1..10_000 {
-            let path = join(self.to.source(), dir, &copy_name(name, n, meta.kind == Kind::Dir));
-            match self.to.stat(&path, false) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Way::Free(path)),
-                Err(e) => return Err(e),
-                Ok(_) => {}
-            }
-        }
-        Err(io::ErrorKind::AlreadyExists.into())
+        free_name(self.to, to, meta.kind == Kind::Dir).map(Way::Free)
     }
 
     /// Goes through an item, makes its folders, and hands its files to the threads that copy.
@@ -559,26 +863,33 @@ impl<'a> Transfer<'a> {
         files: &crossbeam_channel::Sender<FileJob>,
         dirs: &mut Vec<(PathBuf, PathBuf, Meta, bool)>,
     ) {
-        let file = |from: PathBuf, to: PathBuf, meta: Meta, replace: bool| {
-            self.progress.total_files.fetch_add(1, Relaxed);
-            if meta.kind == Kind::File {
-                self.progress.total_bytes.fetch_add(meta.size, Relaxed);
+        let file = |from: PathBuf, to: PathBuf, meta: Meta, how: How| {
+            if !self.far || self.kept.lock().counted.insert(number(&from)) {
+                self.progress.total_files.fetch_add(1, Relaxed);
+                if meta.kind == Kind::File {
+                    self.progress.total_bytes.fetch_add(meta.size, Relaxed);
+                }
             }
-            let _ = files.send(FileJob { from, to, meta, replace });
+            let _ = files.send(FileJob { from, to, meta, how });
         };
         let meta = match self.from.stat(from, false) {
             Ok(meta) => meta,
             Err(e) => return self.problem(from, e),
         };
         if meta.kind != Kind::Dir {
-            return file(from.into(), to.into(), meta, matches!(way, Way::Replace(_)));
+            let how = match way {
+                Way::Replace(_) => How::Replace,
+                Way::Arrived(_) => How::Arrived,
+                _ => How::New,
+            };
+            return file(from.into(), to.into(), meta, how);
         }
         let mut todo = vec![(from.to_path_buf(), to.to_path_buf(), meta, matches!(way, Way::Free(_)))];
         while let Some((from, to, meta, fresh)) = todo.pop() {
-            if self.progress.ticker.check().is_err() {
+            if self.over() {
                 return;
             }
-            let made = if fresh { self.to.make_dir(&to) } else { Ok(()) };
+            let made = if fresh { self.make_dir(&to, &meta) } else { Ok(()) };
             let listing = match made.and_then(|()| self.from.list(&from)) {
                 Ok(listing) => listing,
                 Err(e) => {
@@ -586,7 +897,8 @@ impl<'a> Transfer<'a> {
                     continue;
                 }
             };
-            dirs.push((from.clone(), to.clone(), meta, fresh));
+            let ours = fresh || (self.far && self.kept.lock().made.contains(&to));
+            dirs.push((from.clone(), to.clone(), meta, ours));
             for (i, e) in listing.entries.iter().enumerate() {
                 let name = listing.name(i);
                 let (from, target) = (join(self.from.source(), &from, name), join(self.to.source(), &to, name));
@@ -597,14 +909,32 @@ impl<'a> Transfer<'a> {
                 match (way, e.kind) {
                     (Ok(Way::Skip), _) => _ = self.skipped.fetch_add(1, Relaxed),
                     (Ok(Way::Free(to)), Kind::Dir) => todo.push((from, to, meta, true)),
-                    (Ok(Way::Merge(to) | Way::Replace(to)), Kind::Dir) => todo.push((from, to, meta, false)),
-                    (Ok(Way::Free(to)), _) => file(from, to, meta, false),
-                    (Ok(Way::Replace(to) | Way::Merge(to)), _) => file(from, to, meta, true),
+                    (Ok(Way::Merge(to) | Way::Replace(to) | Way::Arrived(to)), Kind::Dir) => {
+                        todo.push((from, to, meta, false))
+                    }
+                    (Ok(Way::Free(to)), _) => file(from, to, meta, How::New),
+                    (Ok(Way::Arrived(to)), _) => file(from, to, meta, How::Arrived),
+                    (Ok(Way::Replace(to) | Way::Merge(to)), _) => file(from, to, meta, How::Replace),
                     (Err(e), _) if is_stopped(&e) => return,
                     (Err(e), _) => self.problem(&from, e),
                 }
+                if self.over() {
+                    return;
+                }
             }
         }
+    }
+
+    fn make_dir(&self, to: &Path, meta: &Meta) -> io::Result<()> {
+        self.to.make_dir(to)?;
+        if self.far {
+            self.kept.lock().made.insert(to.to_path_buf());
+            // The rest comes at the end. But if it never gets there, a closed folder must not stay open to others.
+            if meta.mode & 0o077 != 0o055 && !self.from.source().is_storage() {
+                let _ = self.to.set_mode(to, meta.mode & 0o777 | 0o700);
+            }
+        }
+        Ok(())
     }
 
     fn file(&self, job: &FileJob) -> io::Result<()> {
@@ -612,24 +942,8 @@ impl<'a> Transfer<'a> {
         if let Some(name) = job.from.file_name() {
             *self.progress.current.lock() = name.to_string_lossy().into_owned();
         }
-        let direct = !job.replace && (job.meta.size <= SMALL || job.meta.kind != Kind::File);
-        let target = match direct {
-            true => job.to.clone(),
-            false => join(self.to.source(), job.to.parent().unwrap_or(Path::new("/")), &part_name()),
-        };
-        let mut made = false;
-        let result = self.fill(job, &target, &mut made).and_then(|()| {
-            if !direct {
-                self.to.rename(&target, &job.to, job.replace)?;
-            }
-            Ok(())
-        });
-        if let Err(e) = result {
-            // Only what this copy made itself. Something else may have taken the name in the meantime.
-            if made {
-                let _ = self.to.remove_file(&target);
-            }
-            return Err(e);
+        if job.how != How::Arrived {
+            self.write(job)?;
         }
         if self.moving {
             self.from.remove_file(&job.from)?;
@@ -637,8 +951,96 @@ impl<'a> Transfer<'a> {
         Ok(())
     }
 
-    /// Makes `target`, a new file, with the same contents, permissions and date.
-    fn fill(&self, job: &FileJob, target: &Path, made: &mut bool) -> io::Result<()> {
+    fn write(&self, job: &FileJob) -> io::Result<()> {
+        let there = |path: &Path| Location::new(self.to.source().clone(), path);
+        // Storage shows an object only once it is complete, so it needs no other name meanwhile.
+        let storage = self.to.source().is_storage();
+        let small = job.meta.size <= SMALL || job.meta.kind != Kind::File;
+        let direct = storage || (job.how == How::New && small);
+        let dir = job.to.parent().unwrap_or(Path::new("/"));
+        let from = Location::new(self.from.source().clone(), &job.from);
+        // Copies within one place don't break off, and are quicker from the start than to go on with.
+        let steady = self.far && !direct && !small && !self.same_source();
+        let mut target = match (direct, steady) {
+            (true, _) => job.to.clone(),
+            (_, true) => join(self.to.source(), dir, &steady_name(&from, &job.meta, &job.to)),
+            _ => join(self.to.source(), dir, &part_name()),
+        };
+        let mut start = None;
+        if steady {
+            match self.go_on(job, &target) {
+                Ok(at) => start = at,
+                // Somebody else is writing it right now.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    target = join(self.to.source(), dir, &part_name())
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let mut made = start.is_some();
+        let mut bytes = 0;
+        if self.far && !storage {
+            self.progress.parts.lock().insert(there(&target));
+        }
+        let result = self.fill(job, &target, start, &mut made, &mut bytes).and_then(|()| {
+            if !direct {
+                self.to.rename(&target, &job.to, job.how == How::Replace)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = result {
+            self.progress.ticker.bytes.fetch_sub(bytes, Relaxed);
+            // A large file waits for the connection to come back.
+            if self.far && is_break(&e) && (steady || self.to.lost().is_some()) {
+                return Err(e);
+            }
+            // Only what this copy made itself. Something else may have taken the name in the meantime.
+            if made {
+                let _ = self.to.remove_file(&target);
+            }
+            self.progress.parts.lock().remove(&there(&target));
+            return Err(e);
+        }
+        if self.far {
+            self.progress.parts.lock().remove(&there(&target));
+        }
+        Ok(())
+    }
+
+    /// Where to go on with a large file, if a part of it is there already. None if not.
+    fn go_on(&self, job: &FileJob, part: &Path) -> io::Result<Option<u64>> {
+        const CHECK: u64 = 256 * 1024;
+        let there = match self.to.stat(part, false) {
+            Ok(meta) if meta.kind == Kind::File => meta,
+            Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let ours = self.progress.parts.lock().contains(&Location::new(self.to.source().clone(), part));
+        // Not from this copy, but fresh: another window is at it.
+        if !ours && (crate::text::now() - there.modified).abs() < 120 {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        let size = there.size.min(job.meta.size);
+        if there.size > job.meta.size || size == 0 {
+            return Ok(Some(0));
+        }
+        // The name says that it's the same file. Its last piece shows that it is whole up to here.
+        let n = size.min(CHECK);
+        let old = self.to.read_range(part, size - n, n as usize)?;
+        let new = self.from.read_range(&job.from, size - n, n as usize)?;
+        Ok(Some(if old == new && old.len() as u64 == n { size } else { 0 }))
+    }
+
+    /// Makes `target`, a new file, with the same contents, permissions and date. Or goes on with it from `start`.
+    fn fill(
+        &self,
+        job: &FileJob,
+        target: &Path,
+        start: Option<u64>,
+        made: &mut bool,
+        counted: &mut u64,
+    ) -> io::Result<()> {
         match job.meta.kind {
             Kind::File => {}
             Kind::Link => {
@@ -650,7 +1052,9 @@ impl<'a> Transfer<'a> {
             _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "Not a file, folder or link")),
         }
         let ticker = &self.progress.ticker;
+        let replaces = job.how == How::Replace && self.to.source().is_storage();
         if self.same_source()
+            && !replaces
             && let Some(result) = self.from.copy_file(&job.from, target, ticker)
         {
             *made = !matches!(&result, Err(e) if e.kind() == io::ErrorKind::AlreadyExists);
@@ -660,12 +1064,19 @@ impl<'a> Transfer<'a> {
             }
             return Ok(());
         }
-        let mut reader = self.from.reader(&job.from)?;
+        let at = start.unwrap_or(0);
+        let mut reader = self.from.reader_at(&job.from, at)?;
         // Readable by the owner alone until it's complete
-        let mut writer = self.to.writer(target, 0o600)?;
-        *made = true;
+        let mut writer = match start {
+            Some(at) => self.to.append(target, at)?,
+            None if replaces => self.to.overwrite(target)?,
+            None => self.to.writer(target, 0o600)?,
+        };
+        *made = !replaces;
         let mut buffer = vec![0; 256 * 1024];
-        let mut bytes = 0;
+        let mut bytes = at;
+        *counted = at;
+        ticker.add(at)?;
         loop {
             let n = match reader.read(&mut buffer) {
                 Ok(0) => break,
@@ -675,6 +1086,7 @@ impl<'a> Transfer<'a> {
             };
             writer.write(&buffer[..n])?;
             bytes += n as u64;
+            *counted = bytes;
             ticker.add(n as u64)?;
         }
         writer.finish()?;
@@ -682,9 +1094,35 @@ impl<'a> Transfer<'a> {
         if arrived != bytes {
             return Err(io::Error::other(format!("Only {arrived} of {bytes} bytes arrived")));
         }
-        self.to.set_mode(target, job.meta.mode & 0o777)?;
-        self.to.set_modified(target, job.meta.modified)
+        self.dress(target, &job.meta)
     }
+
+    /// Gives a copy the permissions and the date of its original.
+    fn dress(&self, target: &Path, meta: &Meta) -> io::Result<()> {
+        // Storage knows no permissions, so its files get the usual ones.
+        let mode = match (self.from.source().is_storage(), meta.kind) {
+            (false, _) => meta.mode & 0o777,
+            (_, Kind::Dir) => 0o755,
+            _ => 0o644,
+        };
+        self.to.set_mode(target, mode)?;
+        // Nor does it know when a folder was changed.
+        if meta.modified == 0 { Ok(()) } else { self.to.set_modified(target, meta.modified) }
+    }
+}
+
+/// The first name like `path` that isn't taken: `report copy.pdf`, `report copy 2.pdf` and so on.
+pub fn free_name(fs: &dyn Fs, path: &Path, is_dir: bool) -> io::Result<PathBuf> {
+    let (dir, name) = (path.parent().unwrap_or(path), path.file_name().unwrap_or_default());
+    for n in 1..10_000 {
+        let path = join(fs.source(), dir, &copy_name(name, n, is_dir));
+        match fs.stat(&path, false) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e),
+            Ok(_) => {}
+        }
+    }
+    Err(io::ErrorKind::AlreadyExists.into())
 }
 
 /// For the window: a judge that asks through a channel, so the question can wait for the person.
@@ -723,11 +1161,8 @@ mod tests {
         }
 
         fn run(&self, action: Action, items: &[&str], into: &str, judge: Judge) -> Outcome {
-            let task = Task {
-                action,
-                items: items.iter().map(|i| Location::local(self.at(i))).collect(),
-                into: Some(Location::local(self.at(into))),
-            };
+            let items = items.iter().map(|i| Location::local(self.at(i))).collect();
+            let task = Task::new(action, items, Some(Location::local(self.at(into))));
             run(&self.hub, &task, &Progress::default(), judge)
         }
 
@@ -921,11 +1356,8 @@ mod tests {
     fn stopping_leaves_no_half_files() {
         let big = "x".repeat(3_000_000);
         let room = Room::new(&[("n/a", &big), ("n/b", &big), ("to/a", "old")]);
-        let task = Task {
-            action: Action::Copy,
-            items: vec![Location::local(room.at("n/a")), Location::local(room.at("n/b"))],
-            into: Some(Location::local(room.at("to"))),
-        };
+        let items = vec![Location::local(room.at("n/a")), Location::local(room.at("n/b"))];
+        let task = Task::new(Action::Copy, items, Some(Location::local(room.at("to"))));
         let progress = Progress::default();
         let out = run(&room.hub, &task, &progress, &|_| {
             progress.ticker.stop.store(true, Relaxed);

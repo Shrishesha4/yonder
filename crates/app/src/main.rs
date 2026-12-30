@@ -1,20 +1,29 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 //! Yonder's window. What it does with files is in `yonder-core`.
 
+mod accounts;
 mod commands;
+mod compare_view;
+mod complaints;
+mod contents;
 mod dialogs;
+mod disk_map;
 mod folder;
 mod folder_view;
 mod icons;
 mod input;
 mod jobs;
+mod log_view;
 mod look;
 #[cfg(target_os = "macos")]
 mod mac;
 mod menu;
+mod names;
+mod own;
 mod palette;
 mod pane;
 mod prefs;
+mod sheet;
 mod shell;
 mod sidebar;
 mod state;
@@ -23,6 +32,8 @@ mod system;
 mod thumbs;
 #[cfg(feature = "tour")]
 mod tour;
+mod twins;
+mod welcome;
 mod widgets;
 
 use gpui::*;
@@ -40,6 +51,7 @@ fn main() {
     if let Some(out) = std::env::var_os("YONDER_TOUR") {
         std::process::exit(tour::run(out.into()));
     }
+    complaints::to_the_terminal();
     let mut places = Vec::new();
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
@@ -87,6 +99,7 @@ fn main() {
         cx.set_menus(menus());
         let places = places.iter().filter_map(|p| place(p)).collect();
         open_window(places, cx);
+        welcome::keep_looking(cx);
         cx.activate(true);
         listen(rx, cx);
     });
@@ -190,8 +203,9 @@ pub fn open_window(places: Vec<Location>, cx: &mut App) {
         ..Default::default()
     };
     let opened = cx.open_window(options, move |window, cx| cx.new(|cx| Shell::new(views, active, window, cx)));
-    cx.spawn(async move |cx| {
-        if let Err(e) = opened.await {
+    cx.spawn(async move |cx| match opened.await {
+        Ok(window) => _ = window.update(cx, |_, window, cx| window.defer(cx, welcome::greet)),
+        Err(e) => {
             eprintln!("Yonder can't open a window: {e}");
             cx.update(|cx| cx.quit());
         }
@@ -243,6 +257,7 @@ fn menus() -> Vec<Menu> {
         ]),
         Menu::new("View").items(group("View")),
         Menu::new("Go").items(group("Go").into_iter().chain([MenuItem::separator()]).chain(group("Places"))),
+        Menu::new("Tools").items(group("Tools")),
         Menu::new("Window").items(group("Window")),
     ]
 }

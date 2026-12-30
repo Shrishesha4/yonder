@@ -1,6 +1,6 @@
 //! The settings page, and with it the page about caches and storage.
 
-use crate::commands::{COMMANDS, Cancel};
+use crate::commands::{COMMANDS, Cancel, is_shortcut};
 use crate::dialogs::Dialog;
 use crate::folder::plain;
 use crate::icons::{Icon, icon};
@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use yonder_core::cache::{self, Known, Shelf};
-use yonder_core::config::{Density, Mode, Motion, SETTINGS, Settings, config_dir, ssh_config};
+use yonder_core::config::{Density, Mode, Motion, OwnCommand, SETTINGS, Settings, config_dir, ssh_config};
 use yonder_core::theme::{Choice, Color, Colors, Online, Theme};
 use yonder_core::{find, text, walk};
 
@@ -27,15 +27,17 @@ pub enum Section {
     Files,
     Servers,
     Keys,
+    Commands,
     Storage,
     About,
 }
 
-const SECTIONS: [(Section, &str, Icon); 6] = [
+const SECTIONS: [(Section, &str, Icon); 7] = [
     (Section::Look, "Look", Icon::palette),
     (Section::Files, "Files", Icon::folder),
     (Section::Servers, "Servers", Icon::server),
     (Section::Keys, "Shortcuts", Icon::keyboard),
+    (Section::Commands, "Commands", Icon::play),
     (Section::Storage, "Storage", Icon::gauge),
     (Section::About, "About", Icon::info),
 ];
@@ -44,6 +46,14 @@ struct Measured {
     known: Known,
     size: Option<u64>,
     emptying: bool,
+}
+
+struct OwnForm {
+    at: Option<usize>,
+    name: Entity<Input>,
+    run: Entity<Input>,
+    keys: Entity<Input>,
+    show: bool,
 }
 
 pub struct Prefs {
@@ -68,6 +78,8 @@ pub struct Prefs {
     find_key: Entity<Input>,
     /// The command that waits for its new keys
     recording: Option<(&'static str, Subscription)>,
+    /// The own command being written, and its place if it isn't new
+    own: Option<OwnForm>,
     others: Vec<Measured>,
     disk: [(u64, usize); 2],
     stop: Arc<AtomicBool>,
@@ -146,6 +158,7 @@ impl Prefs {
             ssh_config,
             find_key,
             recording: None,
+            own: None,
             others: Vec::new(),
             disk: Default::default(),
             stop: Arc::default(),
@@ -595,7 +608,7 @@ impl Prefs {
 
     fn files(&self, ui: &Rc<Ui>, _: &mut Context<Self>, s: &Settings) -> Vec<AnyElement> {
         let f = &s.files;
-        vec![
+        let mut rows = vec![
             line(
                 "Show hidden files",
                 "Files whose names start with a dot.",
@@ -627,6 +640,12 @@ impl Prefs {
                 ui,
             ),
             line(
+                "Show what Git says",
+                "In projects, what is new and changed, and which branch it is. Needs Git, here or on the server.",
+                on_off("git", f.git, |s, v| s.files.git = v, ui),
+                ui,
+            ),
+            line(
                 "Ask before using the trash",
                 "Deleting for good always asks.",
                 on_off("confirm", f.confirm_trash, |s, v| s.files.confirm_trash = v, ui),
@@ -646,7 +665,25 @@ impl Prefs {
                 ui,
             ),
             line("Terminal", "", field(ui, false).w(px(220.)).child(self.terminal.clone()), ui),
-        ]
+        ];
+        if let Some(access) = crate::welcome::has_access() {
+            let about = if access {
+                "Yonder may see all files."
+            } else {
+                "macOS asks for some folders separately, and hides others."
+            };
+            rows.extend([
+                title("Access", ui),
+                line(
+                    "All files on this Mac",
+                    about,
+                    button("access", if access { "Show" } else { "Allow…" }, Look::Plain, ui)
+                        .on_click(|_, window, cx| crate::welcome::open(window, cx)),
+                    ui,
+                ),
+            ]);
+        }
+        rows
     }
 
     fn servers(&self, ui: &Rc<Ui>, cx: &mut Context<Self>, s: &Settings) -> Vec<AnyElement> {
@@ -685,6 +722,46 @@ impl Prefs {
                     ui,
                 ),
             ]);
+        }
+        rows.push(title("Containers", ui));
+        rows.push(line(
+            "Show Docker containers",
+            "Lists the containers that are running in the sidebar, to open them like folders. Works with Podman too.",
+            on_off("docker", s.docker.enabled, |s, v| s.docker.enabled = v, ui),
+            ui,
+        ));
+        if let (true, Err(why)) = (s.docker.enabled, &yonder(cx).containers) {
+            rows.push(note(why, ui));
+        }
+        rows.push(title("S3 and R2 storage", ui));
+        for (at, storage) in s.storage.iter().enumerate() {
+            let name = storage.name.clone();
+            let key = match &storage.profile {
+                Some(profile) => format!("Key from the profile {profile}"),
+                None => "Key kept by the system".into(),
+            };
+            let host = storage.endpoint.clone().unwrap_or_else(|| "Amazon S3".into());
+            let remove = button(("forget-storage", at), "Remove", Look::Plain, ui)
+                .on_click(move |_, _, cx| crate::accounts::remove(&name, cx));
+            rows.push(line(&storage.name, &format!("{host}. {key}."), remove, ui));
+        }
+        rows.push(line(
+            if s.storage.is_empty() { "None yet" } else { "Another one" },
+            "",
+            button("add-storage", "Add a storage…", Look::Plain, ui)
+                .on_click(|_, window, cx| crate::accounts::NewStorage::open(window, cx)),
+            ui,
+        ));
+        rows.push(title("Read-only", ui));
+        rows.push(note(
+            "On these, Yonder changes nothing: no copying to them, no renaming, no deleting, and none of your own commands. Right-click a server in the sidebar to add or remove it.",
+            ui,
+        ));
+        for (at, place) in s.read_only.iter().enumerate() {
+            let source = place.source.clone();
+            let end = button(("allow-again", at), "Allow changes", Look::Plain, ui)
+                .on_click(move |_, _, cx| crate::sidebar::set_read_only(&source, false, cx));
+            rows.push(line(&place.source.label(), place.source.kind(), end, ui));
         }
         rows.extend([
             title("How it works", ui),
@@ -802,6 +879,155 @@ impl Prefs {
                     .into_any_element(),
             );
         }
+        rows
+    }
+
+    // ---- Storage
+
+    // ---- The person's own commands
+
+    pub fn edit_own(&mut self, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let old = at.and_then(|at| yonder(cx).settings.commands.get(at).cloned()).unwrap_or_default();
+        let mut input = |label: &'static str, hint: &'static str, value: String, cx: &mut Context<Self>| {
+            let input = cx.new(|cx| Input::new(label, hint, window, cx));
+            input.update(cx, |i, cx| {
+                i.set_text(value, cx);
+                i.select(0..0, cx);
+            });
+            input
+        };
+        let form = OwnForm {
+            at,
+            name: input("Name", "Make smaller pictures", old.name, cx),
+            run: input("Command", "for f in \"$@\"; do …; done", old.run, cx),
+            keys: input("Keys", "cmd-alt-1", old.keys.unwrap_or_default(), cx),
+            show: old.show,
+        };
+        window.focus(&form.name.focus_handle(cx), cx);
+        self.own = Some(form);
+        cx.notify();
+    }
+
+    fn save_own(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.own else { return };
+        let text = |input: &Entity<Input>| input.read(cx).text().trim().to_string();
+        let command = OwnCommand {
+            name: text(&form.name),
+            run: text(&form.run),
+            keys: Some(text(&form.keys)).filter(|k| !k.is_empty()),
+            show: form.show,
+        };
+        if command.name.is_empty() || command.run.is_empty() {
+            return toast(Tone::Plain, "It needs a name and a command", None, cx);
+        }
+        if let Some(keys) = command.keys.as_ref()
+            && !is_shortcut(keys, cx)
+        {
+            return toast(Tone::Bad, format!("“{keys}” isn't a shortcut. Write it like cmd-alt-1."), None, cx);
+        }
+        let at = form.at;
+        change_settings(
+            |s| match at.and_then(|at| s.commands.get_mut(at)) {
+                Some(old) => *old = command,
+                None => s.commands.push(command),
+            },
+            cx,
+        );
+        self.own = None;
+        cx.notify();
+    }
+
+    fn commands(&self, ui: &Rc<Ui>, cx: &mut Context<Self>, s: &Settings) -> Vec<AnyElement> {
+        let mut rows = vec![note(
+            "A line for the shell that runs on the files you selected, here or on their server. \"$@\" stands for the files, and it starts in their folder. Your commands are in the menu of a right click and in the command list.",
+            ui,
+        )];
+        for (at, command) in s.commands.iter().enumerate() {
+            let keys = command
+                .keys
+                .as_ref()
+                .map(|k| div().text_size(ui.small()).text_color(ui.muted).child(pretty_keys(k, cx)));
+            rows.push(line(
+                &command.name,
+                &command.run,
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(keys)
+                    .child(
+                        button(("edit-own", at), "Change", Look::Plain, ui)
+                            .on_click(cx.listener(move |this, _, window, cx| this.edit_own(Some(at), window, cx))),
+                    )
+                    .child(
+                        tool(("remove-own", at), Icon::trash, false, ui)
+                            .aria_label("Remove")
+                            .tooltip(tip("Remove"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.own = None;
+                                change_settings(
+                                    |s| {
+                                        if at < s.commands.len() {
+                                            s.commands.remove(at);
+                                        }
+                                    },
+                                    cx,
+                                );
+                            })),
+                    ),
+                ui,
+            ));
+        }
+        let Some(form) = &self.own else {
+            rows.push(
+                div()
+                    .pt_3()
+                    .flex()
+                    .child(
+                        button("add-own", "Add a command", Look::Main, ui)
+                            .on_click(cx.listener(|this, _, window, cx| this.edit_own(None, window, cx))),
+                    )
+                    .into_any_element(),
+            );
+            return rows;
+        };
+        let wide = |input: &Entity<Input>| field(ui, false).w(px(380.)).child(input.clone());
+        let show = form.show;
+        rows.extend([
+            title(if form.at.is_some() { "Change this command" } else { "A new command" }, ui),
+            line("Name", "", wide(&form.name), ui),
+            line("Command", "", wide(&form.run).font_family(ui.mono.clone()), ui),
+            line(
+                "Keys",
+                "Not needed. Written like cmd-alt-1.",
+                field(ui, false).w(px(160.)).child(form.keys.clone()),
+                ui,
+            ),
+            line(
+                "Show what it writes",
+                "In a window that follows along, with a way to stop it.",
+                switch("own-show", show, "Show what it writes", ui).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.own {
+                        form.show = !show;
+                    }
+                    cx.notify();
+                })),
+                ui,
+            ),
+            div()
+                .pt_3()
+                .flex()
+                .gap_2()
+                .child(button("cancel-own", "Cancel", Look::Plain, ui).on_click(cx.listener(|this, _, _, cx| {
+                    this.own = None;
+                    cx.notify();
+                })))
+                .child(
+                    button("save-own", "Save", Look::Main, ui)
+                        .on_click(cx.listener(|this, _, _, cx| this.save_own(cx))),
+                )
+                .into_any_element(),
+        ]);
         rows
     }
 
@@ -1092,7 +1318,7 @@ impl Prefs {
         rows
     }
 
-    fn about(&self, ui: &Rc<Ui>) -> Vec<AnyElement> {
+    fn about(&self, ui: &Rc<Ui>, s: &Settings) -> Vec<AnyElement> {
         let link = |id: &'static str, name: &'static str, url: &'static str| {
             button(id, name, Look::Plain, ui).on_click(move |_, _, cx| cx.open_url(url))
         };
@@ -1116,15 +1342,30 @@ impl Prefs {
                 .py_3()
                 .child(link("source", "Source code", env!("CARGO_PKG_REPOSITORY")))
                 .child(link("problem", "Report a problem", concat!(env!("CARGO_PKG_REPOSITORY"), "/issues")))
+                .child(link("coffee", "Buy me a coffee", "https://buymeacoffee.com/shrishesha4"))
                 .child(
                     button("folder", "Open the settings folder", Look::Plain, ui).on_click(|_, window, cx| {
                         Shell::go(yonder_core::Location::local(config_dir()), true, window, cx)
                     }),
                 )
                 .into_any_element(),
+            title("New versions", ui),
+            line(
+                "Tell me about new versions",
+                "Asks GitHub once a day. Nothing installs by itself.",
+                on_off("updates", s.look_for_updates, |s, v| s.look_for_updates = v, ui),
+                ui,
+            ),
+            line(
+                "Look now",
+                "",
+                button("look-now", "Look for a new version", Look::Plain, ui)
+                    .on_click(|_, _, cx| crate::welcome::look_for_updates(true, cx)),
+                ui,
+            ),
             title("What leaves this computer", ui),
             note(
-                "Yonder has no accounts and sends nothing about you or your files to anyone. It talks to your own servers when you open them, and to open-vsx.org when you search for or add themes there.",
+                "Yonder has no accounts and sends nothing about you or your files to anyone. It talks to your own servers and storage when you open them, to open-vsx.org when you search for or add themes there, and to GitHub when you want to know about new versions.",
                 ui,
             ),
         ]
@@ -1238,8 +1479,9 @@ impl Render for Prefs {
             Section::Files => self.files(&ui, cx, &settings),
             Section::Servers => self.servers(&ui, cx, &settings),
             Section::Keys => self.keys(&ui, cx, &settings),
+            Section::Commands => self.commands(&ui, cx, &settings),
             Section::Storage => self.storage(&ui, cx, &settings),
-            Section::About => self.about(&ui),
+            Section::About => self.about(&ui, &settings),
         };
         let (name, _) =
             SECTIONS.iter().find(|(s, _, _)| *s == self.section).map_or(("", Icon::gear), |(_, n, i)| (*n, *i));
@@ -1267,6 +1509,11 @@ impl Render for Prefs {
         div()
             .id("prefs")
             .key_context("Prefs")
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if let (Section::Commands, Some(form)) = (this.section, &this.own) {
+                    _ = crate::sheet::tab(&[&form.name, &form.run, &form.keys], e, window, cx)
+                }
+            }))
             .track_focus(&self.focus)
             .flex()
             .flex_col()

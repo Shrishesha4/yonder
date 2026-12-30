@@ -1,8 +1,24 @@
 //! The filter box's small language: `report ext:pdf,docx size:>1mb modified:<7d -draft`.
 
 use crate::entry::{Class, Kind, Listing, extension};
+use crate::git::Mark;
+use crate::tags::{Colour, Tag};
 use rayon::prelude::*;
+use std::ffi::OsStr;
 use std::ops::RangeInclusive;
+
+/// What is known about files besides what a folder says
+pub trait About: Sync {
+    fn mark(&self, _name: &OsStr) -> Option<Mark> {
+        None
+    }
+    fn tag(&self, _name: &OsStr) -> Option<&Tag> {
+        None
+    }
+}
+
+/// Nothing is known.
+impl About for () {}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Filter {
@@ -19,6 +35,12 @@ enum Term {
     Class(Class),
     Size(RangeInclusive<u64>),
     Modified(RangeInclusive<i64>),
+    /// None is anything but ignored.
+    Git(Option<Mark>),
+    /// None is any colour.
+    Tag(Option<Colour>),
+    /// Empty is any note.
+    Note(String),
 }
 
 impl Filter {
@@ -38,16 +60,21 @@ impl Filter {
         self.terms.is_empty()
     }
 
-    pub fn matches(&self, listing: &Listing, index: usize) -> bool {
-        self.terms.iter().all(|(wanted, term)| term.matches(listing, index) == *wanted)
+    /// Whether it asks for things that [`About`] has to tell
+    pub fn asks_about(&self) -> bool {
+        self.terms.iter().any(|(_, t)| matches!(t, Term::Git(_) | Term::Tag(_) | Term::Note(_)))
+    }
+
+    pub fn matches(&self, listing: &Listing, index: usize, about: &dyn About) -> bool {
+        self.terms.iter().all(|(wanted, term)| term.matches(listing, index, about) == *wanted)
     }
 }
 
 /// The entries that match, in the order they came in.
-pub fn pick(filter: &Filter, listing: &Listing, from: &[u32], hidden: bool) -> Vec<u32> {
+pub fn pick(filter: &Filter, listing: &Listing, from: &[u32], hidden: bool, about: &dyn About) -> Vec<u32> {
     let wanted = |&i: &u32| {
         (hidden || !listing.entries[i as usize].is_hidden())
-            && (filter.is_empty() || filter.matches(listing, i as usize))
+            && (filter.is_empty() || filter.matches(listing, i as usize, about))
     };
     if from.len() > 4096 {
         from.par_iter().copied().filter(wanted).collect()
@@ -57,7 +84,7 @@ pub fn pick(filter: &Filter, listing: &Listing, from: &[u32], hidden: bool) -> V
 }
 
 impl Term {
-    fn matches(&self, listing: &Listing, index: usize) -> bool {
+    fn matches(&self, listing: &Listing, index: usize, about: &dyn About) -> bool {
         let entry = &listing.entries[index];
         let name = listing.name_bytes(index);
         match self {
@@ -76,6 +103,17 @@ impl Term {
             Term::Class(class) => listing.class(index) == *class,
             Term::Size(range) => !entry.is_dir() && range.contains(&entry.size),
             Term::Modified(range) => range.contains(&entry.modified),
+            Term::Git(wanted) => about.mark(listing.name(index)).is_some_and(|m| match wanted {
+                Some(wanted) => m == *wanted,
+                None => m != Mark::Ignored,
+            }),
+            Term::Tag(wanted) => about
+                .tag(listing.name(index))
+                .and_then(|t| t.colour)
+                .is_some_and(|c| wanted.is_none_or(|wanted| c == wanted)),
+            Term::Note(text) => about
+                .tag(listing.name(index))
+                .is_some_and(|t| !t.note.is_empty() && t.note.to_lowercase().contains(text)),
         }
     }
 }
@@ -95,6 +133,15 @@ fn term(word: &str, now: i64) -> Term {
             },
             "size" => size_range(value).map(Term::Size),
             "modified" | "date" => time_range(value, now).map(Term::Modified),
+            "git" => match value {
+                "any" | "all" => Some(Term::Git(None)),
+                _ => Mark::parse(value).map(|m| Term::Git(Some(m))),
+            },
+            "tag" | "color" | "colour" => match value {
+                "any" | "all" => Some(Term::Tag(None)),
+                _ => Colour::parse(value).map(|c| Term::Tag(Some(c))),
+            },
+            "note" => Some(Term::Note(if value == "any" { String::new() } else { value.into() })),
             "name" => {
                 Some(if value.contains(['*', '?']) { Term::Glob(value.into()) } else { Term::Text(value.into()) })
             }
@@ -211,7 +258,7 @@ fn contains(name: &[u8], text: &str) -> bool {
 }
 
 /// `*` is any text and `?` any one character. Takes time in proportion to both lengths, whatever the pattern.
-fn glob(pattern: &str, name: &str) -> bool {
+pub(crate) fn glob(pattern: &str, name: &str) -> bool {
     let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
     let (mut i, mut j) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -249,10 +296,32 @@ mod tests {
         l
     }
 
+    struct Known;
+
+    impl About for Known {
+        fn mark(&self, name: &OsStr) -> Option<Mark> {
+            Some(if name == "Reports" { Mark::Ignored } else { Mark::Changed })
+        }
+
+        fn tag(&self, name: &OsStr) -> Option<&Tag> {
+            static TAG: Tag = Tag { colour: Some(Colour::Red), note: String::new() };
+            (name == "Report final.pdf").then_some(&TAG)
+        }
+    }
+
+    #[test]
+    fn marks_and_tags() {
+        assert_eq!(found("git:changed"), [0, 1, 3]);
+        assert_eq!((found("git:any"), found("git:ignored")), (vec![0, 1, 3], vec![2]));
+        assert_eq!((found("tag:red"), found("-tag:any"), found("tag:blue")), (vec![0], vec![1, 2, 3], vec![]));
+        assert_eq!(found("note:any"), Vec::<usize>::new());
+        assert!(Filter::parse("x tag:red", NOW).asks_about() && !Filter::parse("tag:what", NOW).asks_about());
+    }
+
     fn found(text: &str) -> Vec<usize> {
         let l = listing();
         let f = Filter::parse(text, NOW);
-        (0..l.len()).filter(|&i| f.matches(&l, i)).collect()
+        (0..l.len()).filter(|&i| f.matches(&l, i, &Known)).collect()
     }
 
     #[test]

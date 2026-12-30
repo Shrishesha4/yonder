@@ -48,6 +48,14 @@ pub fn items(n: usize) -> String {
     if n == 1 { "1 item".into() } else { format!("{} items", count(n)) }
 }
 
+pub fn files(n: usize) -> String {
+    if n == 1 { "1 file".into() } else { format!("{} files", count(n)) }
+}
+
+pub fn folders(n: usize) -> String {
+    if n == 1 { "1 folder".into() } else { format!("{} folders", count(n)) }
+}
+
 pub fn now() -> i64 {
     Timestamp::now().as_second()
 }

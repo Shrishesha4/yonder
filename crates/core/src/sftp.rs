@@ -24,6 +24,7 @@ const READ: u8 = 5;
 const WRITE: u8 = 6;
 const LSTAT: u8 = 7;
 const SETSTAT: u8 = 9;
+const FSETSTAT: u8 = 10;
 const OPENDIR: u8 = 11;
 const READDIR: u8 = 12;
 const REMOVE: u8 = 13;
@@ -43,6 +44,7 @@ const EXTENDED: u8 = 200;
 const EXTENDED_REPLY: u8 = 201;
 
 const OPEN_READ: u32 = 1;
+const OPEN_WRITE: u32 = 2;
 const OPEN_WRITE_NEW: u32 = 2 | 8 | 32;
 const OPEN_OVERWRITE: u32 = 2 | 8 | 16;
 
@@ -241,7 +243,7 @@ impl<'a> In<'a> {
 }
 
 /// Names come from the server. One with a slash in it could lead anywhere, so it never gets in.
-fn safe_name(name: &[u8]) -> Option<OsString> {
+pub(crate) fn safe_name(name: &[u8]) -> Option<OsString> {
     if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) {
         return None;
     }
@@ -251,7 +253,7 @@ fn safe_name(name: &[u8]) -> Option<OsString> {
     Some(os_string(name))
 }
 
-fn os_string(bytes: &[u8]) -> OsString {
+pub(crate) fn os_string(bytes: &[u8]) -> OsString {
     #[cfg(unix)]
     return std::os::unix::ffi::OsStringExt::from_vec(bytes.to_vec());
     #[cfg(not(unix))]
@@ -387,11 +389,11 @@ impl Sftp {
         self.shared.send(fill(self.message(EXTENDED).bytes(name.as_bytes())))
     }
 
-    fn sink(&self, handle: Handle) -> Box<dyn Sink> {
+    fn sink(&self, handle: Handle, at: u64) -> Box<dyn Sink> {
         Box::new(Writer {
             handle: Some(handle),
             chunk: self.max_write,
-            at: 0,
+            at,
             buffer: Vec::with_capacity(self.max_write),
             queue: VecDeque::new(),
         })
@@ -696,11 +698,11 @@ impl Fs for Sftp {
         Ok(data)
     }
 
-    fn reader(&self, path: &Path) -> io::Result<Box<dyn Read + Send>> {
+    fn reader_at(&self, path: &Path, at: u64) -> io::Result<Box<dyn Read + Send>> {
         Ok(Box::new(Reader {
             handle: self.open(path, OPEN_READ, None)?,
             chunk: self.max_read,
-            ask_at: 0,
+            ask_at: at,
             ahead: 2,
             queue: VecDeque::new(),
             ready: Vec::new(),
@@ -715,11 +717,17 @@ impl Fs for Sftp {
 
     fn writer(&self, path: &Path, mode: u32) -> io::Result<Box<dyn Sink>> {
         let handle = self.open(path, OPEN_WRITE_NEW, Some(mode)).map_err(|e| self.if_exists(path, e))?;
-        Ok(self.sink(handle))
+        Ok(self.sink(handle, 0))
     }
 
     fn overwrite(&self, path: &Path) -> io::Result<Box<dyn Sink>> {
-        Ok(self.sink(self.open(path, OPEN_OVERWRITE, None)?))
+        Ok(self.sink(self.open(path, OPEN_OVERWRITE, None)?, 0))
+    }
+
+    fn append(&self, path: &Path, at: u64) -> io::Result<Box<dyn Sink>> {
+        let handle = self.open(path, OPEN_WRITE, None)?;
+        self.shared.send(handle.message(FSETSTAT).u32(1).u64(at))?.done()?;
+        Ok(self.sink(handle, at))
     }
 
     fn make_link(&self, target: &Path, link: &Path) -> io::Result<()> {

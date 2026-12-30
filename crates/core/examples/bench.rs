@@ -14,7 +14,7 @@ use yonder_core::fs::Fs;
 use yonder_core::local::Local;
 use yonder_core::ops::{Action, Progress};
 use yonder_core::sort::{Sort, SortKey, sort};
-use yonder_core::{Listing, Location, Source, walk};
+use yonder_core::{Listing, Location, Source, compare, dupes, grep, usage, walk};
 
 fn time<T>(what: &str, runs: usize, mut work: impl FnMut() -> T) -> Duration {
     let mut all: Vec<_> = (0..runs)
@@ -42,7 +42,9 @@ fn make(room: &Path) {
             let dir = room.join(format!("tree/project-{a}/part-{b}"));
             fs::create_dir_all(&dir).unwrap();
             for c in 0..50 {
-                fs::write(dir.join(format!("module_{c}.rs")), [b'x'; 700]).unwrap();
+                // All of the same size and nearly alike, which is the hardest for the search for duplicates
+                let text = format!("fn part_{a:02}_{b}_{c:02}() {{}}\n") + &"let light = beam.turn();\n".repeat(26);
+                fs::write(dir.join(format!("module_{c}.rs")), text).unwrap();
             }
         }
     }
@@ -76,7 +78,7 @@ fn main() {
     }
     for text in ["99", "*.jpg", "coast ext:rs -7"] {
         let filter = Filter::parse(text, 0);
-        time(&format!("filtered by “{text}”"), 9, || pick(&filter, &listing, &all, false));
+        time(&format!("filtered by “{text}”"), 9, || pick(&filter, &listing, &all, false, &()));
     }
 
     println!("\nA tree of 50,000 files in 1,000 folders");
@@ -93,21 +95,42 @@ fn main() {
         assert_eq!(walk::measure(&Local, &tree, &AtomicBool::new(false), &sum).files, 50_000);
     });
 
+    let hub = Arc::new(yonder_core::ssh::Hub::new(Default::default(), Arc::new(|_| None)));
+    time("searched for a text in one of the files", 5, || {
+        let query = grep::Query { text: "part_42_7_13".into(), ..Default::default() };
+        let search = grep::Search::start(&hub, Location::local(&tree), query, Arc::new(|| ())).unwrap();
+        while !search.counts().done {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        assert_eq!(search.counts().hits, 1);
+    });
+    time("searched for duplicates, all of the same size", 3, || {
+        assert!(dupes::find(&hub, &Location::local(&tree), 1, false, &Default::default()).unwrap().is_empty());
+    });
+    time("measured for the disk map", 5, || {
+        let (stop, sum) = (AtomicBool::new(false), walk::Counting::default());
+        assert_eq!(usage::measure(&Local, &tree, &stop, &sum).files, 50_000);
+    });
+
     println!("\nCopying and deleting");
     let fs = Local;
-    let hub = yonder_core::ssh::Hub::new(Default::default(), Arc::new(|_| None));
     let mut n = 0;
     time("the tree copied", 3, || {
         n += 1;
         let into = room.path().join(format!("copy-{n}"));
         fs.make_dir(&into).unwrap();
-        let task = yonder_core::ops::Task {
-            action: Action::Copy,
-            items: vec![Location::local(&tree)],
-            into: Some(Location::new(Source::LOCAL, into)),
-        };
+        let task = yonder_core::ops::Task::new(
+            Action::Copy,
+            vec![Location::local(&tree)],
+            Some(Location::new(Source::LOCAL, into)),
+        );
         let outcome = yonder_core::ops::run(&hub, &task, &Progress::default(), &|_| unreachable!());
         assert!(outcome.problems.is_empty());
+    });
+    time("the tree compared with its copy, by size and date", 3, || {
+        let (left, right) = (Location::local(&tree), Location::local(room.path().join("copy-1/tree")));
+        let rows = compare::compare(&hub, &left, &right, &Default::default(), &Default::default()).unwrap();
+        assert!(rows.iter().all(|r| r.state == compare::State::Same));
     });
     time("a copy deleted", 3, || {
         let gone = yonder_core::ops::delete(&fs, &room.path().join(format!("copy-{n}")), &Progress::default());

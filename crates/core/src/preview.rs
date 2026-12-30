@@ -31,6 +31,8 @@ pub enum Preview {
         items: usize,
         bytes: u64,
         first: Vec<(String, u64)>,
+        /// Whether that is all, or only what its start holds
+        whole: bool,
     },
     Bytes(String),
     Link(PathBuf),
@@ -66,6 +68,12 @@ pub fn load(fs: &dyn Fs, path: &Path, meta: &Meta, theme: &Theme) -> io::Result<
     }
     if class == Class::Archive && name.to_lowercase().ends_with(".zip") {
         return archive(fs, path, meta.size);
+    }
+    if class == Class::Archive
+        && let Ok(Some((items, whole, first))) = crate::archive::peek(fs, path, meta.size)
+    {
+        let bytes = first.iter().map(|f| f.1).sum();
+        return Ok(Preview::Archive { items, bytes, first, whole });
     }
     let start = fs.read_range(path, 0, TEXT)?;
     if is_text(&start) {
@@ -117,13 +125,13 @@ fn folder(fs: &dyn Fs, path: &Path) -> io::Result<Preview> {
 }
 
 /// Lets the archive reader jump around in a file that may be far away.
-struct Far<'a> {
-    fs: &'a dyn Fs,
-    path: &'a Path,
-    size: u64,
-    at: u64,
+pub(crate) struct Far<'a> {
+    pub fs: &'a dyn Fs,
+    pub path: &'a Path,
+    pub size: u64,
+    pub at: u64,
     /// The part that was read last, and where it starts
-    part: (u64, Vec<u8>),
+    pub part: (u64, Vec<u8>),
 }
 
 impl Read for Far<'_> {
@@ -166,7 +174,7 @@ fn archive(fs: &dyn Fs, path: &Path, size: u64) -> io::Result<Preview> {
         }
     }
     let bytes = archive.decompressed_size().map_or_else(|| first.iter().map(|f| f.1).sum(), |b| b as u64);
-    Ok(Preview::Archive { items, bytes, first })
+    Ok(Preview::Archive { items, bytes, first, whole: true })
 }
 
 fn hex(data: &[u8]) -> String {

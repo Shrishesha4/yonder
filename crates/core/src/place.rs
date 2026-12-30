@@ -1,4 +1,5 @@
-//! Where a file is: on this computer or on a server, as the usual user or as the administrator.
+//! Where a file is: on this computer, on a server, in a container or in a storage account, as the usual user or as the
+//! administrator.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::ffi::{OsStr, OsString};
@@ -8,8 +9,22 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Source {
-    Local { root: bool },
-    Ssh { host: Arc<str>, root: bool },
+    Local {
+        root: bool,
+    },
+    Ssh {
+        host: Arc<str>,
+        root: bool,
+    },
+    /// A running container
+    Docker {
+        name: Arc<str>,
+        root: bool,
+    },
+    /// An account at a storage that speaks S3. The first part of a path is the bucket.
+    S3 {
+        account: Arc<str>,
+    },
 }
 
 impl Source {
@@ -19,38 +34,70 @@ impl Source {
         Source::Ssh { host: host.into(), root: false }
     }
 
+    pub fn docker(name: &str) -> Self {
+        Source::Docker { name: name.into(), root: false }
+    }
+
+    pub fn s3(account: &str) -> Self {
+        Source::S3 { account: account.into() }
+    }
+
+    /// Whether files are anywhere but on this computer's own disks.
     pub fn is_remote(&self) -> bool {
-        matches!(self, Source::Ssh { .. })
+        !matches!(self, Source::Local { .. })
+    }
+
+    /// Whether everything in it is an object with a name, without folders, dates or permissions of its own.
+    pub fn is_storage(&self) -> bool {
+        matches!(self, Source::S3 { .. })
     }
 
     /// Whether files are reached as the administrator, through sudo.
     pub fn is_root(&self) -> bool {
-        matches!(self, Source::Local { root: true } | Source::Ssh { root: true, .. })
+        matches!(
+            self,
+            Source::Local { root: true } | Source::Ssh { root: true, .. } | Source::Docker { root: true, .. }
+        )
     }
 
     pub fn with_root(&self, root: bool) -> Self {
         match self {
             Source::Local { .. } => Source::Local { root },
             Source::Ssh { host, .. } => Source::Ssh { host: host.clone(), root },
+            Source::Docker { name, .. } => Source::Docker { name: name.clone(), root },
+            Source::S3 { .. } => self.clone(),
         }
     }
 
+    /// The server's name in the SSH configuration, if it is one.
     pub fn host(&self) -> Option<&str> {
         match self {
             Source::Ssh { host, .. } => Some(host),
-            Source::Local { .. } => None,
+            _ => None,
         }
     }
 
     /// Whether both reach the same disk, whoever is asking.
     pub fn same_machine(&self, other: &Source) -> bool {
-        self.host() == other.host()
+        self.with_root(false) == other.with_root(false)
     }
 
     pub fn label(&self) -> String {
         match self {
             Source::Local { .. } => "This computer".into(),
-            Source::Ssh { host, .. } => host.to_string(),
+            Source::Ssh { host: name, .. } | Source::Docker { name, .. } | Source::S3 { account: name } => {
+                name.to_string()
+            }
+        }
+    }
+
+    /// What it is, for a sentence such as "This server is read-only".
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Source::Local { .. } => "computer",
+            Source::Ssh { .. } => "server",
+            Source::Docker { .. } => "container",
+            Source::S3 { .. } => "storage",
         }
     }
 }
@@ -100,14 +147,22 @@ impl Location {
         if text.is_empty() {
             return None;
         }
-        for (prefix, root) in [("ssh://", false), ("sftp://", false), ("sudo+ssh://", true)] {
+        type Make = fn(Arc<str>) -> Source;
+        let remote: [(&str, Make); 6] = [
+            ("ssh://", |host| Source::Ssh { host, root: false }),
+            ("sftp://", |host| Source::Ssh { host, root: false }),
+            ("sudo+ssh://", |host| Source::Ssh { host, root: true }),
+            ("docker://", |name| Source::Docker { name, root: false }),
+            ("sudo+docker://", |name| Source::Docker { name, root: true }),
+            ("s3://", |account| Source::S3 { account }),
+        ];
+        for (prefix, make) in remote {
             if let Some(rest) = text.strip_prefix(prefix) {
                 let (host, path) = match rest.find('/') {
                     Some(at) => (&rest[..at], &rest[at..]),
                     None => (rest, ""),
                 };
-                return valid_host(host)
-                    .then(|| Self::new(Source::Ssh { host: host.into(), root }, clean_remote(path)));
+                return valid_host(host).then(|| Self::new(make(host.into()), clean_remote(path)));
             }
         }
         if let Some(path) = text.strip_prefix("sudo://") {
@@ -151,10 +206,16 @@ impl fmt::Display for Location {
         match &self.source {
             Source::Local { root: false } => write!(f, "{path}"),
             Source::Local { root: true } => write!(f, "sudo://{path}"),
-            Source::Ssh { host, root } => {
-                let scheme = if *root { "sudo+ssh" } else { "ssh" };
+            remote => {
+                let scheme = match remote {
+                    Source::Docker { root: true, .. } => "sudo+docker",
+                    Source::Docker { .. } => "docker",
+                    Source::S3 { .. } => "s3",
+                    _ if remote.is_root() => "sudo+ssh",
+                    _ => "ssh",
+                };
                 let slash = if path.starts_with('/') { "" } else { "/" };
-                write!(f, "{scheme}://{host}{slash}{path}")
+                write!(f, "{scheme}://{}{slash}{path}", remote.label())
             }
         }
     }
@@ -235,7 +296,7 @@ fn clean_remote(path: &str) -> PathBuf {
     PathBuf::from(format!("{start}/{}", parts.join("/")))
 }
 
-fn percent_decode(text: &str) -> String {
+pub(crate) fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -291,6 +352,9 @@ mod tests {
             Location::new(Source::ssh("harbor"), "/var/log"),
             Location::new(Source::ssh("harbor"), "~"),
             Location::new(Source::Ssh { host: "ada@harbor".into(), root: true }, "/etc/x"),
+            Location::new(Source::docker("shop-db-1"), "/var/lib"),
+            Location::new(Source::docker("shop-db-1").with_root(true), "~"),
+            Location::new(Source::s3("backups"), "/photos/2026/a b.jpg"),
         ] {
             assert_eq!(parse(&place.to_string(), None), Some(place));
         }
@@ -311,6 +375,10 @@ mod tests {
         assert!(Location::local("/a/b/c").is_inside(&a));
         assert!(a.is_inside(&a));
         assert!(!Location::local("/a/bc").is_inside(&a));
-        assert!(!Location::new(Source::ssh("harbor"), "/a/b/c").is_inside(&a));
+        for other in [Source::ssh("harbor"), Source::docker("a"), Source::s3("a")] {
+            assert!(!Location::new(other.clone(), "/a/b/c").is_inside(&a), "{other:?}");
+        }
+        assert!(!Source::ssh("a").same_machine(&Source::docker("a")));
+        assert!(Source::docker("a").same_machine(&Source::docker("a").with_root(true)));
     }
 }

@@ -1,6 +1,7 @@
 //! A window: the sidebar, one or two halves, the preview, and whatever floats above them.
 
 use crate::commands::*;
+use crate::contents::Contents;
 use crate::dialogs::{self, Dialog};
 use crate::folder::Folder;
 use crate::folder_view::Dragged;
@@ -11,6 +12,7 @@ use crate::menu::Menu;
 use crate::palette::{self, Mode, Palette};
 use crate::pane::{Pane, PaneEvent};
 use crate::prefs::{Prefs, Section};
+use crate::sheet::Sheet;
 use crate::sidebar::Sidebar;
 use crate::state::{self, Asking, Tone, Yonder, change_places, change_settings, change_state, dismiss, toast, yonder};
 use crate::style::{Ui, ui};
@@ -21,10 +23,12 @@ use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::rc::Rc;
 use std::time::Duration;
+use yonder_core::archive::is_archive;
 use yonder_core::config::{Layout, View};
 use yonder_core::ops::{Action as Work, Task as Order};
 use yonder_core::sort::SortKey;
-use yonder_core::{Location, Source, config};
+use yonder_core::tags::Colour;
+use yonder_core::{Entry, Location, Source, config};
 
 pub struct Shell {
     pub panes: Vec<Entity<Pane>>,
@@ -32,13 +36,17 @@ pub struct Shell {
     sidebar: Entity<Sidebar>,
     pub menu: Option<Entity<Menu>>,
     pub dialogs: VecDeque<Entity<Dialog>>,
-    palette: Option<Entity<Palette>>,
+    pub palette: Option<Entity<Palette>>,
     pub prefs: Option<Entity<Prefs>>,
     /// Quick look in the middle
     pub quick: Option<Entity<Quick>>,
+    /// One of the larger tools
+    pub sheet: Option<Sheet>,
+    /// The last search inside files, whose results stay
+    pub contents: Option<Entity<Contents>>,
     /// The preview at the side
     dock: Option<Entity<Quick>>,
-    transfers: bool,
+    pub transfers: bool,
     transfers_scroll: ScrollHandle,
     /// Where the line between the halves is
     split_at: f32,
@@ -83,6 +91,8 @@ impl Shell {
             palette: None,
             prefs: None,
             quick: None,
+            sheet: None,
+            contents: None,
             dock: None,
             transfers: false,
             transfers_scroll: ScrollHandle::new(),
@@ -214,6 +224,57 @@ impl Shell {
         });
     }
 
+    /// Shows a file with quick look at one of its lines.
+    pub fn go_to_line(place: Location, line: Option<u32>, window: &mut Window, cx: &mut App) {
+        Shell::go_to_file(place.clone(), window, cx);
+        let (Some(line), Some(shell)) = (line, Shell::of(window)) else { return };
+        let look = move |place: Location, entry: Entry, cx: &mut App| {
+            shell.update(cx, |shell, cx| {
+                let quick = cx.new(Quick::new);
+                quick.update(cx, |q, cx| {
+                    q.at_line(place.clone(), line);
+                    q.show(Some((place, entry)), cx);
+                });
+                shell.quick = Some(quick);
+                cx.notify();
+            });
+        };
+        system::with_entry(place, look, cx);
+    }
+
+    /// Lists the files with a colour.
+    pub fn show_tagged(colour: Option<Colour>, window: &mut Window, cx: &mut App) {
+        let Some(shell) = Shell::of(window) else { return };
+        shell.update(cx, |shell, cx| shell.open_palette(Mode::Tagged(colour), window, cx));
+    }
+
+    pub fn show_sheet(&mut self, sheet: Sheet, window: &mut Window, cx: &mut Context<Self>) {
+        (self.palette, self.prefs, self.quick) = (None, None, None);
+        window.focus(&sheet.focus.clone(), cx);
+        self.sheet = Some(sheet);
+        cx.notify();
+    }
+
+    pub fn close_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sheet.take().is_some() {
+            self.refocus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Gives the keyboard to whatever is in front.
+    fn refocus(&self, window: &mut Window, cx: &mut App) {
+        if let Some(dialog) = self.dialogs.front() {
+            window.focus(&dialog.focus_handle(cx), cx);
+        } else if self.prefs.is_some() {
+            self.focus_prefs(window, cx);
+        } else if let Some(sheet) = &self.sheet {
+            window.focus(&sheet.focus.clone(), cx);
+        } else {
+            self.focus_files(window, cx);
+        }
+    }
+
     pub fn show_view(view: View, window: &mut Window, cx: &mut App) {
         let Some(shell) = Shell::of(window) else { return };
         shell.update(cx, |shell, cx| {
@@ -242,11 +303,7 @@ impl Shell {
         self.menu = None;
         let closed = cx.subscribe_in(&dialog, window, |this: &mut Self, dialog, _: &dialogs::Closed, window, cx| {
             this.dialogs.retain(|d| d != dialog);
-            match this.dialogs.front() {
-                Some(next) => window.focus(&next.focus_handle(cx), cx),
-                None if this.prefs.is_some() => this.focus_prefs(window, cx),
-                None => this.focus_files(window, cx),
-            }
+            this.refocus(window, cx);
             cx.notify();
         });
         self._subscriptions.push(closed);
@@ -307,11 +364,7 @@ impl Shell {
 
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
-        if self.prefs.is_some() {
-            self.focus_prefs(window, cx)
-        } else {
-            self.focus_files(window, cx)
-        }
+        self.refocus(window, cx);
         cx.notify();
     }
 
@@ -322,11 +375,8 @@ impl Shell {
             None => self.prefs = Some(cx.new(|cx| Prefs::new(section, window, cx))),
         }
         self.quick = None;
-        if self.prefs.is_some() {
-            self.focus_prefs(window, cx)
-        } else {
-            self.focus_files(window, cx)
-        }
+        self.sheet = None;
+        self.refocus(window, cx);
         cx.notify();
     }
 
@@ -341,6 +391,8 @@ impl Shell {
             self.focus_files(window, cx);
         } else if self.quick.is_some() {
             self.quick = None;
+        } else if self.sheet.is_some() {
+            self.close_sheet(window, cx);
         } else if folder.read(cx).renaming.is_some() {
             folder.update(cx, |f, cx| f.finish_renaming(None, window, cx));
         } else if self.transfers {
@@ -404,7 +456,119 @@ impl Shell {
             return toast(Tone::Plain, "Split the window first, to have another half", None, cx);
         };
         let (items, into) = (self.folder(cx).read(cx).chosen_places(), other.read(cx).place().clone());
-        jobs::start(Order { action, items, into: Some(into) }, cx);
+        jobs::start(Order::new(action, items, Some(into)), cx);
+    }
+
+    // ---- The larger tools
+
+    fn search_inside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.folder(cx).read(cx);
+        let (base, hidden) = (folder.place().clone(), folder.hidden);
+        let contents = match &self.contents {
+            Some(contents) => {
+                contents.update(cx, |c, cx| c.look_in(base, cx));
+                contents.clone()
+            }
+            None => cx.new(|cx| Contents::new(base, hidden, window, cx)),
+        };
+        self.contents = Some(contents.clone());
+        crate::sheet::open(contents, false, window, cx);
+    }
+
+    /// Compares both halves, or two folders that are selected.
+    fn compare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.folder(cx);
+        let chosen = folder.read(cx).chosen();
+        let dirs: Vec<Location> = chosen.iter().filter(|(_, e)| e.is_dir()).map(|(p, _)| p.clone()).collect();
+        let (left, right) = match (&dirs[..], self.panes.len()) {
+            ([one, two], _) => (one.clone(), two.clone()),
+            (_, 2) => {
+                let place = |at: usize| self.panes[at].read(cx).folder().read(cx).place().clone();
+                (place(0), place(1))
+            }
+            _ => {
+                let split: (SharedString, Box<dyn Action>) = ("Split the window".into(), Box::new(ToggleSplit));
+                let text = "Select two folders, or open the second one in the other half";
+                return toast(Tone::Plain, text, Some(split), cx);
+            }
+        };
+        crate::compare_view::open(left, right, window, cx);
+    }
+
+    /// The folder under the cursor if it alone is selected, or else the one that is open
+    fn folder_meant(&self, cx: &App) -> Location {
+        let folder = self.folder(cx).read(cx);
+        match &folder.chosen()[..] {
+            [(place, entry)] if entry.is_dir() && folder.picked == 1 => place.clone(),
+            _ => folder.place().clone(),
+        }
+    }
+
+    fn follow_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.folder(cx).read(cx).at_cursor() {
+            Some((place, entry)) if !entry.is_dir() && !place.source.is_storage() => {
+                crate::log_view::file(place, window, cx)
+            }
+            _ => toast(Tone::Plain, "Select a file first", None, cx),
+        }
+    }
+
+    fn extract(&mut self, cx: &mut Context<Self>) {
+        let folder = self.folder(cx).read(cx);
+        let into = folder.place().clone();
+        let items: Vec<Location> =
+            folder.chosen().into_iter().filter(|(p, e)| !e.is_dir() && is_archive(&p.name())).map(|(p, _)| p).collect();
+        if items.is_empty() {
+            return toast(Tone::Plain, "Select a .zip or .tar file first", None, cx);
+        }
+        jobs::start(Order::new(Work::Extract, items, Some(into)), cx);
+    }
+
+    fn compress(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.folder(cx).read(cx);
+        let (chosen, into) = (folder.chosen(), folder.place().clone());
+        let Some((first, entry)) = chosen.first() else { return };
+        if state::refuses(&into.source, cx) {
+            return;
+        }
+        let name = match &chosen[..] {
+            [_] if entry.is_dir() => first.name(),
+            [_] => first.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            _ => into.name(),
+        };
+        let about = match chosen.len() {
+            1 => first.name(),
+            n => yonder_core::text::items(n),
+        };
+        let items = chosen.into_iter().map(|(p, _)| p).collect();
+        let then = move |name: String, format, cx: &mut App| {
+            jobs::start(Order { name, ..Order::new(Work::Compress(format), items, Some(into)) }, cx);
+        };
+        let dialog = cx.new(|cx| Dialog::pack(about, name.trim_start_matches('/').to_string(), then, window, cx));
+        self.show(dialog, window, cx);
+    }
+
+    fn write_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.folder(cx).read(cx).chosen_places();
+        let Some(first) = items.first() else { return };
+        let old = yonder(cx).tags.get(first).map(|t| t.note.clone()).unwrap_or_default();
+        let title = match items.len() {
+            1 => format!("Note on “{}”", first.name()),
+            n => format!("Note on {}", yonder_core::text::items(n)),
+        };
+        let then =
+            move |note: String, _: &mut Window, cx: &mut App| state::set_tag(&items, |t| t.note = note.clone(), cx);
+        let dialog = cx.new(|cx| Dialog::note(title, old, then, window, cx));
+        self.show(dialog, window, cx);
+    }
+
+    fn disconnect(&mut self, cx: &mut Context<Self>) {
+        let source = self.folder(cx).read(cx).place().source.clone();
+        if source.is_remote() {
+            yonder(cx).hub.close(&source);
+            toast(Tone::Good, format!("Disconnected from {}", source.label()), None, cx);
+            self.act_on_folder(cx, |f, cx| f.go(Location::local(config::home()), cx));
+        }
     }
 
     fn trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -414,7 +578,7 @@ impl Shell {
             // No trash on servers, and none for the administrator.
             return self.ask_to_delete(window, cx);
         }
-        let order = Order { action: Work::Trash, items, into: None };
+        let order = Order::new(Work::Trash, items, None);
         if yonder(cx).settings.files.confirm_trash {
             let what = if order.items.len() == 1 {
                 format!("“{}”", order.items[0].name())
@@ -467,6 +631,9 @@ impl Shell {
         if self.prefs.take().is_some() {
             self.focus_files(window, cx);
             return cx.notify();
+        }
+        if self.sheet.is_some() {
+            return self.close_sheet(window, cx);
         }
         self.pane().clone().update(cx, |pane, cx| pane.close(pane.active, window, cx));
     }
@@ -563,7 +730,9 @@ impl Shell {
                     )
             })
             .collect();
-        div().absolute().bottom(px(38.)).left_0().w_full().flex().flex_col().items_center().gap_2().children(toasts)
+        // Below a large tool, so that its last line can still be read
+        let up = if self.sheet.as_ref().is_some_and(|s| !s.small) { 10. } else { 38. };
+        div().absolute().bottom(px(up)).left_0().w_full().flex().flex_col().items_center().gap_2().children(toasts)
     }
 
     fn transfers(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -581,14 +750,17 @@ impl Shell {
             .map(|job| {
                 let id = job.id;
                 let running = job.is_running();
-                let color = if !job.problems.is_empty() {
+                let waits = job.unfinished.is_some();
+                let color = if waits {
+                    ui.warning
+                } else if !job.problems.is_empty() {
                     ui.danger
                 } else if running {
                     ui.accent
                 } else {
                     ui.success
                 };
-                let part = if running { job.part() } else { Some(1.0) };
+                let part = if running { job.part() } else { Some(if waits { 0.5 } else { 1.0 }) };
                 let problems = job.problems.iter().take(if self.transfers { 8 } else { 0 }).map(|(place, why)| {
                     div().text_size(ui.small()).text_color(ui.danger).child(format!("{}: {why}", place.name()))
                 });
@@ -614,7 +786,21 @@ impl Shell {
                                         .on_click(move |_, _, cx| jobs.update(cx, |j, _| j.stop(id))),
                                 )
                             })
-                            .when_some(into.filter(|_| !running), |d, into| {
+                            .when(waits, |d| {
+                                d.child(
+                                    button(("go-on", id), "Continue", Look::Plain, ui)
+                                        .h(px(22.))
+                                        .on_click(move |_, _, cx| jobs::go_on(id, cx)),
+                                )
+                                .child(
+                                    tool(("give-up", id), Icon::trash, false, ui)
+                                        .aria_label("Forget it, and remove what is incomplete")
+                                        .tooltip(crate::widgets::tip("Forget it, and remove what is incomplete"))
+                                        .size(px(20.))
+                                        .on_click(move |_, _, cx| jobs::give_up(id, cx)),
+                                )
+                            })
+                            .when_some(into.filter(|_| !running && !waits), |d, into| {
                                 d.child(
                                     tool(("show", id), Icon::folder, false, ui)
                                         .aria_label("Show")
@@ -841,6 +1027,13 @@ impl Render for Shell {
             });
             self.over("quick-in", false, look.on_mouse_down_out(close).into_any_element(), &ui)
         });
+        let sheet = self.sheet.clone().map(|sheet| {
+            let size = window.viewport_size();
+            let look = ui.floating().overflow_hidden().max_h(size.height * 0.94).child(sheet.view.clone());
+            let look =
+                if sheet.small { look } else { look.w((size.width * 0.86).min(px(1180.))).h(size.height * 0.84) };
+            self.over("sheet-in", false, look.into_any_element(), &ui)
+        });
         let palette = self.palette.clone().map(|p| self.over("palette-in", true, p.into_any_element(), &ui));
         let dialog = self.dialogs.front().cloned().map(|d| self.over("dialog-in", false, d.into_any_element(), &ui));
         let prefs = self.prefs.clone().map(|p| {
@@ -909,7 +1102,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Duplicate, _, cx| {
                 let folder = this.folder(cx);
                 let (items, into) = (folder.read(cx).chosen_places(), folder.read(cx).place().clone());
-                jobs::start(Order { action: Work::Copy, items, into: Some(into) }, cx);
+                jobs::start(Order::new(Work::Copy, items, Some(into)), cx);
             }))
             .on_action(cx.listener(|this, _: &CopyPath, _, cx| {
                 let folder = this.folder(cx).read(cx);
@@ -962,13 +1155,52 @@ impl Render for Shell {
                     toast(Tone::Plain, "On Windows, start Yonder as an administrator instead", None, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &Disconnect, _, cx| {
+            .on_action(cx.listener(|this, _: &Disconnect, _, cx| this.disconnect(cx)))
+            .on_action(cx.listener(|this, _: &ReadOnly, _, cx| {
                 let source = this.folder(cx).read(cx).place().source.clone();
-                if let Some(host) = source.host() {
-                    yonder(cx).hub.close(host);
-                    toast(Tone::Good, format!("Disconnected from {host}"), None, cx);
-                    this.act_on_folder(cx, |f, cx| f.go(Location::local(config::home()), cx));
+                if !source.is_remote() {
+                    return toast(Tone::Plain, "Only servers, containers and storage can be read-only", None, cx);
                 }
+                let on = !yonder(cx).hub.locks.has(&source);
+                crate::sidebar::set_read_only(&source, on, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RenameMany, window, cx| {
+                let chosen = this.folder(cx).read(cx).chosen();
+                crate::names::open(chosen, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Extract, _, cx| this.extract(cx)))
+            .on_action(cx.listener(|this, _: &Compress, window, cx| this.compress(window, cx)))
+            .on_action(cx.listener(|this, _: &PickColour, window, cx| {
+                let chosen = this.folder(cx).read(cx).chosen();
+                if !chosen.is_empty() {
+                    crate::menu::colours(chosen, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &EditNote, window, cx| this.write_note(window, cx)))
+            .on_action(cx.listener(|this, _: &Follow, window, cx| this.follow_log(window, cx)))
+            .on_action(cx.listener(|this, _: &SearchInside, window, cx| this.search_inside(window, cx)))
+            .on_action(cx.listener(|this, _: &Tagged, window, cx| this.open_palette(Mode::Tagged(None), window, cx)))
+            .on_action(cx.listener(|this, _: &Compare, window, cx| this.compare(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &DiskMap, window, cx| crate::disk_map::open(this.folder_meant(cx), window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Duplicates, window, cx| {
+                let hidden = this.folder(cx).read(cx).hidden;
+                crate::twins::open(this.folder_meant(cx), hidden, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &OwnCommands, window, cx| this.open_prefs(Section::Commands, window, cx)))
+            .on_action(cx.listener(|_, _: &AddStorage, window, cx| crate::accounts::NewStorage::open(window, cx)))
+            .on_action(cx.listener(|_, _: &Welcome, window, cx| crate::welcome::open(window, cx)))
+            .on_action(cx.listener(|_, _: &LookForUpdates, _, cx| crate::welcome::look_for_updates(true, cx)))
+            .on_action(cx.listener(|_, page: &OpenPage, _, cx| cx.open_url(&page.0)))
+            .on_action(cx.listener(|_, own: &RunOwn, window, cx| {
+                // Later, because it asks this window what is selected.
+                let (at, shell) = (own.0, cx.entity());
+                window.defer(cx, move |window, cx| crate::own::run(at, &shell, window, cx));
+            }))
+            .on_action(cx.listener(|_, go: &jobs::GoOn, _, cx| {
+                let id = go.0;
+                cx.defer(move |cx| jobs::go_on(id, cx));
             }))
             .on_action(
                 cx.listener(|this, _: &AsList, _, cx| this.act_on_folder(cx, |f, cx| f.set_layout(Layout::List, cx))),
@@ -1071,6 +1303,7 @@ impl Render for Shell {
             .child(sidebar)
             .when(!hidden, |d| d.child(self.edge(Edge::Sidebar, &ui)))
             .child(main)
+            .children(sheet)
             .children(quick)
             .children(self.transfers(&ui, cx))
             .children(palette)

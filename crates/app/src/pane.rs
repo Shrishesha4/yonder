@@ -202,7 +202,8 @@ impl Pane {
         let place = folder.read(cx).heading().clone();
         let home = match &folder.read(cx).fs {
             Some(fs) => fs.home(),
-            None if place.source.is_remote() => "~".into(),
+            None if place.source.host().is_some() => "~".into(),
+            None if place.source.is_remote() => "/".into(),
             None => yonder_core::config::home(),
         };
         let mut steps: Vec<(Location, String)> = Vec::new();
@@ -218,8 +219,9 @@ impl Pane {
         }
         steps.reverse();
         let last = steps.len() - 1;
-        let host = place.source.host().map(|h| {
+        let chip = |id: &'static str, which: Icon, color: Hsla, text: String| {
             div()
+                .id(id)
                 .flex()
                 .flex_none()
                 .items_center()
@@ -227,10 +229,47 @@ impl Pane {
                 .px_1p5()
                 .h(px(20.))
                 .rounded(ui.inner())
-                .bg(ui.remote.opacity(0.16))
-                .text_color(ui.remote)
-                .child(icon(Icon::server, px(13.), ui.remote))
-                .child(SharedString::from(h.to_string()))
+                .bg(color.opacity(0.16))
+                .text_color(color)
+                .child(icon(which, px(13.), color))
+                .child(SharedString::from(text))
+        };
+        let host = place
+            .source
+            .is_remote()
+            .then(|| chip("host", icon_of(&place.source), ui.remote, place.source.label().to_string()));
+        let locked = yonder(cx).hub.locks.has(&place.source).then(|| {
+            chip("read-only", Icon::lock, ui.warning, "Read-only".into())
+                .tooltip(tip(format!(
+                    "Yonder changes nothing on this {}. Click to switch that off.",
+                    place.source.kind()
+                )))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::commands::ReadOnly), cx))
+        });
+        let branch = folder.read(cx).git.clone().filter(|_| folder.read(cx).loading.is_none()).map(|git| {
+            let mut text = git.branch.clone();
+            if git.ahead > 0 {
+                text += &format!(" ↑{}", git.ahead);
+            }
+            if git.behind > 0 {
+                text += &format!(" ↓{}", git.behind);
+            }
+            let about = match (git.ahead, git.behind) {
+                (0, 0) => format!("Branch {}", git.branch),
+                (a, 0) => format!("Branch {}, {a} ahead", git.branch),
+                (0, b) => format!("Branch {}, {b} behind", git.branch),
+                (a, b) => format!("Branch {}, {a} ahead and {b} behind", git.branch),
+            };
+            let on = folder.read(cx).filter.read(cx).text() == "git:any";
+            let folder = folder.clone();
+            chip("branch", Icon::branch, if on { ui.accent } else { ui.muted }, String::new())
+                .child(div().max_w(px(150.)).truncate().child(text))
+                .tooltip(tip(format!("{about}. Click for only what is new or changed.")))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    folder.update(cx, |f, cx| f.set_filter(if on { "" } else { "git:any" }, cx));
+                })
         });
         let admin = place.source.is_root().then(|| {
             div()
@@ -301,6 +340,7 @@ impl Pane {
             .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::commands::GoTo), cx))
             .children(admin)
             .children(host)
+            .children(locked)
             .child(
                 div()
                     .id("steps")
@@ -313,6 +353,7 @@ impl Pane {
                     .track_scroll(&self.path_scroll)
                     .children(steps),
             )
+            .children(branch)
     }
 
     fn tools(&self, window: &Window, ui: &Rc<Ui>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -381,6 +422,14 @@ impl Pane {
         if folder.is_measuring() {
             left += ", adding up sizes…";
         }
+        if let Some(git) = folder.git.as_ref().filter(|_| folder.picked == 0) {
+            if git.busy() > 0 {
+                left += &format!(", {} changed in Git", text::count(git.busy()));
+            }
+            if git.deleted > 0 {
+                left += &format!(", {} of them deleted", text::count(git.deleted));
+            }
+        }
         let right = folder.space.map(|s| format!("{} free", text::size(s.free)));
         let speed = folder.fs.as_ref().and_then(|f| f.latency()).map(|l| format!("{} ms away", l.as_millis().max(1)));
         div()
@@ -417,13 +466,22 @@ impl Render for TabGhost {
     }
 }
 
+pub fn icon_of(source: &Source) -> Icon {
+    match source {
+        Source::Local { .. } => Icon::disk,
+        Source::Ssh { .. } => Icon::server,
+        Source::Docker { .. } => Icon::container,
+        Source::S3 { .. } => Icon::bucket,
+    }
+}
+
 /// The icon and colour that say what kind of place it is.
 pub fn mark_of(place: &Location, ui: &Ui) -> (Icon, Hsla) {
     if place.source.is_root() {
         return (Icon::shield, ui.warning);
     }
     if place.source.is_remote() {
-        return (Icon::server, ui.remote);
+        return (icon_of(&place.source), ui.remote);
     }
     let is = |dir: Option<std::path::PathBuf>| dir.is_some_and(|d| d == place.path);
     let which = if place.source == Source::LOCAL && place.path == yonder_core::config::home() {

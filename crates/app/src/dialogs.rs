@@ -8,11 +8,12 @@ use crate::jobs::JobEvent;
 use crate::shell::Shell;
 use crate::state::{Asking, Tone, off, toast, yonder};
 use crate::style::{Ui, ui};
-use crate::widgets::{Look, button, field, switch};
+use crate::widgets::{Look, button, field, segments, switch};
 use gpui::{prelude::*, *};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use yonder_core::archive::Format;
 use yonder_core::ops::{Choice, Clash, ClashAnswer};
 use yonder_core::ssh::{Lane, Question, QuestionKind};
 use yonder_core::walk::Counting;
@@ -20,6 +21,7 @@ use yonder_core::{Entry, Kind, Location, Meta, text};
 use zeroize::Zeroizing;
 
 type Yes = Box<dyn FnOnce(&mut Window, &mut App)>;
+type Packed = Box<dyn FnOnce(String, Format, &mut App)>;
 type Named = Box<dyn FnOnce(String, &mut Window, &mut App)>;
 
 enum What {
@@ -44,7 +46,15 @@ enum What {
         title: SharedString,
         button: SharedString,
         input: Entity<Input>,
+        /// Nothing is an answer too.
+        optional: bool,
         then: Option<Named>,
+    },
+    Pack {
+        about: SharedString,
+        input: Entity<Input>,
+        format: Format,
+        then: Option<Packed>,
     },
     Info(Box<Info>),
 }
@@ -72,7 +82,9 @@ impl EventEmitter<Closed> for Dialog {}
 impl Focusable for Dialog {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match &self.what {
-            What::Ssh { input: Some(input), .. } | What::Name { input, .. } => input.focus_handle(cx),
+            What::Ssh { input: Some(input), .. } | What::Name { input, .. } | What::Pack { input, .. } => {
+                input.focus_handle(cx)
+            }
             _ => self.focus.clone(),
         }
     }
@@ -104,6 +116,7 @@ impl Dialog {
                 this
             }
             Asking::Clash(clash, answer) => Self::build(What::Clash { clash, all: false, answer }, cx),
+            Asking::Key(..) => unreachable!("nobody is asked for this"),
         }
     }
 
@@ -141,8 +154,49 @@ impl Dialog {
             i.set_text(value, cx);
             i.select(0..end, cx);
         });
+        let what = What::Name {
+            title: title.into(),
+            button: button.into(),
+            input: input.clone(),
+            optional: false,
+            then: Some(Box::new(then)),
+        };
+        let mut this = Self::build(what, cx);
+        this.enter_submits(&input, window, cx);
+        this
+    }
+
+    /// For a note, which may also be taken away.
+    pub fn note(
+        title: impl Into<SharedString>,
+        value: String,
+        then: impl FnOnce(String, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::name(title, "Save", value, then, window, cx);
+        if let What::Name { optional, .. } = &mut this.what {
+            *optional = true;
+        }
+        this
+    }
+
+    /// Asks what to call a new archive, and which kind it should be.
+    pub fn pack(
+        about: impl Into<SharedString>,
+        name: String,
+        then: impl FnOnce(String, Format, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| Input::new("Name of the archive", "Name", window, cx));
+        input.update(cx, |i, cx| {
+            let end = name.len();
+            i.set_text(name, cx);
+            i.select(0..end, cx);
+        });
         let what =
-            What::Name { title: title.into(), button: button.into(), input: input.clone(), then: Some(Box::new(then)) };
+            What::Pack { about: about.into(), input: input.clone(), format: Format::Zip, then: Some(Box::new(then)) };
         let mut this = Self::build(what, cx);
         this.enter_submits(&input, window, cx);
         this
@@ -228,9 +282,19 @@ impl Dialog {
                     window.defer(cx, yes);
                 }
             }
-            What::Name { input, then, .. } => {
+            What::Pack { input, format, then, .. } => {
                 let name = input.read(cx).text().trim().to_string();
-                if name.is_empty() {
+                if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                    return;
+                }
+                let format = *format;
+                if let Some(then) = then.take() {
+                    window.defer(cx, move |_, cx| then(name, format, cx));
+                }
+            }
+            What::Name { input, then, optional, .. } => {
+                let name = input.read(cx).text().trim().to_string();
+                if name.is_empty() && !*optional {
                     return;
                 }
                 if let Some(then) = then.take() {
@@ -439,11 +503,10 @@ impl Dialog {
         }
         let mut total = format!("{} ({} bytes)", text::size(size.bytes), text::count(size.bytes as usize));
         if size.files > 1 || size.dirs > 0 {
-            total +=
-                &format!("\n{} files in {} folders", text::count(size.files as usize), text::count(size.dirs as usize));
+            total += &format!("\n{} in {}", text::files(size.files as usize), text::folders(size.dirs as usize));
         }
         if size.unread > 0 {
-            total += &format!("\n{} folders could not be read", text::count(size.unread as usize));
+            total += &format!("\n{} could not be read", text::folders(size.unread as usize));
         }
         facts.push((if info.measuring { "Size so far" } else { "Size" }, total));
         if let Some(meta) = info.meta {
@@ -462,7 +525,8 @@ impl Dialog {
                 .child(div().w(px(84.)).flex_none().text_color(ui.muted).child(name))
                 .child(div().flex_1().min_w_0().child(value))
         });
-        let rights = info.mode.filter(|_| cfg!(unix) || first.source.is_remote()).map(|mode| {
+        let has_rights = (cfg!(unix) || first.source.is_remote()) && !first.source.is_storage();
+        let rights = info.mode.filter(|_| has_rights).map(|mode| {
             let row = |who: &'static str, shift: u32| {
                 let cell = |what: &'static str, bit: u32| {
                     let bit = bit << shift;
@@ -547,6 +611,35 @@ impl Render for Dialog {
                     .child(field(&ui, focused).h(px(32.)).child(input.clone()))
                     .child(self.buttons(button.clone(), Look::Main, &ui, cx))
             }
+            What::Pack { about, input, format, .. } => {
+                let focused = input.focus_handle(cx).is_focused(window);
+                let this = cx.entity();
+                let formats = segments(
+                    "format",
+                    *format,
+                    &[(Format::Zip, ".zip"), (Format::TarGz, ".tar.gz"), (Format::Tar, ".tar")],
+                    &ui,
+                    move |new, _, cx| {
+                        this.update(cx, |this, cx| {
+                            if let What::Pack { format, .. } = &mut this.what {
+                                *format = new;
+                            }
+                            cx.notify();
+                        })
+                    },
+                );
+                self.frame(Icon::archive, ui.accent, "Pack into an archive", &ui)
+                    .child(div().text_color(ui.muted).child(about.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(field(&ui, focused).h(px(32.)).flex_1().child(input.clone()))
+                            .child(formats),
+                    )
+                    .child(self.buttons("Pack", Look::Main, &ui, cx))
+            }
             What::Info(info) => self.info_box(info, &ui, cx),
         };
         div()
@@ -576,7 +669,10 @@ pub fn before_deleting(items: Vec<Location>, folders: bool, window: &mut Window,
     let place = items[0].source.label();
     let on = if items[0].source.is_remote() { format!(" on {place}") } else { String::new() };
     let text = if folders { "Everything inside goes with it. This can't be undone." } else { "This can't be undone." };
-    let order = yonder_core::ops::Task { action: yonder_core::ops::Action::Delete, items, into: None };
+    if crate::state::refuses(&items[0].source, cx) {
+        return;
+    }
+    let order = yonder_core::ops::Task::new(yonder_core::ops::Action::Delete, items, None);
     let title = format!("Delete {what}{on} for good?");
     let dialog =
         cx.new(|cx| Dialog::confirm(title, text, "Delete", true, move |_, cx| crate::jobs::start(order, cx), cx));

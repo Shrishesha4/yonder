@@ -9,12 +9,13 @@ use crate::state::{Yonder, yonder};
 use crate::style::{Ui, ui};
 use crate::system;
 use crate::thumbs;
-use crate::widgets::{Look, button, running, scrollbar};
+use crate::widgets::{Look, button, running, scrollbar, tip};
 use gpui::{prelude::*, *};
 use std::rc::Rc;
 use std::time::Duration;
 use yonder_core::config::Layout;
 use yonder_core::entry::{BROKEN, CLOUD, Class};
+use yonder_core::git::Mark;
 use yonder_core::ops::Action as Work;
 use yonder_core::sort::SortKey;
 use yonder_core::text::{self, Clock};
@@ -69,12 +70,12 @@ pub fn drop_here(into: Location, window: &mut Window, cx: &mut App) {
     // Within one computer files move, as they do everywhere, and to another they are copied. The key turns it round.
     let same = items.iter().all(|i| i.source.same_machine(&into.source));
     let action = if same != window.modifiers().alt { Work::Move } else { Work::Copy };
-    crate::jobs::start(yonder_core::ops::Task { action, items, into: Some(into) }, cx);
+    crate::jobs::start(yonder_core::ops::Task::new(action, items, Some(into)), cx);
 }
 
 pub fn drop_paths(paths: &ExternalPaths, into: Location, cx: &mut App) {
     let items = paths.paths().iter().map(Location::local).collect();
-    crate::jobs::start(yonder_core::ops::Task { action: Work::Copy, items, into: Some(into) }, cx);
+    crate::jobs::start(yonder_core::ops::Task::new(Work::Copy, items, Some(into)), cx);
 }
 
 pub fn drop_target<E: InteractiveElement + Styled>(element: E, into: Location, ui: &Rc<Ui>) -> E {
@@ -289,6 +290,8 @@ impl Folder {
         let bright = selected && active;
         let quiet = if bright { ui.on_selection.opacity(0.75) } else { ui.muted };
         let cut = is_cut(self, i, cx);
+        let mark = self.mark_of(i);
+        let faint = entry.is_hidden() || mark == Some(Mark::Ignored);
         let base = div()
             .id(row)
             .flex()
@@ -306,7 +309,7 @@ impl Folder {
             .when(self.cursor == Some(row) && !selected && active, |d| {
                 d.border_1().border_color(ui.accent.opacity(0.7)).pl(px(7.)).pr(px(11.))
             })
-            .when(cut || entry.is_hidden(), |d| d.opacity(if cut { 0.45 } else { 0.62 }));
+            .when(cut || faint, |d| d.opacity(if cut { 0.45 } else { 0.62 }));
         let size = if entry.is_dir() {
             match self.sizes.get(i).copied().flatten() {
                 Some(size) => text::size(size),
@@ -326,7 +329,8 @@ impl Folder {
             .child(self.picture(i, entry, px(17.) * (ui.size / px(13.)), bright, ui))
             .child(self.name(i, ui))
             .when(entry.is_link(), |d| d.child(icon(Icon::link, px(11.), quiet)))
-            .when(entry.flags & CLOUD != 0, |d| d.child(icon(Icon::cloud, px(12.), quiet)));
+            .when(entry.flags & CLOUD != 0, |d| d.child(icon(Icon::cloud, px(12.), quiet)))
+            .children(self.signs(i, mark, bright, ui, cx));
         self.reacting(base, row, i, entry, ui, cx)
             .child(name)
             .children(widths.modified.map(|w| div().w(w).flex_none().truncate().text_color(quiet).child(date)))
@@ -342,6 +346,8 @@ impl Folder {
         let selected = self.is_selected(i);
         let bright = selected && active;
         let cut = is_cut(self, i, cx);
+        let mark = self.mark_of(i);
+        let faint = entry.is_hidden() || mark == Some(Mark::Ignored);
         let place = self.location(i);
         let picture = if yonder(cx).settings.files.thumbnails {
             thumbs::get(&place, &entry, self.listing.class(i), cx)
@@ -359,6 +365,7 @@ impl Folder {
         };
         let base = div()
             .id(row)
+            .relative()
             .flex()
             .flex_col()
             .items_center()
@@ -373,7 +380,7 @@ impl Folder {
             .when(self.cursor == Some(row) && !selected && active, |d| {
                 d.border_1().border_color(ui.accent.opacity(0.7)).p(px(5.))
             })
-            .when(cut || entry.is_hidden(), |d| d.opacity(if cut { 0.45 } else { 0.62 }))
+            .when(cut || faint, |d| d.opacity(if cut { 0.45 } else { 0.62 }))
             .text_color(if bright { ui.on_selection } else { ui.text });
         let renaming = self.renaming.as_ref().is_some_and(|r| r.name == self.listing.name(i));
         let name = if renaming {
@@ -392,7 +399,53 @@ impl Folder {
         self.reacting(base, row, i, entry, ui, cx)
             .child(div().h(px(70.)).flex().flex_none().items_center().justify_center().child(art))
             .child(name)
+            .children(
+                self.signs(i, mark, false, ui, cx).map(|signs| div().absolute().top(px(4.)).right(px(6.)).child(signs)),
+            )
             .into_any_element()
+    }
+
+    /// Its colour, whether there is a note, and what Git says
+    fn signs(
+        &self,
+        i: usize,
+        mark: Option<Mark>,
+        bright: bool,
+        ui: &Rc<Ui>,
+        cx: &App,
+    ) -> Option<impl IntoElement + use<>> {
+        let tag = self.tag_of(i, cx);
+        let mark = mark.filter(|m| *m != Mark::Ignored);
+        if tag.is_none() && mark.is_none() {
+            return None;
+        }
+        let colour = tag.and_then(|t| t.colour).map(|c| {
+            div()
+                .flex_none()
+                .size(px(9.))
+                .rounded_full()
+                .bg(ui.tag(c))
+                .when(bright, |d| d.border_1().border_color(ui.on_selection))
+        });
+        let note = tag.filter(|t| !t.note.is_empty()).map(|t| {
+            div()
+                .id(("note", i))
+                .flex_none()
+                .child(icon(Icon::note, px(12.), if bright { ui.on_selection } else { ui.muted }))
+                .tooltip(tip(t.note.clone()))
+        });
+        let mark = mark.map(|mark| {
+            let color = if bright { ui.on_selection } else { ui.mark(mark) };
+            div()
+                .id(("git", i))
+                .flex_none()
+                .text_size(ui.small())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color)
+                .child(mark.letter())
+                .tooltip(tip(format!("Git: {}", mark.label())))
+        });
+        Some(div().flex().flex_none().items_center().gap(px(5.)).children(colour).children(note).children(mark))
     }
 
     fn list(&mut self, size: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -494,7 +547,8 @@ impl Folder {
                 return None;
             }
             let mut buttons = Vec::new();
-            if problem.denied && !self.place().source.is_root() && cfg!(unix) {
+            let source = &self.place().source;
+            if problem.denied && !source.is_root() && !source.is_storage() && cfg!(unix) {
                 buttons.push(
                     button("admin", "Open as administrator", Look::Main, ui)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_admin(cx))),
@@ -509,9 +563,9 @@ impl Folder {
                         .on_click(cx.listener(|this, _, _, cx| this.go_up(cx))),
                 );
             }
-            let title = match self.place().source.host() {
-                Some(host) => format!("{host}: {}", self.place().name()),
-                None => self.place().name(),
+            let title = match &self.place().source {
+                source if source.is_remote() => format!("{}: {}", source.label(), self.place().name()),
+                _ => self.place().name(),
             };
             let which = if problem.denied { Icon::lock } else { Icon::warning };
             return Some(block(which, ui.warning, title, Some(problem.text.clone()), buttons));
@@ -691,13 +745,19 @@ impl Render for Folder {
             .on_action(cx.listener(|this, _: &PageDown, _, cx| {
                 this.step((this.rows_in_sight * this.columns) as isize, false, cx)
             }))
-            .on_action(cx.listener(|this, _: &Mark, _, cx| this.mark(cx)))
+            .on_action(cx.listener(|this, _: &crate::commands::Mark, _, cx| this.mark(cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
             .on_action(cx.listener(|this, _: &InvertSelection, _, cx| this.invert(cx)))
             .on_action(cx.listener(|this, _: &Open, window, cx| this.open_chosen(false, window, cx)))
             .on_action(cx.listener(|this, _: &OpenInTab, window, cx| this.open_chosen(true, window, cx)))
             .on_action(cx.listener(|this, _: &Parent, _, cx| this.go_up(cx)))
-            .on_action(cx.listener(|this, _: &Rename, window, cx| this.start_renaming(window, cx)))
+            .on_action(cx.listener(|this, _: &Rename, window, cx| {
+                if this.picked > 1 {
+                    window.dispatch_action(Box::new(RenameMany), cx);
+                } else {
+                    this.start_renaming(window, cx)
+                }
+            }))
             .on_action(cx.listener(
                 |this, _: &Measure, _, cx| {
                     if this.is_measuring() { this.stop_measuring() } else { this.measure(true, cx) }

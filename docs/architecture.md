@@ -10,12 +10,16 @@ Two crates. `yonder-core` knows files and nothing about windows. `yonder` is the
 
 ## Files
 
-[`fs.rs`](../crates/core/src/fs.rs) says what Yonder needs from a file system: list, read, write, rename, and so on. Three
-things offer that: this computer (`local.rs`), a server (`sftp.rs`), and administrator mode, which is a server too, only that
-it runs under `sudo`. Everything above works with any of them, so there is one way of copying and one list view.
+[`fs.rs`](../crates/core/src/fs.rs) says what Yonder needs from a file system: list, read, write, rename, and so on. This
+computer offers that (`local.rs`), and so do servers (`sftp.rs`), containers (`docker.rs`) and storage (`s3.rs`). Administrator
+mode is a server too, only that it runs under `sudo`. Everything above works with any of them, so there is one way of copying and
+one list view.
 
-A place is a [`Location`](../crates/core/src/place.rs): a source, which is this computer or a server, as yourself or as root,
-and a path.
+A place is a [`Location`](../crates/core/src/place.rs): a source, such as this computer or a server, as yourself or as root, and
+a path.
+
+**Read-only.** Whoever asks for the files of a server, container or storage gets them through
+[`guard.rs`](../crates/core/src/guard.rs), which refuses every change if that place is locked. So a new feature can't forget it.
 
 **Listing.** A folder becomes a [`Listing`](../crates/core/src/entry.rs): one block of text with all names, and a small
 record per file. On macOS the system hands over names, sizes and dates of many files at once (`getattrlistbulk`). Elsewhere
@@ -31,6 +35,19 @@ On the same disk, files are cloned where the file system can do that, so a copy 
 
 **Undo** moves things back, or puts a copy in the trash. On servers it asks first, since there is no trash. Replacing
 can't be undone, and Yonder doesn't pretend it can.
+
+**Going on.** A copy that loses its connection waits and tries again. What is left of it is written to `state.json` every two
+seconds while it runs, so it can go on after a new start. Before a part file is continued, its end is compared with the original.
+
+## Tools
+
+These are in the core, one file each, and know nothing about the window: `grep.rs` (search inside files), `git.rs`, `archive.rs`,
+`rename.rs`, `tail.rs` (logs), `compare.rs`, `usage.rs` (what fills a folder), `dupes.rs`, `tags.rs` (colours and notes) and
+`own.rs` (the person's own commands).
+
+Where it saves a download, they run a small script on the server or in the container ([`script.rs`](../crates/core/src/script.rs)).
+Names never become part of a script without being quoted, and a script ends when Yonder does. Where that isn't possible, the
+files are read from here instead.
 
 ## Servers
 
@@ -53,6 +70,9 @@ others, and report back. If you open another folder before the first has arrived
 - `look.rs`: quick look and preview
 - `palette.rs`: go to, find, and all commands
 - `jobs.rs`: running copies, and undo
+- `complaints.rs`: errors from the drawing libraries go to the terminal, more of them with `YONDER_LOG=info`
+- `sheet.rs`: the frame for the larger tools, each in a file of its own: `contents.rs` (search inside files), `names.rs`,
+  `log_view.rs`, `compare_view.rs`, `disk_map.rs`, `twins.rs`, `accounts.rs` (adding storage) and `welcome.rs`
 - `prefs.rs`: the settings
 - `commands.rs`: every action with its name and keys. Menus, the command list and [the documentation](shortcuts.md) are made
   from it
@@ -72,6 +92,7 @@ and what is in the system's cache folders, without Apple's.
 - **Unit tests** are next to the code.
 - **`packaging/test-ssh.sh`** starts a real SSH server in Docker, with users who need a password for signing in and for
   `sudo`. It also breaks connections, and slows them down.
+- **`packaging/test-places.sh`** does the same with containers and a storage server, all of them made for the test.
 - **The tour** (`crates/app/src/tour.rs`) opens the real window off screen, presses keys, checks what happened to the files,
   and saves pictures.
 - **`packaging/test-linux.sh`** builds for Linux in a container and uses the program on a virtual screen.

@@ -1,6 +1,6 @@
 //! One box for finding things by typing: places to go, files below a folder, and everything Yonder can do.
 
-use crate::commands::{COMMANDS, Cancel, Command};
+use crate::commands::{COMMANDS, Cancel, Command, RunOwn};
 use crate::icons::{self, Icon, icon};
 use crate::input::{Input, InputEvent};
 use crate::pane::mark_of;
@@ -16,6 +16,7 @@ use yonder_core::config::View;
 use yonder_core::entry::class_of;
 use yonder_core::find::{Finder, Found, rank};
 use yonder_core::ssh::Lane;
+use yonder_core::tags::Colour;
 use yonder_core::{Location, Source, text};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,6 +24,8 @@ pub enum Mode {
     Go,
     Find,
     Commands,
+    /// Files with this colour, or with any colour or note
+    Tagged(Option<Colour>),
 }
 
 #[derive(Clone)]
@@ -30,6 +33,9 @@ enum Act {
     Command(&'static Command),
     Go(Location),
     View(View),
+    /// One of the person's own commands
+    Own(usize),
+    File(Location),
 }
 
 #[derive(Clone)]
@@ -67,6 +73,7 @@ impl Palette {
             Mode::Go => "Go to a path, a place or a server",
             Mode::Find => "Find files by name",
             Mode::Commands => "What would you like to do?",
+            Mode::Tagged(_) => "Find by name, folder or note",
         };
         let input = cx.new(|cx| Input::new(hint, hint, window, cx));
         let events = cx.subscribe_in(&input, window, |this: &mut Self, _, event, window, cx| match event {
@@ -132,16 +139,42 @@ impl Palette {
                 let ui = ui(cx);
                 let commands = COMMANDS.iter().filter(|c| !c.group.is_empty());
                 let found = rank(commands, typed.trim(), |c| format!("{} {}", c.title, c.group));
-                self.rows = found
-                    .into_iter()
-                    .map(|c| Row {
+                let own = yonder(cx).settings.commands.iter().enumerate();
+                let own = own.filter(|(_, c)| !c.name.is_empty() && !c.run.trim().is_empty());
+                let own = rank(own, typed.trim(), |(_, c)| c.name.clone()).into_iter().map(|(at, c)| Row {
+                    icon: Icon::play,
+                    color: ui.accent,
+                    title: c.name.clone(),
+                    detail: c.run.clone(),
+                    act: Act::Own(at),
+                });
+                self.rows = own
+                    .chain(found.into_iter().map(|c| Row {
                         icon: Icon::right,
                         color: ui.muted,
                         title: c.title.into(),
                         detail: c.group.into(),
                         act: Act::Command(c),
-                    })
+                    }))
                     .collect();
+            }
+            Mode::Tagged(colour) => {
+                let ui = ui(cx);
+                let y = yonder(cx);
+                let mut all: Vec<_> =
+                    y.tags.all().filter(|(_, tag)| colour.is_none() || tag.colour == colour).collect();
+                all.sort_by(|a, b| a.0.cmp(&b.0));
+                let rows = all.into_iter().map(|(place, tag)| Row {
+                    icon: if tag.colour.is_some() { Icon::tag } else { Icon::note },
+                    color: tag.colour.map_or(ui.muted, |c| ui.tag(c)),
+                    title: place.name(),
+                    detail: match (&*tag.note, place.parent().map(|p| y.short(&p)).unwrap_or_default()) {
+                        ("", dir) => dir,
+                        (note, dir) => format!("{note}  ({dir})"),
+                    },
+                    act: Act::File(place),
+                });
+                self.rows = rank(rows, typed.trim(), |r| format!("{} {}", r.title, r.detail));
             }
             Mode::Go => self.places(&typed, cx),
         }
@@ -209,6 +242,18 @@ impl Palette {
             }
         }
         all.extend(known.into_iter().map(|p| row(p, String::new(), cx)));
+        let far = y.settings.storage.iter().map(|s| Location::new(Source::s3(&s.name), "/"));
+        let far = far.chain(y.containers.iter().flatten().map(|c| Location::new(Source::docker(&c.name), "/")));
+        for place in far {
+            let (title, detail) = (place.source.label().to_string(), place.source.kind().to_string());
+            all.push(Row {
+                icon: crate::pane::icon_of(&place.source),
+                color: ui.remote,
+                title,
+                detail,
+                act: Act::Go(place),
+            });
+        }
         for host in &y.hosts {
             let place = Location::new(Source::ssh(&host.name), "~");
             all.push(Row {
@@ -279,9 +324,9 @@ impl Palette {
     /// Fills in the marked place, so that one can go on typing below it.
     fn fill(&mut self, cx: &mut Context<Self>) {
         if let (Mode::Go, Some(Row { act: Act::Go(place), .. })) = (self.mode, self.rows.get(self.marked)) {
-            let mut text = match place.source.host() {
-                Some(_) => place.to_string(),
-                None => yonder(cx).short(place),
+            let mut text = match place.source.is_remote() {
+                true => place.to_string(),
+                false => yonder(cx).short(place),
             };
             if !text.ends_with('/') {
                 text.push('/');
@@ -327,6 +372,8 @@ impl Palette {
             Act::Command(command) => window.dispatch_action((command.build)(), cx),
             Act::Go(place) => Shell::go(place, in_tab, window, cx),
             Act::View(view) => Shell::show_view(view, window, cx),
+            Act::Own(at) => window.dispatch_action(Box::new(RunOwn(at)), cx),
+            Act::File(place) => Shell::go_to_file(place, window, cx),
         });
     }
 
@@ -415,6 +462,7 @@ impl Render for Palette {
             Mode::Go => Icon::signpost,
             Mode::Find => Icon::search,
             Mode::Commands => Icon::right,
+            Mode::Tagged(_) => Icon::tag,
         };
         let status = match (&self.finder, self.mode) {
             (Some(finder), _) => {
@@ -422,6 +470,9 @@ impl Render for Palette {
                 Some(format!("{} of {} in {}", text::count(matches), text::count(all), self.base.name()))
             }
             (None, Mode::Find) => Some("Connect to this server first".into()),
+            (None, Mode::Tagged(_)) if count == 0 => {
+                Some("No file has a colour or note. Give one with a right click on the file.".into())
+            }
             _ => None,
         };
         let height = ROW * count.min(11) as f32;

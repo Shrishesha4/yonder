@@ -458,18 +458,21 @@ pub struct Online {
 
 const REGISTRY: &str = "https://open-vsx.org";
 
-fn fetch(url: &str, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn fetch(url: &str, limit: u64) -> io::Result<Vec<u8>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(std::time::Duration::from_secs(30)))
         .user_agent("yonder")
         .build()
         .into();
-    let mut answer = agent.get(url).call().map_err(|e| io::Error::other(format!("open-vsx.org: {e}")))?;
+    let mut answer = agent.get(url).call().map_err(|e| {
+        let host = url.split('/').nth(2).unwrap_or(url);
+        io::Error::other(format!("{host}: {e}"))
+    })?;
     answer.body_mut().with_config().limit(limit).read_to_vec().map_err(io::Error::other)
 }
 
-/// Looks for themes on open-vsx.org. The only place in Yonder that talks to the internet by itself.
+/// Looks for themes on open-vsx.org. Only when somebody opens that page.
 pub fn search_online(text: &str) -> io::Result<Vec<Online>> {
     #[derive(Deserialize)]
     struct Answer {

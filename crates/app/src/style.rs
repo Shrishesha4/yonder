@@ -8,6 +8,8 @@ use std::rc::Rc;
 use std::time::Duration;
 use yonder_core::Class;
 use yonder_core::config::{Density, Mode, Motion, Settings};
+use yonder_core::git::Mark;
+use yonder_core::tags::Colour;
 use yonder_core::theme::{self, Color, Theme};
 
 pub fn hue(color: Color) -> Hsla {
@@ -159,6 +161,29 @@ impl Ui {
             Class::App => self.accent,
             Class::Key => self.warning,
             Class::Plain => self.muted,
+        }
+    }
+
+    /// The seven colours are the same in every theme, so that red stays red.
+    pub fn tag(&self, colour: Colour) -> Hsla {
+        let (light, dark) = match colour {
+            Colour::Red => (0xe03e3eff, 0xf0605fff),
+            Colour::Orange => (0xe8740eff, 0xf28c38ff),
+            Colour::Yellow => (0xd9a400ff, 0xe8bf3cff),
+            Colour::Green => (0x2f9e44ff, 0x4fbf67ff),
+            Colour::Blue => (0x257de0ff, 0x4a9cf5ff),
+            Colour::Purple => (0x8a4fd8ff, 0xab7cf0ff),
+            Colour::Grey => (0x868e96ff, 0x9aa1a9ff),
+        };
+        rgba(if self.theme.dark { dark } else { light }).into()
+    }
+
+    pub fn mark(&self, mark: Mark) -> Hsla {
+        match mark {
+            Mark::Ignored => self.muted,
+            Mark::New | Mark::Staged => self.success,
+            Mark::Changed => self.warning,
+            Mark::Conflict => self.danger,
         }
     }
 

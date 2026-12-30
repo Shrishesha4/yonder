@@ -12,7 +12,7 @@ trap 'docker rm -f "$name" >/dev/null 2>&1; rm -rf "$room"' EXIT
 ssh-keygen -q -t ed25519 -N '' -f "$room/key"
 docker build -q -t yonder-test-ssh - >/dev/null <<'IMAGE'
 FROM debian:13-slim
-RUN apt-get update && apt-get install -y --no-install-recommends openssh-server sudo iproute2 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends openssh-server sudo iproute2 git && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /run/sshd && useradd -m -s /bin/bash ada && useradd -m -s /bin/bash bob && useradd -m -s /bin/bash eve \
  && echo 'ada:right password' | chpasswd && echo 'bob:x' | chpasswd && echo 'eve:x' | chpasswd \
  && echo 'ada ALL=(ALL) ALL' > /etc/sudoers.d/ada && echo 'bob ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/bob \

@@ -13,9 +13,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use yonder_core::cache::Folders;
-use yonder_core::config::{self, PLACES, Places, SETTINGS, STATE, Settings, State, View};
+use yonder_core::config::{self, PLACES, Places, SETTINGS, STATE, Settings, State, TAGS, View};
+use yonder_core::docker::Container;
 use yonder_core::ops::{Clash, ClashAnswer};
+use yonder_core::s3::Key;
 use yonder_core::ssh::{self, Host, Hub, Options, Question};
+use yonder_core::tags::{Tag, Tags};
 use yonder_core::theme::{self, Choice};
 use yonder_core::watch::Watch;
 use yonder_core::{Location, Source};
@@ -25,6 +28,8 @@ use zeroize::Zeroizing;
 pub enum Asking {
     Ssh(Question, crossbeam_channel::Sender<Option<Zeroizing<String>>>),
     Clash(Box<Clash>, crossbeam_channel::Sender<ClashAnswer>),
+    /// The key for a storage account, which only the window's thread can get from the system
+    Key(String, crossbeam_channel::Sender<std::io::Result<Key>>),
 }
 
 pub struct Clip {
@@ -57,6 +62,9 @@ pub struct Yonder {
     pub themes: Rc<Vec<Choice>>,
     pub hub: Arc<Hub>,
     pub hosts: Vec<Host>,
+    /// The containers that are running, or why nobody knows
+    pub containers: Result<Vec<Container>, String>,
+    pub tags: Tags,
     pub folders: Folders,
     pub clip: Option<Clip>,
     /// What is being dragged from one of our windows
@@ -96,6 +104,7 @@ pub fn start(cx: &mut App) {
     let settings: Settings = config::load(SETTINGS).unwrap_or_else(|e| (read(SETTINGS, e), None).1).unwrap_or_default();
     let places = config::load(PLACES).unwrap_or_else(|e| (read(PLACES, e), None).1).unwrap_or_else(Places::usual);
     let state: State = config::load(STATE).unwrap_or_else(|e| (read(STATE, e), None).1).unwrap_or_default();
+    let tags: Tags = config::load(TAGS).unwrap_or_else(|e| (read(TAGS, e), None).1).unwrap_or_default();
 
     let (asking, mut questions) = unbounded();
     let sender = asking.clone();
@@ -107,6 +116,17 @@ pub fn start(cx: &mut App) {
             rx.recv().ok().flatten()
         }),
     ));
+    hub.locks.set(locked(&settings));
+    let sender = asking.clone();
+    hub.set_keys(Arc::new(move |storage| {
+        if let Some(profile) = &storage.profile {
+            return yonder_core::s3::key_of_profile(profile);
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let gone = |_| std::io::Error::other("Yonder is about to end");
+        sender.unbounded_send(Asking::Key(storage.name.clone(), tx)).map_err(|_| std::io::ErrorKind::Interrupted)?;
+        rx.recv().map_err(gone)?
+    }));
     let (changes, mut changed) = unbounded::<HashSet<PathBuf>>();
     let watch = Watch::new(move |dirs| _ = changes.unbounded_send(dirs)).ok();
     let jobs = cx.new(|_| Jobs::default());
@@ -116,11 +136,7 @@ pub fn start(cx: &mut App) {
     if let Some(problem) = style::apply(&settings, &themes, cx) {
         problems.push(problem);
     }
-    problems.extend(
-        crate::commands::bind(&settings.keys, settings.vim_keys, cx)
-            .into_iter()
-            .map(|k| format!("Unknown shortcut {k}")),
-    );
+    problems.extend(crate::commands::bind(&settings, cx).into_iter().map(|k| format!("Unknown shortcut {k}")));
     cx.set_global(Yonder {
         settings,
         places,
@@ -128,6 +144,8 @@ pub fn start(cx: &mut App) {
         themes,
         hub,
         hosts,
+        containers: Ok(Vec::new()),
+        tags,
         folders,
         clip: None,
         dragged: Rc::default(),
@@ -159,15 +177,54 @@ pub fn start(cx: &mut App) {
         }
     })
     .detach();
+    // Containers come and go without telling.
+    cx.spawn(async move |cx| {
+        loop {
+            cx.update(|cx| {
+                if cx.active_window().is_some() {
+                    look_for_containers(cx);
+                }
+            });
+            cx.background_executor().timer(Duration::from_secs(10)).await;
+        }
+    })
+    .detach();
+    crate::jobs::recall(cx);
     tidy_caches(cx);
 }
 
 fn options(settings: &Settings) -> Options {
-    Options { config: settings.ssh.config.clone(), reuse: settings.ssh.reuse }
+    Options { config: settings.ssh.config.clone(), reuse: settings.ssh.reuse, storages: settings.storage.clone() }
+}
+
+/// This computer can't be locked: Yonder has its own settings there.
+fn locked(settings: &Settings) -> Vec<Source> {
+    settings.read_only.iter().map(|p| p.source.clone()).filter(Source::is_remote).collect()
+}
+
+pub fn look_for_containers(cx: &mut App) {
+    if !yonder(cx).settings.docker.enabled {
+        return;
+    }
+    let found = off(yonder_core::docker::containers);
+    cx.spawn(async move |cx| {
+        let found = found.await.map_err(|e| crate::folder::plain(&e));
+        cx.update(|cx| {
+            let y = cx.global_mut::<Yonder>();
+            if y.containers != found && y.settings.docker.enabled {
+                y.containers = found;
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
 }
 
 /// Shows a question in the window in front. Without a window nobody can answer, so then the answer is no.
 fn ask(question: Asking, cx: &mut App) {
+    if let Asking::Key(name, answer) = question {
+        return crate::accounts::read_key(&name, answer, cx);
+    }
     let front = cx.active_window();
     let shells = &yonder(cx).shells;
     let found = shells.iter().find(|(w, _)| Some(*w) == front).or(shells.last()).cloned();
@@ -181,8 +238,11 @@ fn something_changed(dirs: HashSet<PathBuf>, cx: &mut App) {
     for folder in folders {
         let place = folder.read(cx).place().clone();
         let y = yonder(cx);
-        if place.source == Source::LOCAL && y.watch.as_ref().is_some_and(|w| w.concerns(&place.path, &dirs)) {
+        let Some(watch) = y.watch.as_ref().filter(|_| place.source == Source::LOCAL) else { continue };
+        if watch.concerns(&place.path, &dirs) {
             folder.update(cx, |folder, cx| folder.refresh(cx));
+        } else if folder.read(cx).git_dir().is_some_and(|dir| watch.concerns(&dir, &dirs)) {
+            folder.update(cx, |folder, cx| folder.look_at_git(cx));
         }
     }
     crate::system::copies_changed(&dirs, cx);
@@ -225,6 +285,7 @@ pub fn rewatch(cx: &mut App) {
         let place = folder.read(cx).place();
         if place.source == Source::LOCAL {
             dirs.push(place.path.clone());
+            dirs.extend(folder.read(cx).git_dir());
         }
     }
     dirs.push(config::config_dir());
@@ -249,15 +310,26 @@ fn settings_changed(old: &Settings, cx: &mut App) {
     let settings = yonder(cx).settings.clone();
     let y = cx.global_mut::<Yonder>();
     y.folders.set_limit(settings.cache.folders_mb as usize * 1_000_000);
-    if settings.ssh != old.ssh {
+    y.hub.locks.set(locked(&settings));
+    if settings.ssh != old.ssh || settings.storage != old.storage {
         y.hub.set_options(options(&settings));
+        for storage in old.storage.iter().filter(|s| !settings.storage.contains(s)) {
+            y.hub.close(&Source::s3(&storage.name));
+        }
+    }
+    if settings.docker != old.docker {
+        y.containers = Ok(Vec::new());
+        look_for_containers(cx);
+    }
+    let y = cx.global_mut::<Yonder>();
+    if settings.ssh != old.ssh {
         y.hosts = if settings.ssh.enabled { ssh::hosts(&config::ssh_config(&settings)) } else { Vec::new() };
     }
     if settings.theme != old.theme || settings.look != old.look {
         restyle(cx);
     }
-    if (&settings.keys, settings.vim_keys) != (&old.keys, old.vim_keys) {
-        for key in crate::commands::bind(&settings.keys, settings.vim_keys, cx) {
+    if (&settings.keys, settings.vim_keys, &settings.commands) != (&old.keys, old.vim_keys, &old.commands) {
+        for key in crate::commands::bind(&settings, cx) {
             toast(Tone::Bad, format!("Unknown shortcut {key}"), None, cx);
         }
     }
@@ -312,6 +384,7 @@ pub fn save_now(name: &'static str, cx: &mut App) {
         let result = match name {
             SETTINGS => config::save(name, &y.settings),
             PLACES => config::save(name, &y.places),
+            TAGS => config::save(name, &y.tags),
             _ => config::save(name, &y.state),
         };
         if let Err(e) = result {
@@ -340,6 +413,52 @@ pub fn change_places(change: impl FnOnce(&mut Places), cx: &mut App) {
 pub fn change_state(change: impl FnOnce(&mut State), cx: &mut App) {
     change(&mut cx.global_mut::<Yonder>().state);
     save(STATE, cx);
+}
+
+/// Changes colours and notes. `change` tells whether anything did.
+pub fn change_tags(change: impl FnOnce(&mut Tags) -> bool, cx: &mut App) {
+    if !change(&mut cx.global_mut::<Yonder>().tags) {
+        return;
+    }
+    save(TAGS, cx);
+    let open: Vec<_> = yonder(cx).open.iter().filter_map(|f| f.upgrade()).collect();
+    // One of them may be what is changing them.
+    cx.defer(move |cx| {
+        for folder in open {
+            folder.update(cx, |folder, cx| folder.known_changed(cx));
+        }
+    });
+    cx.refresh_windows();
+}
+
+pub fn set_tag(items: &[Location], change: impl Fn(&mut Tag), cx: &mut App) {
+    change_tags(
+        |tags| {
+            for item in items {
+                let mut tag = tags.get(item).cloned().unwrap_or_default();
+                change(&mut tag);
+                tags.set(item, tag);
+            }
+            true
+        },
+        cx,
+    );
+}
+
+/// Whether nothing may be changed there. If so, it says that.
+pub fn refuses(source: &Source, cx: &mut App) -> bool {
+    let locked = yonder(cx).hub.locks.has(source);
+    if locked {
+        let text = format!("{} is read-only in Yonder", source.label());
+        toast_with(
+            Tone::Plain,
+            text,
+            Some(format!("You can switch that off with a right click on the {} in the sidebar.", source.kind()).into()),
+            None,
+            cx,
+        );
+    }
+    locked
 }
 
 pub fn toast(tone: Tone, text: impl Into<SharedString>, action: Option<(SharedString, Box<dyn Action>)>, cx: &mut App) {

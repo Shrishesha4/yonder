@@ -56,6 +56,64 @@ pub fn open(place: Location, entry: Entry, edit: bool, cx: &mut App) {
     fetch(place, entry, move |copy, cx| open_path(copy, edit, cx), cx);
 }
 
+/// Opens a file in the editor at a line, if that is an editor that can be told so.
+pub fn open_at(place: Location, entry: Entry, line: Option<u32>, cx: &mut App) {
+    let go = move |path: &Path, cx: &mut App| {
+        let editor = yonder(cx).settings.apps.editor.clone().unwrap_or_default().to_lowercase();
+        let scheme = [
+            ("cursor", "cursor"),
+            ("windsurf", "windsurf"),
+            ("codium", "vscodium"),
+            ("code", "vscode"),
+            ("zed", "zed"),
+        ]
+        .into_iter()
+        .find(|(name, _)| editor.contains(name) && !editor.contains("xcode"));
+        match (scheme, line) {
+            (Some((_, scheme)), Some(line)) => cx.open_url(&format!("{scheme}://file{}:{line}", encoded(path))),
+            _ => open_path(path, true, cx),
+        }
+    };
+    if place.source == Source::LOCAL {
+        return go(&place.path, cx);
+    }
+    fetch(place, entry, go, cx);
+}
+
+/// For an address, in which some letters have another meaning
+fn encoded(path: &Path) -> String {
+    let mut out = String::new();
+    for byte in path.to_string_lossy().bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    if out.starts_with('/') { out } else { format!("/{out}") }
+}
+
+/// Asks what a file is before going on with it, for places that didn't come from an open folder.
+pub fn with_entry(place: Location, then: impl FnOnce(Location, Entry, &mut App) + 'static, cx: &mut App) {
+    let hub = yonder(cx).hub.clone();
+    let at = place.clone();
+    let work = off(move || hub.fs(&at.source, Lane::Browse)?.stat(&at.path, true));
+    cx.spawn(async move |cx| {
+        let meta = work.await;
+        cx.update(|cx| match meta {
+            Err(e) => toast(Tone::Bad, plain(&e), None, cx),
+            Ok(meta) => {
+                let mut one = yonder_core::Listing::default();
+                let name = place.path.file_name().unwrap_or_default();
+                let entry = one.push(name, meta.kind, meta.size, meta.modified);
+                (entry.mode, entry.uid, entry.gid) = (meta.mode, meta.uid, meta.gid);
+                let entry = *entry;
+                then(place, entry, cx)
+            }
+        });
+    })
+    .detach();
+}
+
 /// Gets a copy of a file from a server, or uses the one that is there, and then goes on with it.
 pub fn fetch(place: Location, entry: Entry, then: impl FnOnce(&Path, &mut App) + 'static, cx: &mut App) {
     let copy = copy_of(&place);
@@ -96,7 +154,7 @@ pub fn fetch(place: Location, entry: Entry, then: impl FnOnce(&Path, &mut App) +
     if let Err(e) = cleared.and_then(|_| private_dir(&dir)) {
         return toast(Tone::Bad, plain(&e), None, cx);
     }
-    let order = Order { action: Work::Copy, items: vec![from], into: Some(Location::local(&dir)) };
+    let order = Order::new(Work::Copy, vec![from], Some(Location::local(&dir)));
     let then: jobs::Then = Box::new(move |outcome, cx| {
         let [(_, Some(to))] = &outcome.done[..] else { return };
         #[cfg(target_os = "macos")]
@@ -104,7 +162,7 @@ pub fn fetch(place: Location, entry: Entry, then: impl FnOnce(&Path, &mut App) +
         let _ = to;
         note(cx);
     });
-    jobs::start_then(order, Some(then), cx);
+    jobs::start_then(order, then, cx);
 }
 
 /// Only for this user: what is on a server may be secret.
@@ -278,12 +336,18 @@ pub fn eject(path: PathBuf, cx: &mut App) {
 /// Opens a terminal in a folder, here or on its server.
 pub fn terminal(place: &Location, cx: &mut App) {
     let chosen = yonder(cx).settings.apps.terminal.clone();
-    let remote = match place.source.host() {
-        Some(host) => match yonder(cx).hub.shell_command(host, &place.path) {
+    let hub = &yonder(cx).hub;
+    let remote = match &place.source {
+        Source::Local { .. } => None,
+        Source::S3 { .. } => return toast(Tone::Plain, "A storage has no terminal", None, cx),
+        Source::Docker { .. } => match hub.container_command(&place.source, &place.path) {
+            Some(command) => Some(command),
+            None => return toast(Tone::Bad, "Docker wasn't found on this computer", None, cx),
+        },
+        Source::Ssh { host, .. } => match hub.shell_command(host, &place.path) {
             Some(command) => Some(command),
             None => return toast(Tone::Bad, "This server's name can't be used in a terminal", None, cx),
         },
-        None => None,
     };
     #[cfg(target_os = "macos")]
     {
@@ -431,7 +495,7 @@ pub fn paste(into: Location, move_them: bool, cx: &mut App) {
         if action == Work::Move {
             cx.global_mut::<Yonder>().clip = None;
         }
-        return jobs::start(Order { action, items, into: Some(into) }, cx);
+        return jobs::start(Order::new(action, items, Some(into)), cx);
     }
     if let Some(picture) = picture {
         return save_picture(picture, into, cx);
@@ -495,7 +559,8 @@ pub fn add_favourite(place: Location, cx: &mut App) {
 
 pub fn reveal(place: &Location, cx: &mut App) {
     if place.source.is_remote() {
-        return toast(Tone::Plain, "The system's file manager doesn't know this server", None, cx);
+        let text = format!("The system's file manager doesn't know this {}", place.source.kind());
+        return toast(Tone::Plain, text, None, cx);
     }
     cx.reveal_path(&place.path);
 }

@@ -20,6 +20,7 @@ lists the packages for Debian.
     mise run check      # formatting and lint
     mise run tour       # walk through the real window, off screen (Mac)
     mise run test-ssh   # against a throwaway server (needs Docker)
+    mise run test-places # against throwaway containers and storage (needs Docker)
     mise run test-linux # build and test in a Linux container (needs Docker)
     mise run bench      # times for listing, sorting, searching and copying
     mise run package    # the release package in build/
@@ -37,7 +38,8 @@ The tests on a Mac also run in a sandbox that can't write anywhere else. Please 
 
 ## Before you open a pull request
 
-- `mise run test`, `mise run check` and `mise run tour` pass, and `mise run test-ssh` if it touches servers.
+- `mise run test`, `mise run check` and `mise run tour` pass, and `mise run test-ssh` and `mise run test-places` if it touches
+  servers, containers or storage.
 - New behaviour has a test. For anything that writes or deletes, also test what must *not* happen.
 - Anything slow runs away from the window's thread. A frame has eight milliseconds.
 - Every action has a command in `commands.rs`, so it can be found by typing and given a key.
@@ -49,5 +51,6 @@ The tests on a Mac also run in a sandbox that can't write anywhere else. Please 
 ## Making a release
 
 1. Set the version in `Cargo.toml`, run `cargo check`, and update `CHANGELOG.md` and `README.md`.
-2. Run `mise run package` on each system.
+2. Run `mise run package` on a Mac, `mise run package-linux` and `mise run test-packages`.
 3. Tag the commit `v<version>` and attach the packages to a GitHub release. Mark alphas and betas as pre-releases.
+4. Put the output of `packaging/cask.sh` into `Casks/yonder.rb` of the Homebrew tap.

@@ -1,17 +1,26 @@
 //! A walk through the real window without showing it: presses keys, checks what happened, and saves pictures.
 //! `packaging/tour.sh` runs it on a made-up home folder, and nothing else should.
 
+use crate::compare_view::Compare;
+use crate::contents::Contents;
+use crate::disk_map::DiskMap;
+use crate::log_view::{Least, LogView};
+use crate::names::Names;
 use crate::shell::Shell;
 use crate::state::{self, Tone, toast, yonder};
+use crate::twins::Twins;
 use crate::{icons, prefs::Section};
 use gpui::{
-    AnyWindowHandle, App, AppContext, Context, FileDropEvent, Modifiers, MouseButton, Pixels, Point, Window,
+    AnyWindowHandle, App, AppContext, Context, Entity, FileDropEvent, Modifiers, MouseButton, Pixels, Point, Window,
     WindowHandle, point, px, size,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
-use yonder_core::config::{self, Layout, View};
+use yonder_core::compare::{Plan, State as Same};
+use yonder_core::config::{self, Layout, OwnCommand, View};
+use yonder_core::git::Mark;
 use yonder_core::ssh::Host;
 use yonder_core::{Location, Source};
 
@@ -208,11 +217,13 @@ pub fn run(out: PathBuf) -> i32 {
     t.wait(300);
     // Each group can run by itself, so that several can at the same time.
     let group = std::env::var("GROUP").unwrap_or_default();
-    let all: [(&str, Part); 7] = [
+    let all: [(&str, Part); 9] = [
         ("looking", looking),
         ("moving", moving),
         ("working", working),
         ("settings", settings),
+        ("tools", tools),
+        ("places", places),
         ("servers", servers),
         ("large", large),
         ("pictures", pictures),
@@ -266,6 +277,11 @@ fn looking(t: &mut Tour, home: &Path) {
         t.see("quick look is open", &|s, _| s.quick.is_some());
         t.wait(400);
         t.picture("quick-look-code");
+        let colours = |s: &Shell, cx: &App| s.quick.as_ref().is_some_and(|q| q.read(cx).fits(cx));
+        for (name, mode) in [("light", config::Mode::Light), ("dark", config::Mode::Dark)] {
+            t.cx.update(|cx| state::change_settings(|s| s.theme.mode = mode, cx));
+            t.see(&format!("open code gets the colours of the {name} theme"), &colours);
+        }
         t.keys("down");
         t.wait(200);
         t.keys("space");
@@ -592,6 +608,501 @@ fn settings(t: &mut Tour, _: &Path) {
     });
 }
 
+/// One of the larger tools, if it is what is open
+fn tool<T: 'static>(shell: &Shell) -> Option<Entity<T>> {
+    shell.sheet.as_ref()?.view.clone().downcast::<T>().ok()
+}
+
+fn tools(t: &mut Tour, home: &Path) {
+    let desk = home.join("Documents");
+    let project = home.join("Projects/lighthouse");
+    let there = |path: PathBuf| move |_: &Shell, _: &App| path.exists();
+    let gone = |path: PathBuf| move |_: &Shell, _: &App| !path.exists();
+    let write = |path: PathBuf, text: &str| {
+        fs::create_dir_all(path.parent().expect("a folder")).expect("makes a folder");
+        fs::write(path, text).expect("writes");
+    };
+    t.part("git", |t| {
+        let Some(git) = yonder_core::programs::git() else { return println!("        without Git") };
+        let run = |args: &[&str]| {
+            let who = ["-c", "user.name=Ada", "-c", "user.email=ada@example.org", "-c", "commit.gpgsign=false"];
+            let out = Command::new(&git).current_dir(&project).args(who).args(args).output().expect("runs git");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "The lamp works"]);
+        write(project.join("README.md"), "# Lighthouse\n\nTurns a lamp, quickly.\n");
+        write(project.join("src/fog.rs"), "// A horn for foggy nights\n");
+        write(project.join("target/lighthouse"), "a program");
+        t.go(&project);
+        let mark = |name: &'static str, want: Mark| {
+            move |s: &Shell, cx: &App| {
+                let folder = s.folder(cx);
+                let folder = folder.read(cx);
+                let at = folder.order.iter().find(|&&i| folder.listing.name(i as usize) == name);
+                at.is_some_and(|&i| folder.mark_of(i as usize) == Some(want))
+            }
+        };
+        t.see("a changed file is marked", &mark("README.md", Mark::Changed));
+        t.see("a folder with something new too", &mark("src", Mark::Changed));
+        t.see("what Git ignores is dimmed", &mark("target", Mark::Ignored));
+        t.keys("escape down");
+        t.picture("git");
+        t.keys("cmd-f");
+        t.write("git:changed");
+        t.see("and can be filtered", &|s, cx| names(s, cx) == ["src", "README.md"]);
+        t.keys("escape escape");
+        run(&["checkout", "-q", "README.md"]);
+        t.see("the marks follow by themselves", &|s, cx| !mark("README.md", Mark::Changed)(s, cx));
+    });
+    t.part("search inside", |t| {
+        t.go(home.join("Projects"));
+        t.keys("cmd-shift-f");
+        t.see("the search is open", &|s, _| tool::<Contents>(s).is_some());
+        t.write("lamp");
+        t.see("the text is found in several files", &|s, cx| {
+            tool::<Contents>(s).is_some_and(|c| c.read(cx).is_done() && c.read(cx).hits() >= 5)
+        });
+        t.picture("search-inside");
+        t.keys("cmd-a");
+        t.write("rem_euclid");
+        t.see("only one place has this", &|s, cx| {
+            tool::<Contents>(s).is_some_and(|c| c.read(cx).is_done() && c.read(cx).hits() == 1)
+        });
+        t.keys("enter");
+        t.see("enter shows the file", &|s, cx| chosen(s, cx) == ["render.rs"] && s.sheet.is_none());
+        t.see("and the line in quick look", &|s, _| s.quick.is_some());
+        t.wait(500);
+        t.picture("search-inside-line");
+        t.keys("space cmd-shift-f");
+        t.see("the results are still there", &|s, cx| {
+            tool::<Contents>(s).is_some_and(|c| c.read(cx).base.path == project.join("src"))
+        });
+        t.keys("escape");
+        t.see("escape closes it", &|s, _| s.sheet.is_none());
+    });
+    t.part("archives", |t| {
+        t.go(&desk);
+        t.keys("escape l e t t shift-down cmd-alt-a");
+        t.see("the name is asked for", &|s, _| !s.dialogs.is_empty());
+        t.picture("pack");
+        t.write("Papers");
+        t.keys("enter");
+        t.see("packed", &there(desk.join("Papers.zip")));
+        t.see("and selected", &|s, cx| chosen(s, cx) == ["Papers.zip"]);
+        t.keys("space");
+        t.wait(400);
+        t.picture("archive-look");
+        t.keys("space cmd-alt-e");
+        t.see("unpacked into its own folder", &there(desk.join("Papers/Letter.txt")));
+        t.undo();
+        t.see("undo takes that away", &gone(desk.join("Papers")));
+        t.undo();
+        t.see("and then the archive", &gone(desk.join("Papers.zip")));
+    });
+    t.part("rename many", |t| {
+        let pictures = home.join("Pictures");
+        t.go(&pictures);
+        t.keys("home shift-down shift-down cmd-shift-r");
+        t.see("the names are listed", &|s, _| tool::<Names>(s).is_some());
+        t.keys("tab tab cmd-a");
+        t.write("Coast {n}");
+        t.wait(150);
+        t.picture("rename-many");
+        t.check("nothing happens before enter", pictures.join("Bay.png").exists());
+        t.keys("enter");
+        t.see("all have new names", &there(pictures.join("Coast 3.png")));
+        t.see("and the old ones are gone", &gone(pictures.join("Bay.png")));
+        t.undo();
+        t.see("one undo brings all back", &there(pictures.join("Bay.png")));
+        t.see("without the new ones", &gone(pictures.join("Coast 1.png")));
+    });
+    t.part("log", |t| {
+        use std::io::Write;
+        let log = desk.join("lamp.log");
+        write(log.clone(), "08:00 INFO lamp is on\n08:01 WARN oil is low\n08:02 ERROR lamp went out\n");
+        t.go(&desk);
+        t.see("the log is listed", &|s, cx| names(s, cx).contains(&"lamp.log".into()));
+        t.keys("escape l a m p cmd-alt-f");
+        let has = |text: &'static str| {
+            move |s: &Shell, cx: &App| tool::<LogView>(s).is_some_and(|l| l.read(cx).text().contains(text))
+        };
+        t.see("its lines are shown", &has("lamp went out"));
+        let mut file = fs::OpenOptions::new().append(true).open(&log).expect("opens");
+        for minute in 3..40 {
+            writeln!(file, "08:{minute:02} INFO the lamp turned {} times", minute * 4).expect("writes");
+        }
+        writeln!(file, "08:41 ERROR a gull sits on the lens").expect("writes");
+        t.see("new lines arrive", &has("gull"));
+        t.picture("log");
+        t.with(|s, _, cx| {
+            let log = tool::<LogView>(s).expect("the log");
+            log.update(cx, |l, cx| l.show_least(Least::Errors, cx));
+        });
+        t.see("only errors are left", &|s, cx| {
+            tool::<LogView>(s).is_some_and(|l| l.read(cx).text().lines().count() == 2)
+        });
+        t.picture("log-errors");
+        t.keys("escape");
+        fs::remove_file(log).expect("removes");
+    });
+    t.part("compare", |t| {
+        let (left, right) = (home.join("Movies/Ours"), home.join("Movies/Theirs"));
+        for (path, text) in [("a.txt", "one"), ("b/c.txt", "two"), ("same.txt", "same")] {
+            write(left.join(path), text);
+        }
+        for (path, text) in [("a.txt", "an older one"), ("same.txt", "same"), ("extra.txt", "only here")] {
+            write(right.join(path), text);
+        }
+        let old = std::time::SystemTime::now() - Duration::from_secs(9000);
+        fs::File::options()
+            .write(true)
+            .open(right.join("a.txt"))
+            .and_then(|f| f.set_modified(old))
+            .expect("sets a date");
+        t.go(home.join("Movies"));
+        t.keys("home shift-down cmd-shift-c");
+        t.see("both folders are compared", &|s, cx| {
+            tool::<Compare>(s).is_some_and(|c| !c.read(cx).is_busy() && c.read(cx).rows.len() >= 4)
+        });
+        t.picture("compare");
+        t.with(|s, _, cx| {
+            let view = tool::<Compare>(s).expect("the comparison");
+            view.update(cx, |c, cx| {
+                c.follow_plan(Plan::MirrorRight, cx);
+                c.do_it(cx);
+            });
+        });
+        t.see("the right is like the left", &|_, _| {
+            fs::read_to_string(right.join("a.txt")).is_ok_and(|t| t == "one")
+                && right.join("b/c.txt").exists()
+                && !right.join("extra.txt").exists()
+        });
+        t.see("and the new comparison finds nothing", &|s, cx| {
+            tool::<Compare>(s).is_some_and(|c| {
+                let c = c.read(cx);
+                !c.is_busy() && c.rows.iter().all(|r| r.state == Same::Same)
+            })
+        });
+        t.picture("compare-done");
+        t.keys("escape");
+    });
+    t.part("duplicates", |t| {
+        let place = home.join("Music");
+        for name in ["Shanty.mp3", "Copies/Shanty (1).mp3", "Copies/Shanty (2).mp3"] {
+            write(place.join(name), &"heave ho ".repeat(9000));
+        }
+        write(place.join("Other.mp3"), &"heave no ".repeat(9000));
+        t.go(&place);
+        t.keys("escape cmd-shift-u");
+        t.see("the search is open", &|s, _| tool::<Twins>(s).is_some());
+        t.with(|s, _, cx| tool::<Twins>(s).expect("it").update(cx, |v, cx| v.look_from(1, cx)));
+        t.see("three are the same", &|s, cx| {
+            tool::<Twins>(s).is_some_and(|v| {
+                let v = v.read(cx);
+                !v.is_busy() && v.groups.len() == 1 && v.groups[0].files.len() == 3
+            })
+        });
+        t.with(|s, _, cx| {
+            let view = tool::<Twins>(s).expect("it");
+            view.update(cx, |v, cx| {
+                v.mark_all(cx);
+                v.flip(0, 0, cx);
+                assert_eq!(v.gone.len(), 2, "one always stays");
+            });
+        });
+        t.picture("duplicates");
+        t.with(|s, window, cx| tool::<Twins>(s).expect("it").update(cx, |v, cx| v.remove(window, cx)));
+        let left = || {
+            ["Shanty.mp3", "Copies/Shanty (1).mp3", "Copies/Shanty (2).mp3"]
+                .iter()
+                .filter(|n| place.join(n).exists())
+                .count()
+        };
+        t.see("one is left", &|_, _| left() == 1);
+        t.see("and nothing is there twice now", &|s, cx| {
+            tool::<Twins>(s).is_some_and(|v| v.read(cx).groups.is_empty())
+        });
+        t.keys("escape");
+        t.undo();
+        t.see("undo brings them back", &|_, _| left() == 3);
+    });
+    t.part("disk map", |t| {
+        t.go(home);
+        t.keys("escape cmd-shift-.");
+        t.keys("cmd-shift-m");
+        t.see("the folder is measured", &|s, cx| tool::<DiskMap>(s).is_some_and(|m| m.read(cx).tree.is_some()));
+        t.picture("disk-map");
+        write(home.join("Downloads/old/disk.img"), &"0".repeat(3_000_000));
+        t.keys("escape");
+        t.go(home.join("Downloads"));
+        t.keys("cmd-shift-m");
+        t.see("measured again", &|s, cx| tool::<DiskMap>(s).is_some_and(|m| m.read(cx).tree.is_some()));
+        t.with(|s, window, cx| {
+            let map = tool::<DiskMap>(s).expect("the map");
+            map.update(cx, |m, cx| {
+                m.click(vec!["old".into()], true, true, cx);
+                assert_eq!(m.at, ["old"]);
+                m.click(vec!["old".into(), "disk.img".into()], false, false, cx);
+                m.trash(window, cx);
+            });
+        });
+        t.see("a large file goes to the trash from there", &gone(home.join("Downloads/old/disk.img")));
+        t.see("and leaves the picture", &|s, cx| {
+            tool::<DiskMap>(s).is_some_and(|m| m.read(cx).tree.as_ref().is_some_and(|t| t.bytes < 1000))
+        });
+        t.keys("escape cmd-shift-.");
+        t.undo();
+    });
+    t.part("colours and notes", |t| {
+        t.go(&desk);
+        t.keys("escape l e t t cmd-alt-l");
+        t.see("the colours are offered", &|s, _| s.menu.is_some());
+        t.picture("colours");
+        t.keys("down enter");
+        let letter = Location::local(desk.join("Letter.txt"));
+        let colour = |place: Location| {
+            move |_: &Shell, cx: &App| yonder(cx).tags.get(&place).is_some_and(|t| t.colour.is_some())
+        };
+        t.see("the file has a colour", &colour(letter.clone()));
+        t.keys("cmd-alt-o");
+        t.write("Send before Friday");
+        t.keys("enter");
+        t.see("and a note", &|_, cx| yonder(cx).tags.get(&letter).is_some_and(|t| t.note == "Send before Friday"));
+        t.wait(200);
+        t.picture("tags");
+        t.keys("f2");
+        t.write("Answer");
+        t.keys("enter");
+        t.see("both follow a new name", &colour(Location::local(desk.join("Answer.txt"))));
+        t.undo();
+        t.see("and back", &colour(letter.clone()));
+        t.keys("cmd-f");
+        t.write("note:friday");
+        t.see("notes can be searched", &|s, cx| names(s, cx) == ["Letter.txt"]);
+        t.keys("escape escape");
+        t.with(|_, window, cx| window.defer(cx, |window, cx| Shell::show_tagged(None, window, cx)));
+        t.see("all of them in one list", &|s, _| s.palette.is_some());
+        t.wait(200);
+        t.picture("tagged");
+        t.keys("escape");
+    });
+    t.part("own commands", |t| {
+        let own = |name: &str, run: &str, keys: &str, show| OwnCommand {
+            name: name.into(),
+            run: run.into(),
+            keys: Some(keys.into()),
+            show,
+        };
+        t.cx.update(|cx| {
+            state::change_settings(
+                |s| {
+                    s.commands = vec![
+                        own("Count lines", "wc -l \"$@\" > counted.txt", "cmd-alt-7", false),
+                        own(
+                            "Say hello",
+                            "for f in \"$@\"; do echo \"hello $f\"; done; echo ERROR no more >&2",
+                            "cmd-alt-8",
+                            true,
+                        ),
+                    ]
+                },
+                cx,
+            )
+        });
+        t.go(&desk);
+        t.keys("escape l e t t cmd-alt-7");
+        t.see("it ran on the selected file", &|_, _| {
+            fs::read_to_string(desk.join("counted.txt")).is_ok_and(|t| t.contains("Letter.txt"))
+        });
+        t.keys("escape l e t t cmd-alt-8");
+        t.see("what it writes can be watched", &|s, cx| {
+            tool::<LogView>(s).is_some_and(|l| {
+                let text = l.read(cx).text();
+                text.contains("hello") && text.contains("Letter.txt") && text.contains("no more")
+            })
+        });
+        t.picture("own-command");
+        t.keys("escape");
+        t.with(|shell, window, cx| shell.open_prefs(Section::Commands, window, cx));
+        t.with(|shell, window, cx| {
+            shell.prefs.clone().expect("the settings").update(cx, |p, cx| p.edit_own(Some(1), window, cx))
+        });
+        t.wait(200);
+        t.picture("settings-commands");
+        t.keys("escape");
+        fs::remove_file(desk.join("counted.txt")).expect("removes");
+    });
+    t.part("going on", |t| {
+        // As if Yonder had been stopped in the middle of a copy
+        let unfinished = config::Unfinished {
+            moving: false,
+            items: vec![Location::local(desk.join("Budget.csv"))],
+            into: Location::local(home.join("Desktop")),
+            targets: Vec::new(),
+            parts: Vec::new(),
+        };
+        t.cx.update(|cx| {
+            state::change_state(|s| s.unfinished = vec![unfinished], cx);
+            crate::jobs::recall(cx);
+        });
+        t.with(|s, _, cx| {
+            s.transfers = true;
+            cx.notify();
+        });
+        t.picture("going-on");
+        let id = t.cx.update(|cx| yonder(cx).jobs.read(cx).list.iter().find(|j| j.unfinished.is_some()).map(|j| j.id));
+        t.check("the copy is offered again", id.is_some());
+        t.cx.update(|cx| crate::jobs::go_on(id.unwrap_or_default(), cx));
+        t.see("and ends well", &there(home.join("Desktop/Budget.csv")));
+        t.see("nothing is left to do", &|_, cx| yonder(cx).state.unfinished.is_empty());
+        t.with(|s, _, _| s.transfers = false);
+        t.undo();
+    });
+    t.part("first start", |t| {
+        t.with(|_, window, cx| window.defer(cx, crate::welcome::open));
+        t.see("it can be opened", &|s, _| s.sheet.is_some());
+        t.picture("welcome");
+        t.keys("escape");
+        t.see("and closed", &|s, _| s.sheet.is_none());
+        let off = t.cx.update(|cx| !yonder(cx).settings.look_for_updates);
+        t.check("nobody is asked for updates unless that is switched on", off);
+    });
+}
+
+/// Needs containers and a storage, which `packaging/test-places.sh --window` starts.
+fn places(t: &mut Tour, home: &Path) {
+    let env = |name: &str| std::env::var(name).ok();
+    let (Some(alpine), Some(endpoint), Some(keys)) =
+        (env("YONDER_TEST_ALPINE"), env("YONDER_TEST_S3"), env("YONDER_TEST_KEYS"))
+    else {
+        return;
+    };
+    let show = |t: &mut Tour, place: Location| {
+        let (window, to) = (t.window, place.clone());
+        t.cx.update(|cx| {
+            window.update(cx, |_, window, cx| window.defer(cx, move |window, cx| Shell::go(to, false, window, cx)))
+        })
+        .expect("open");
+        t.see(&format!("{} is shown", place.path.display()), &|s, cx| {
+            let folder = s.folder(cx);
+            let folder = folder.read(cx);
+            *folder.place() == place && folder.loading.is_none() && folder.problem.is_none()
+        });
+    };
+    let container = Source::docker(&alpine);
+    t.part("containers", |t| {
+        // Only ours: whatever else runs on this computer is nobody's business here.
+        let found = yonder_core::docker::containers().expect("lists containers");
+        let ours: Vec<_> = found.into_iter().filter(|c| c.name == alpine).collect();
+        t.check("ours is running", ours.len() == 1);
+        t.cx.update(|cx| cx.global_mut::<state::Yonder>().containers = Ok(ours));
+        show(t, Location::new(container.clone(), "/etc"));
+        t.see("its files are listed", &|s, cx| names(s, cx).contains(&"alpine-release".into()));
+        t.picture("container");
+        t.go(home.join("Projects"));
+        t.keys("home cmd-c");
+        show(t, Location::new(container.clone(), "/tmp"));
+        t.keys("cmd-v");
+        t.see("a folder is copied into it", &|s, cx| names(s, cx).contains(&"lighthouse".into()));
+        t.keys("cmd-shift-f");
+        t.write("rem_euclid");
+        t.see("the search runs inside the container", &|s, cx| {
+            tool::<Contents>(s).is_some_and(|c| c.read(cx).is_done() && c.read(cx).hits() == 1)
+        });
+        t.keys("escape");
+    });
+    t.part("a container's log", |t| {
+        let docker = yonder_core::programs::docker().expect("Docker is here");
+        let say = |text: &str| {
+            let line = format!("echo '{text}' > /proc/1/fd/1");
+            let out = Command::new(&docker).args(["exec", &alpine, "sh", "-c", &line]).output().expect("runs docker");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        let has = |text: &'static str| {
+            move |s: &Shell, cx: &App| tool::<LogView>(s).is_some_and(|l| l.read(cx).text().contains(text))
+        };
+        say("INFO lamp is on");
+        let name = alpine.clone();
+        t.with(|_, window, cx| window.defer(cx, move |window, cx| crate::log_view::container(&name, window, cx)));
+        t.see("what it wrote before is shown", &has("lamp is on"));
+        say("ERROR lamp went out");
+        t.see("and what it writes now", &has("lamp went out"));
+        t.picture("container-log");
+        t.keys("escape");
+        t.see("closed", &|s, _| s.sheet.is_none());
+    });
+    t.part("own commands there", |t| {
+        let own = OwnCommand {
+            name: "Stamp".into(),
+            run: "touch \"stamped by $(hostname)\" && for f in \"$@\"; do touch \"$f/seen\"; done".into(),
+            keys: Some("cmd-alt-9".into()),
+            show: false,
+        };
+        t.cx.update(|cx| state::change_settings(|s| s.commands = vec![own], cx));
+        show(t, Location::new(container.clone(), "/tmp"));
+        t.keys("escape l i g cmd-alt-9");
+        t.see("the command ran in the container, not here", &|s, cx| {
+            names(s, cx).iter().any(|n| n.starts_with("stamped by "))
+        });
+        t.keys("enter");
+        t.see("on the file that was selected", &|s, cx| names(s, cx).contains(&"seen".into()));
+    });
+    t.part("read-only", |t| {
+        show(t, Location::new(container.clone(), "/tmp"));
+        let before = t.with(|s, _, cx| names(s, cx));
+        t.cx.update(|cx| crate::sidebar::set_read_only(&container, true, cx));
+        t.see("the source is locked", &|_, cx| yonder(cx).hub.locks.has(&container));
+        t.keys("escape cmd-alt-9 cmd-alt-a cmd-v cmd-d");
+        t.wait(600);
+        t.see("commands, archives and copies are refused", &|s, cx| s.dialogs.is_empty() && names(s, cx) == before);
+        t.cx.update(|cx| cx.global_mut::<state::Yonder>().toasts.clear());
+        t.keys("escape l i g cmd-alt-backspace");
+        t.wait(200);
+        t.see("deleting isn't even asked about", &|s, _| s.dialogs.is_empty());
+        t.keys("f2 cmd-shift-n");
+        t.see("no renaming and no new folder", &|s, cx| {
+            s.folder(cx).read(cx).renaming.is_none() && !names(s, cx).iter().any(|n| n.contains("ntitled"))
+        });
+        t.picture("read-only");
+        t.cx.update(|cx| crate::sidebar::set_read_only(&container, false, cx));
+        t.see("and open again", &|_, cx| !yonder(cx).hub.locks.has(&container));
+    });
+    t.part("storage", |t| {
+        fs::create_dir_all(home.join(".aws")).expect("makes a folder");
+        fs::copy(keys, home.join(".aws/credentials")).expect("copies the made-up keys");
+        let storage = config::Storage {
+            name: "harbour".into(),
+            endpoint: Some(endpoint),
+            region: "us-east-1".into(),
+            bucket: None,
+            profile: Some("default".into()),
+        };
+        t.cx.update(|cx| state::change_settings(|s| s.storage = vec![storage], cx));
+        show(t, Location::new(Source::s3("harbour"), "/"));
+        t.see("its buckets are listed", &|s, cx| names(s, cx).contains(&"lighthouse".into()));
+        t.go(home.join("Projects/lighthouse"));
+        t.keys("escape r e a shift-down cmd-c");
+        let many = t.with(|s, _, cx| chosen(s, cx).len());
+        show(t, Location::new(Source::s3("harbour"), "/lighthouse"));
+        t.keys("cmd-v");
+        t.see("files are copied there", &|s, cx| names(s, cx).len() == many);
+        t.keys("escape r e a space");
+        t.wait(700);
+        t.picture("storage");
+        t.keys("space");
+        t.with(|shell, window, cx| shell.open_prefs(Section::Servers, window, cx));
+        t.wait(200);
+        t.picture("settings-places");
+        t.keys("escape");
+        t.with(|_, window, cx| window.defer(cx, crate::accounts::NewStorage::open));
+        t.see("another one can be added", &|s, _| s.sheet.is_some());
+        t.picture("new-storage");
+        t.keys("escape");
+    });
+}
+
 /// Needs a server, which `packaging/test-ssh.sh --window` starts.
 fn servers(t: &mut Tour, home: &Path) {
     let Some(config) = std::env::var_os("YONDER_TEST_SSH") else { return };
@@ -745,7 +1256,38 @@ fn pictures(t: &mut Tour, home: &Path) {
             );
         });
         t.wait(600);
-        t.cx.update(|cx| cx.global_mut::<state::Yonder>().hosts.retain(|h| ["harbor", "garden"].contains(&&*h.name)));
+        t.cx.update(|cx| {
+            let y = cx.global_mut::<state::Yonder>();
+            y.hosts.retain(|h| ["harbor", "garden"].contains(&&*h.name));
+            // Not from this computer, whose own containers are nobody's business
+            y.settings.docker.enabled = true;
+            y.containers = Ok(vec![yonder_core::docker::Container {
+                name: "lighthouse-db".into(),
+                image: "postgres:18".into(),
+                project: None,
+            }]);
+            y.settings.storage = vec![config::Storage { name: "backups".into(), ..Default::default() }];
+        });
+        let git = yonder_core::programs::git().expect("Git is here");
+        let run = |args: &[&str]| {
+            let who = ["-c", "user.name=Ada", "-c", "user.email=ada@example.org", "-c", "commit.gpgsign=false"];
+            let out = Command::new(&git).current_dir(&project).args(who).args(args).output().expect("runs git");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q", "-b", "main"]);
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "The lamp works"]);
+        fs::write(project.join("docs/fog.md"), "# When there is fog\n").expect("writes");
+        fs::write(project.join("Cargo.toml"), "[package]\nname = \"lighthouse\"\nversion = \"0.4.0\"\n")
+            .expect("writes");
+        t.cx.update(|cx| {
+            let set = |name: &str, colour, note: &str, cx: &mut App| {
+                let place = Location::local(project.join(name));
+                state::set_tag(&[place], |t| (t.colour, t.note) = (Some(colour), note.into()), cx)
+            };
+            set("docs", yonder_core::tags::Colour::Blue, "", cx);
+            set("CHANGELOG.md", yonder_core::tags::Colour::Orange, "Write down what is new", cx);
+        });
         t.go(&project);
         t.keys("cmd-a cmd-c escape cmd-\\");
         let there = Location::new(Source::ssh("harbor"), "/srv/lighthouse");
@@ -769,9 +1311,64 @@ fn pictures(t: &mut Tour, home: &Path) {
         t.wait(500);
         for (name, mode) in [("light", Mode::Light), ("dark", Mode::Dark)] {
             look(t, "Yonder Day", "Yonder Night", mode);
+            t.see("the code has the right colours", &|s, cx| s.quick.as_ref().is_some_and(|q| q.read(cx).fits(cx)));
             t.picture(&format!("docs-look-{name}"));
         }
         t.keys("space");
+        t.go(&project);
+        t.keys("cmd-shift-f");
+        t.write("beam");
+        t.see("it is found", &|s, cx| tool::<Contents>(s).is_some_and(|c| c.read(cx).is_done()));
+        t.picture("docs-search");
+        t.keys("escape cmd-\\");
+        let there = Location::new(Source::ssh("harbor"), "/srv/lighthouse");
+        t.cx.update(|cx| {
+            window.update(cx, |_, window, cx| window.defer(cx, move |window, cx| Shell::go(there, false, window, cx)))
+        })
+        .expect("open");
+        t.see("the server is there again", &|s, cx| !names(s, cx).is_empty());
+        t.keys("escape cmd-shift-c");
+        t.see("both are compared", &|s, cx| tool::<Compare>(s).is_some_and(|c| !c.read(cx).is_busy()));
+        t.with(|s, _, cx| {
+            tool::<Compare>(s).expect("it").update(cx, |c, cx| c.leave_out(".git, .gitignore".into(), cx))
+        });
+        t.see("without what Git keeps", &|s, cx| tool::<Compare>(s).is_some_and(|c| !c.read(cx).is_busy()));
+        t.with(|s, _, cx| tool::<Compare>(s).expect("it").update(cx, |c, cx| c.follow_plan(Plan::Both, cx)));
+        t.picture("docs-compare");
+        t.keys("escape cmd-\\");
+        // As if each were a thousand times as large
+        let media = home.join("Media");
+        for (path, kilobytes) in [
+            ("Videos/Harbour tour.mov", 3200),
+            ("Videos/Night sky.mov", 1900),
+            ("Videos/Old/Regatta.mp4", 900),
+            ("Videos/Old/Storm.mp4", 640),
+            ("Pictures/2025/Panorama.tiff", 480),
+            ("Pictures/2025/Cliffs.dng", 160),
+            ("Pictures/2025/Dawn.dng", 150),
+            ("Pictures/2026/Fog.dng", 210),
+            ("Pictures/2026/Island.dng", 190),
+            ("Sound/Shanties.flac", 520),
+            ("Sound/Foghorn.wav", 260),
+            ("Backups/2024.zip", 1500),
+            ("Backups/2025.tar.gz", 2100),
+            ("Backups/Charts.dmg", 700),
+            ("Data/tides.sqlite", 1300),
+            ("Data/weather.csv", 420),
+            ("Data/ships.json", 260),
+            ("Papers/Logbook.pdf", 340),
+            ("Papers/Plans.pdf", 180),
+            ("Machines/keeper.vmdk", 1700),
+        ] {
+            let path = media.join(path);
+            fs::create_dir_all(path.parent().expect("a folder")).expect("makes a folder");
+            fs::write(path, vec![7u8; kilobytes * 1000]).expect("makes a file");
+        }
+        t.go(&media);
+        t.keys("escape cmd-shift-m");
+        t.see("it is measured", &|s, cx| tool::<DiskMap>(s).is_some_and(|m| m.read(cx).tree.is_some()));
+        t.picture("docs-map");
+        t.keys("escape");
         t.go(home.join("Pictures"));
         look(t, "Yonder Day", "Yonder Dusk", Mode::Dark);
         t.keys("cmd-alt-2 cmd-alt-p down");

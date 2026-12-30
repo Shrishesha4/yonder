@@ -13,13 +13,27 @@ use yonder_core::entry::{Class, class_of};
 use yonder_core::highlight::Line;
 use yonder_core::preview::{self, Preview};
 use yonder_core::ssh::Lane;
+use yonder_core::theme::Theme;
 use yonder_core::{Entry, Location, text};
 
 enum Shown {
-    Lines { lines: Rc<Vec<Line>>, whole: bool, digits: usize },
-    Picture { picture: Arc<RenderImage>, width: u32, height: u32 },
+    Lines {
+        lines: Rc<Vec<Line>>,
+        whole: bool,
+        digits: usize,
+    },
+    Picture {
+        picture: Arc<RenderImage>,
+        width: u32,
+        height: u32,
+    },
     Svg(Arc<Image>),
-    Names { about: String, rows: Rc<Vec<(Icon, String, String)>>, more: usize },
+    /// `more` are the ones that aren't listed.
+    Names {
+        about: String,
+        rows: Rc<Vec<(Icon, String, String)>>,
+        more: usize,
+    },
     Bytes(SharedString),
     Text(SharedString),
 }
@@ -31,6 +45,10 @@ pub struct Quick {
     task: Task<()>,
     lines_at: UniformListScrollHandle,
     at: ScrollHandle,
+    /// A line to go to in one of the files
+    wanted: Option<(Location, u32)>,
+    /// Code has the colours of this theme
+    theme: Option<Rc<Theme>>,
 }
 
 enum Made {
@@ -48,7 +66,25 @@ impl Quick {
             task: Task::ready(()),
             lines_at: UniformListScrollHandle::new(),
             at: ScrollHandle::new(),
+            wanted: None,
+            theme: None,
         }
+    }
+
+    /// Shows a line of a file, as soon as that file is what this shows.
+    pub fn at_line(&mut self, place: Location, line: u32) {
+        self.wanted = Some((place, line));
+    }
+
+    /// Whether code has the colours of the theme in use. For the tour.
+    #[cfg(feature = "tour")]
+    pub fn fits(&self, cx: &App) -> bool {
+        !self.busy && self.theme.as_deref() == Some(&*ui(cx).theme)
+    }
+
+    fn line(&self) -> Option<usize> {
+        let (place, line) = self.wanted.as_ref()?;
+        (self.item.as_ref()?.0 == *place).then_some((*line as usize).saturating_sub(1))
     }
 
     pub fn show(&mut self, item: Option<(Location, Entry)>, cx: &mut Context<Self>) {
@@ -60,17 +96,25 @@ impl Quick {
         if same(&self.item, &item) {
             return;
         }
-        self.item = item.clone();
-        let Some((place, entry)) = item else {
+        self.item = item;
+        self.load(false, cx);
+    }
+
+    /// `again` is for new colours of the same file. Then what is shown stays where it is until they are there.
+    fn load(&mut self, again: bool, cx: &mut Context<Self>) {
+        let Some((place, entry)) = self.item.clone() else {
             self.clear(cx);
             return cx.notify();
         };
         self.busy = true;
         let (hub, theme) = (yonder(cx).hub.clone(), ui(cx).theme.clone());
+        self.theme = Some(theme.clone());
         let theme = (*theme).clone();
         self.task = cx.spawn(async move |this, cx| {
-            // Whoever runs through a list with the arrow keys doesn't want each file read.
-            cx.background_executor().timer(Duration::from_millis(45)).await;
+            if !again {
+                // Whoever runs through a list with the arrow keys doesn't want each file read.
+                cx.background_executor().timer(Duration::from_millis(45)).await;
+            }
             let made = off(move || make(&hub, place, entry, &theme)).await;
             let _ = this.update(cx, |this, cx| {
                 this.clear(cx);
@@ -78,8 +122,13 @@ impl Quick {
                     Ok(made) => shown(made),
                     Err(e) => Shown::Text(crate::folder::plain(&e).into()),
                 });
-                this.lines_at = UniformListScrollHandle::new();
-                this.at = ScrollHandle::new();
+                if !again {
+                    this.lines_at = UniformListScrollHandle::new();
+                    this.at = ScrollHandle::new();
+                    if let Some(line) = this.line() {
+                        this.lines_at.scroll_to_item(line, ScrollStrategy::Center);
+                    }
+                }
                 this.busy = false;
                 cx.notify();
             });
@@ -105,10 +154,18 @@ impl Quick {
         match shown {
             Shown::Lines { lines, digits, .. } => {
                 let (lines, digits, count) = (lines.clone(), *digits, lines.len());
+                let wanted = self.line();
                 let base = ui.clone();
                 let list = uniform_list("lines", count, move |range, window, _| {
                     let style = window.text_style();
-                    range.map(|n| code_line(&lines[n], n + 1, digits, &style, &base)).collect::<Vec<_>>()
+                    let mark = base.accent.opacity(0.2);
+                    range
+                        .map(|n| {
+                            code_line(&lines[n], n + 1, digits, &style, &base)
+                                .w_full()
+                                .when(wanted == Some(n), |d| d.bg(mark))
+                        })
+                        .collect::<Vec<_>>()
                 });
                 let handle = self.lines_at.0.borrow().base_handle.clone();
                 div()
@@ -288,7 +345,7 @@ fn shown(made: Made) -> Shown {
                     more: if more > 0 && items > 60 { more } else { 0 },
                 }
             }
-            Preview::Archive { items, bytes, first } => {
+            Preview::Archive { items, bytes, first, whole } => {
                 let more = items.saturating_sub(first.len());
                 let rows = first.into_iter().map(|(name, size)| {
                     if name.ends_with('/') {
@@ -298,7 +355,11 @@ fn shown(made: Made) -> Shown {
                     }
                 });
                 Shown::Names {
-                    about: format!("{}, {} unpacked", text::items(items), text::size(bytes)),
+                    about: match whole {
+                        true => format!("{}, {} unpacked", text::items(items), text::size(bytes)),
+                        // A large one on a server is only read as far as needed for a look.
+                        false => format!("The first {}", text::items(items)),
+                    },
                     rows: Rc::new(rows.collect()),
                     more,
                 }
@@ -341,6 +402,13 @@ fn code_line(line: &Line, number: usize, digits: usize, style: &TextStyle, ui: &
 impl Render for Quick {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = ui(cx);
+        if self.theme.as_ref().is_some_and(|t| !Rc::ptr_eq(t, &ui.theme) && **t != *ui.theme) {
+            match self.shown {
+                Some(Shown::Lines { .. }) => self.load(true, cx),
+                _ if self.busy => self.load(false, cx),
+                _ => self.theme = Some(ui.theme.clone()),
+            }
+        }
         let body = self.body(&ui, cx);
         let (name, mark) = match &self.item {
             Some((place, entry)) => {

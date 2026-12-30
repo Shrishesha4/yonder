@@ -1,22 +1,39 @@
 //! Everything in Yonder that isn't the window: files here and on servers, and what can be done with them.
 
+pub mod archive;
 pub mod cache;
+pub mod compare;
 pub mod config;
+pub mod docker;
+pub mod dupes;
 pub mod entry;
 pub mod filter;
 pub mod find;
 pub mod fs;
+pub mod git;
+pub mod grep;
+pub mod guard;
+pub mod hash;
 pub mod highlight;
 pub mod jsonc;
 pub mod local;
 pub mod ops;
+pub mod own;
 pub mod place;
 pub mod preview;
+pub mod programs;
+pub mod rename;
+pub mod s3;
+pub mod script;
 pub mod sftp;
 pub mod sort;
 pub mod ssh;
+pub mod tags;
+pub mod tail;
 pub mod text;
 pub mod theme;
+pub mod update;
+pub mod usage;
 pub mod walk;
 pub mod watch;
 

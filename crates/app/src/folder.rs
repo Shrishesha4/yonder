@@ -10,11 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use yonder_core::config::{Files, Layout, View};
-use yonder_core::filter::{self, Filter};
+use yonder_core::filter::{self, About, Filter};
 use yonder_core::fs::{Fs, Space};
+use yonder_core::git::{self, Mark, Status};
 use yonder_core::ops::Clash;
 use yonder_core::sort::{self, Sort, SortKey};
 use yonder_core::ssh::Lane;
+use yonder_core::tags::{Tag, Tags};
 use yonder_core::{Entry, Kind, Listing, Location, text, walk};
 
 /// What went wrong with opening a folder.
@@ -57,6 +59,25 @@ pub struct Renaming {
     _events: Subscription,
 }
 
+/// What is known about the files here besides what the folder says
+struct Known<'a> {
+    git: Option<&'a Status>,
+    tags: Option<&'a HashMap<String, Tag>>,
+}
+
+impl About for Known<'_> {
+    fn mark(&self, name: &OsStr) -> Option<Mark> {
+        self.git?.mark(name)
+    }
+    fn tag(&self, name: &OsStr) -> Option<&Tag> {
+        self.tags?.get(name.to_str()?)
+    }
+}
+
+fn known<'a>(git: &'a Option<Arc<Status>>, tags: &'a Tags, place: &Location) -> Known<'a> {
+    Known { git: git.as_deref(), tags: tags.within(place) }
+}
+
 pub enum FolderEvent {
     /// Somewhere else is shown now, or in another way.
     Moved,
@@ -97,6 +118,11 @@ pub struct Folder {
     pub sizes: Vec<Option<u64>>,
     measuring: Option<Arc<AtomicBool>>,
     pub space: Option<Space>,
+    /// What Git says about this folder, if it is part of a project
+    pub git: Option<Arc<Status>>,
+    git_busy: bool,
+    git_again: bool,
+    git_asked: Option<Instant>,
     typed: (String, Option<Instant>),
     /// Counts folder changes, so that each gets its own little movement
     pub turn: usize,
@@ -164,6 +190,8 @@ impl Folder {
                     // Servers don't tell when something changes, so look now and then, but only while someone is watching.
                     if seconds > 0
                         && this.place.source.is_remote()
+                        // Each look at a storage is paid for.
+                        && !this.place.source.is_storage()
                         && this.problem.is_none()
                         && cx.active_window().is_some()
                     {
@@ -203,6 +231,10 @@ impl Folder {
             sizes: Vec::new(),
             measuring: None,
             space: None,
+            git: None,
+            git_busy: false,
+            git_again: false,
+            git_asked: None,
             typed: (String::new(), None),
             turn: 0,
             deeper: true,
@@ -363,8 +395,15 @@ impl Folder {
         self.problem = None;
         self.fs = Some(loaded.fs);
         self.space = loaded.space;
-        if self.wanted.is_some() || !loaded.listing.same_as(&self.listing) || self.sorted.len() != loaded.sorted.len() {
+        let changed = !loaded.listing.same_as(&self.listing) || self.sorted.len() != loaded.sorted.len();
+        if self.wanted.is_some() || changed {
             self.take(loaded.listing, loaded.sorted, cx);
+        }
+        // On a server, an unchanged folder is asked about less often.
+        let asked =
+            self.git_asked.is_some_and(|t| t.elapsed() < Duration::from_secs(if self.git.is_some() { 15 } else { 60 }));
+        if changed || !self.place.source.is_remote() || !asked {
+            self.look_at_git(cx);
         }
         if yonder(cx).settings.files.folder_sizes && way != Way::Again && !self.place.source.is_remote() {
             self.measure(false, cx);
@@ -406,6 +445,15 @@ impl Folder {
             self.typed = (String::new(), None);
             self.problem = None;
             self.space = None;
+            // The branch stays in sight on the way through a project.
+            if !self
+                .git
+                .as_ref()
+                .is_some_and(|g| old.source == self.place.source && self.place.path.starts_with(&g.top))
+            {
+                self.git = None;
+            }
+            self.git_asked = None;
             self.stop_measuring();
             self.listing = Arc::default();
             self.selected.clear();
@@ -464,7 +512,8 @@ impl Folder {
             }
         }
         self.sorted = Arc::new(sorted);
-        self.order = filter::pick(&self.filtering, &self.listing, &self.sorted, self.hidden);
+        let about = known(&self.git, &yonder(cx).tags, &self.place);
+        self.order = filter::pick(&self.filtering, &self.listing, &self.sorted, self.hidden, &about);
         self.cursor = at_cursor.and_then(|n| self.find(&n));
         if self.cursor.is_none() && was.is_some() && !self.order.is_empty() {
             // The file went away: stay near where it was.
@@ -487,6 +536,81 @@ impl Folder {
         cx.emit(FolderEvent::Moved);
     }
 
+    /// Sets the filter as if it had been typed.
+    pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.filter.update(cx, |f, cx| f.set_text(text, cx));
+        self.filter_changed(cx);
+    }
+
+    /// Colours, notes or marks have changed, which the filter may ask about.
+    pub fn known_changed(&mut self, cx: &mut Context<Self>) {
+        if self.filtering.asks_about() {
+            self.arrange(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn mark_of(&self, index: usize) -> Option<Mark> {
+        self.git.as_ref()?.mark(self.listing.name(index))
+    }
+
+    pub fn tag_of<'a>(&self, index: usize, cx: &'a App) -> Option<&'a Tag> {
+        yonder(cx).tags.within(&self.place)?.get(self.listing.name(index).to_str()?)
+    }
+
+    /// Where Git writes down what is added and which branch it is, for a project on this computer.
+    pub fn git_dir(&self) -> Option<std::path::PathBuf> {
+        let git = self.git.as_ref().filter(|_| self.place.source == yonder_core::Source::LOCAL)?;
+        Some(git.top.join(".git"))
+    }
+
+    /// Asks Git what is new and changed here.
+    pub fn look_at_git(&mut self, cx: &mut Context<Self>) {
+        if !yonder(cx).settings.files.git || self.place.source.is_storage() {
+            if self.git.take().is_some() {
+                self.known_changed(cx);
+            }
+            return;
+        }
+        // Large projects take their time, and asking twice at once would only make it longer.
+        if self.git_busy {
+            self.git_again = true;
+            return;
+        }
+        self.git_busy = true;
+        self.git_asked = Some(Instant::now());
+        let (hub, place) = (yonder(cx).hub.clone(), self.place.clone());
+        let asked = place.clone();
+        let work = off(move || git::status(&hub, &place).ok().flatten());
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.git_busy = false;
+                let again = std::mem::take(&mut this.git_again);
+                if this.place != asked {
+                    return this.look_at_git(cx);
+                }
+                let top = |git: Option<&Status>| git.map(|g| g.top.clone());
+                let moved = top(this.git.as_deref()) != top(found.as_ref());
+                if this.git.as_deref() != found.as_ref() {
+                    this.git = found.map(Arc::new);
+                    this.known_changed(cx);
+                }
+                if moved {
+                    let this = cx.entity();
+                    cx.defer(move |cx| {
+                        let _hold = this;
+                        state::rewatch(cx)
+                    });
+                }
+                if again {
+                    this.look_at_git(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn is_filtered(&self) -> bool {
         !self.filtering.is_empty()
     }
@@ -494,7 +618,8 @@ impl Folder {
     /// Filters again, and keeps the cursor on its file if that is still there.
     fn arrange(&mut self, cx: &mut Context<Self>) {
         let name = self.name_at_cursor();
-        self.order = filter::pick(&self.filtering, &self.listing, &self.sorted, self.hidden);
+        let about = known(&self.git, &yonder(cx).tags, &self.place);
+        self.order = filter::pick(&self.filtering, &self.listing, &self.sorted, self.hidden, &about);
         self.cursor = name.and_then(|n| self.find(&n)).or((!self.order.is_empty() && self.is_filtered()).then_some(0));
         self.anchor = self.cursor;
         // What can't be seen isn't selected: deleting it would be a nasty surprise.
@@ -556,7 +681,10 @@ impl Folder {
 
     pub fn settings_changed(&mut self, old: &Files, cx: &mut Context<Self>) {
         let new = &yonder(cx).settings.files;
-        let (hidden, first, sizes) = (new.show_hidden, new.folders_first, new.folder_sizes);
+        let (hidden, first, sizes, git) = (new.show_hidden, new.folders_first, new.folder_sizes, new.git);
+        if git != old.git {
+            self.look_at_git(cx);
+        }
         if hidden != old.show_hidden {
             self.set_hidden(hidden, cx);
         }
@@ -763,6 +891,9 @@ impl Folder {
 
     pub fn start_renaming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((place, entry)) = self.at_cursor() else { return };
+        if state::refuses(&place.source, cx) {
+            return;
+        }
         let Some(name) = place.path.file_name().map(OsStr::to_os_string) else { return };
         let Some(shown) = name.to_str().map(str::to_string) else {
             return toast(Tone::Bad, "This name has characters that can't be typed here", None, cx);
@@ -809,6 +940,7 @@ impl Folder {
         self.after(work, cx, move |_, cx| {
             let jobs = yonder(cx).jobs.clone();
             let what = format!("Renamed to “{new}”");
+            state::change_tags(|tags| tags.moved(&[(from.clone(), to.clone())]), cx);
             jobs.update(cx, |jobs, _| jobs.undo.push(crate::jobs::Undo::PutBack { items: vec![(to, from)], what }));
         });
     }
@@ -838,7 +970,7 @@ impl Folder {
 
     /// Makes a folder or an empty file with a free name, and lets the person type the real one.
     pub fn make(&mut self, dir: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.problem.is_some() {
+        if self.problem.is_some() || state::refuses(&self.place.source, cx) {
             return;
         }
         let base = if dir { "New folder" } else { "New file.txt" };

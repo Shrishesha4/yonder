@@ -2,7 +2,6 @@
 //! made from this one table.
 
 use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, NoAction, SharedString};
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
 pub struct Command {
@@ -40,6 +39,7 @@ commands! {
     FullQuickLook "full_quick_look" "Files" "Quick look with the system's viewer" Files ["alt-space"] [],
     Edit "edit" "Files" "Edit" Files ["cmd-e" "f4"] ["ctrl-e" "f4"],
     Rename "rename" "Files" "Rename" Files ["f2" "shift-enter"] ["f2"],
+    RenameMany "rename_many" "Files" "Rename several at once" Files ["cmd-shift-r"] ["ctrl-shift-r"],
     NewFolder "new_folder" "Files" "New folder" Yonder ["cmd-shift-n"] ["ctrl-shift-n"],
     NewFile "new_file" "Files" "New file" Yonder ["cmd-alt-n"] ["ctrl-alt-n"],
     Copy "copy" "Files" "Copy" Files ["cmd-c"] ["ctrl-c"],
@@ -50,6 +50,10 @@ commands! {
     MoveToOther "move_to_other" "Files" "Move to the other half" Files ["f6"] ["shift-f6"],
     Duplicate "duplicate" "Files" "Duplicate" Files ["cmd-d"] ["ctrl-d"],
     CopyPath "copy_path" "Files" "Copy path" Files ["cmd-alt-c"] ["ctrl-alt-c"],
+    Extract "extract" "Files" "Unpack" Files ["cmd-alt-e"] ["ctrl-alt-e"],
+    Compress "compress" "Files" "Pack into an archive" Files ["cmd-alt-a"] ["ctrl-alt-a"],
+    PickColour "colour" "Files" "Give a colour" Files ["cmd-alt-l"] ["ctrl-alt-l"],
+    EditNote "note" "Files" "Write a note" Files ["cmd-alt-o"] ["ctrl-alt-o"],
     Trash "trash" "Files" "Move to the trash" Files ["cmd-backspace"] ["delete"],
     Delete "delete" "Files" "Delete for good" Files ["cmd-alt-backspace"] ["shift-delete"],
     Undo "undo" "Files" "Undo" Files ["cmd-z"] ["ctrl-z"],
@@ -65,11 +69,14 @@ commands! {
     Parent "parent" "Go" "Enclosing folder" Files ["cmd-up"] ["alt-up" "backspace"],
     GoTo "go_to" "Go" "Go to a folder or server" Yonder ["cmd-l" "cmd-shift-g"] ["ctrl-l"],
     Find "find" "Go" "Find files below this folder" Yonder ["cmd-p"] ["ctrl-p"],
+    SearchInside "search_inside" "Go" "Search inside files" Yonder ["cmd-shift-f"] ["ctrl-shift-f"],
     FocusFilter "filter" "Go" "Filter this folder" Yonder ["cmd-f"] ["ctrl-f"],
     GoHome "home" "Go" "Home folder" Yonder ["cmd-shift-h"] ["alt-home"],
+    Tagged "tagged" "Go" "Files with a colour or a note" Yonder [] [],
     Refresh "refresh" "Go" "Refresh" Yonder ["cmd-r"] ["ctrl-r" "f5"],
     Admin "admin" "Go" "Administrator mode" Yonder ["ctrl-cmd-a"] ["ctrl-shift-a"],
-    Disconnect "disconnect" "Go" "Disconnect from this server" Yonder [] [],
+    ReadOnly "read_only" "Go" "Read-only here, or not" Yonder [] [],
+    Disconnect "disconnect" "Go" "Disconnect" Yonder [] [],
 
     AsList "as_list" "View" "As a list" Yonder ["cmd-alt-1"] ["ctrl-alt-1"],
     AsGrid "as_grid" "View" "As a grid" Yonder ["cmd-alt-2"] ["ctrl-alt-2"],
@@ -87,8 +94,15 @@ commands! {
     UsualSize "usual_size" "View" "Usual text size" Yonder ["cmd-0"] ["ctrl-0"],
     FullScreen "full_screen" "View" "Full screen" Yonder ["ctrl-cmd-f"] ["f11"],
 
+    Follow "follow" "Tools" "Follow a log live" Files ["cmd-alt-f"] ["ctrl-alt-f"],
+    Compare "compare" "Tools" "Compare two folders" Yonder ["cmd-shift-c"] ["ctrl-shift-c"],
+    DiskMap "disk_map" "Tools" "See what fills this folder" Yonder ["cmd-shift-m"] ["ctrl-shift-m"],
+    Duplicates "duplicates" "Tools" "Find duplicates below this folder" Yonder ["cmd-shift-u"] ["ctrl-shift-u"],
+    OwnCommands "own_commands" "Tools" "Your own commands" Yonder [] [],
+
     SaveView "save_view" "Places" "Save this view" Yonder ["cmd-shift-d"] ["ctrl-shift-d"],
     AddFavourite "add_favourite" "Places" "Add to favourites" Yonder ["ctrl-cmd-t"] ["ctrl-shift-b"],
+    AddStorage "add_storage" "Places" "Add S3 or R2 storage" Yonder [] [],
 
     NewTab "new_tab" "Window" "New tab" Yonder ["cmd-t"] ["ctrl-t"],
     CloseTab "close_tab" "Window" "Close tab" Yonder ["cmd-w"] ["ctrl-w"],
@@ -101,6 +115,8 @@ commands! {
     Settings "settings" "Window" "Settings" Yonder ["cmd-,"] ["ctrl-,"],
     Storage "storage" "Window" "Caches and storage" Yonder [] [],
     Shortcuts "shortcuts" "Window" "Keyboard shortcuts" Yonder ["cmd-/"] ["ctrl-/"],
+    Welcome "welcome" "Window" "Access and new versions" Yonder [] [],
+    LookForUpdates "look_for_updates" "Window" "Look for a new version" Yonder [] [],
     About "about" "Window" "About Yonder" Yonder [] [],
     Quit "quit" "Window" "Quit Yonder" Yonder ["cmd-q"] ["ctrl-q"],
 
@@ -126,6 +142,16 @@ commands! {
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = yonder, no_json)]
 pub struct ToTab(pub usize);
+
+/// Opens a web page of ours in the browser.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = yonder, no_json)]
+pub struct OpenPage(pub SharedString);
+
+/// Runs one of the person's own commands on the selected files, by its place in the settings.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = yonder, no_json)]
+pub struct RunOwn(pub usize);
 
 const VIM: &[(&str, &str)] = &[
     ("j", "down"),
@@ -165,8 +191,14 @@ impl Command {
     }
 }
 
+/// Whether keys are written so that they can be used.
+pub fn is_shortcut(keys: &str, cx: &App) -> bool {
+    KeyBinding::load(keys, Box::new(Cancel), None, false, None::<SharedString>, cx).is_ok()
+}
+
 /// Sets all keys. Tells which of the person's own can't be understood.
-pub fn bind(own: &BTreeMap<String, String>, vim: bool, cx: &mut App) -> Vec<String> {
+pub fn bind(settings: &yonder_core::config::Settings, cx: &mut App) -> Vec<String> {
+    let (own, vim) = (&settings.keys, settings.vim_keys);
     let mut problems = Vec::new();
     let mut keys = crate::input::keys();
     let context = |text: &str| Rc::new(KeyBindingContextPredicate::parse(text).expect("a context"));
@@ -187,6 +219,12 @@ pub fn bind(own: &BTreeMap<String, String>, vim: bool, cx: &mut App) -> Vec<Stri
     if vim {
         for (key, name) in VIM {
             add(key, (find(name).expect("a command").build)(), "Files", cx);
+        }
+    }
+    for (at, command) in settings.commands.iter().enumerate() {
+        let Some(key) = command.keys.as_deref().filter(|k| !k.is_empty()) else { continue };
+        if !add(key, Box::new(RunOwn(at)), "Files", cx) {
+            problems.push(format!("{key}: {}", command.name));
         }
     }
     for (key, name) in own {

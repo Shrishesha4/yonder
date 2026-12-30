@@ -10,6 +10,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub struct Local;
 
+/// Whether reading it would first download it.
+pub fn is_only_in_the_cloud(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    return std::os::macos::fs::MetadataExt::st_flags(meta) & 0x4000_0000 != 0; // SF_DATALESS
+    #[cfg(windows)]
+    return std::os::windows::fs::MetadataExt::file_attributes(meta) & 0x0040_0000 != 0; // RECALL_ON_DATA_ACCESS
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 fn seconds(time: io::Result<SystemTime>) -> i64 {
     match time {
         Ok(t) => match t.duration_since(UNIX_EPOCH) {
@@ -316,8 +329,13 @@ impl Fs for Local {
         Ok(data)
     }
 
-    fn reader(&self, path: &Path) -> io::Result<Box<dyn Read + Send>> {
-        Ok(Box::new(File::open(path)?))
+    fn reader_at(&self, path: &Path, at: u64) -> io::Result<Box<dyn Read + Send>> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = File::open(path)?;
+        if at > 0 {
+            file.seek(SeekFrom::Start(at))?;
+        }
+        Ok(Box::new(file))
     }
 
     fn make_dir(&self, path: &Path) -> io::Result<()> {
@@ -336,6 +354,14 @@ impl Fs for Local {
 
     fn overwrite(&self, path: &Path) -> io::Result<Box<dyn Sink>> {
         let file = File::options().write(true).truncate(true).open(path)?;
+        Ok(Box::new(FileSink(BufWriter::with_capacity(256 * 1024, file))))
+    }
+
+    fn append(&self, path: &Path, at: u64) -> io::Result<Box<dyn Sink>> {
+        use std::io::{Seek, SeekFrom};
+        let mut file = File::options().write(true).open(path)?;
+        file.set_len(at)?;
+        file.seek(SeekFrom::Start(at))?;
         Ok(Box::new(FileSink(BufWriter::with_capacity(256 * 1024, file))))
     }
 

@@ -3,15 +3,16 @@
 use crate::folder_view::{Dragged, drop_target};
 use crate::icons::{Icon, icon};
 use crate::menu::{self, Item};
-use crate::pane::mark_of;
+use crate::pane::{icon_of, mark_of};
 use crate::shell::Shell;
-use crate::state::{change_places, change_settings, off, yonder};
+use crate::state::{Tone, change_places, change_settings, off, toast, yonder};
 use crate::style::{Ui, ui};
 use crate::widgets::{command_tool, scrollbar, tip, tool};
 use gpui::{prelude::*, *};
 use std::rc::Rc;
 use yonder_core::config::View;
 use yonder_core::local::Volume;
+use yonder_core::tags::Colour;
 use yonder_core::{Location, Source, text};
 
 pub struct Sidebar {
@@ -222,64 +223,147 @@ impl Sidebar {
         views.into_iter().enumerate().map(row).collect()
     }
 
+    /// A server, a container or a storage
+    fn far(&self, id: ElementId, place: Location, about: String, ui: &Rc<Ui>, cx: &mut Context<Self>) -> AnyElement {
+        let source = place.source.clone();
+        let connected = yonder(cx).hub.is_open(&source);
+        let locked = yonder(cx).hub.locks.has(&source);
+        let on = self.here.as_ref().is_some_and(|h| h.source.same_machine(&source));
+        let menu_place = place.clone();
+        let row = self
+            .entry(
+                id,
+                icon_of(&source),
+                if connected { ui.remote } else { ui.muted },
+                source.label().to_string(),
+                on,
+                ui,
+            )
+            .tooltip(tip(if locked { format!("{about}\nYonder changes nothing here") } else { about }))
+            .when(locked, |d| d.child(icon(Icon::lock, px(12.), ui.warning)))
+            .when(connected, |d| d.child(div().size(px(6.)).rounded_full().bg(ui.success)))
+            .on_click({
+                let place = place.clone();
+                move |e, window, cx| Shell::go(place.clone(), e.modifiers().secondary(cx), window, cx)
+            })
+            .on_mouse_down(MouseButton::Right, move |e, window, cx| {
+                let items = Self::far_menu(menu_place.clone(), connected, locked);
+                menu::open(e.position, items, window, cx);
+            });
+        if connected { drop_target(row, place, ui).into_any_element() } else { row.into_any_element() }
+    }
+
+    fn far_menu(place: Location, connected: bool, locked: bool) -> Vec<Item> {
+        let source = place.source.clone();
+        let mut items = vec![Item::run("Open in a new tab", Icon::plus, {
+            let place = place.clone();
+            move |window, cx| Shell::go(place.clone(), true, window, cx)
+        })];
+        if !source.is_storage() {
+            let root = Location::new(source.with_root(true), "/");
+            items.push(Item::run("Open as administrator", Icon::shield, move |window, cx| {
+                Shell::go(root.clone(), true, window, cx)
+            }));
+            items.push(Item::run("Open a terminal", Icon::terminal, move |_, cx| crate::system::terminal(&place, cx)));
+        }
+        if let Source::Docker { name, .. } = &source {
+            let name = name.to_string();
+            items.push(Item::run("Follow its log", Icon::log, move |window, cx| {
+                crate::log_view::container(&name, window, cx)
+            }));
+        }
+        items.push(Item::Line);
+        items.push(
+            Item::run("Read-only", Icon::lock, {
+                let source = source.clone();
+                move |_, cx| set_read_only(&source, !locked, cx)
+            })
+            .ticked(locked),
+        );
+        if connected {
+            let source = source.clone();
+            items.push(Item::run("Disconnect", Icon::eject, move |_, cx| {
+                yonder(cx).hub.close(&source);
+                cx.refresh_windows();
+            }));
+        }
+        if let Source::S3 { account } = &source {
+            let account = account.to_string();
+            items.push(Item::run("Remove this storage", Icon::close, move |_, cx| {
+                crate::accounts::remove(&account, cx)
+            }));
+        }
+        items
+    }
+
     fn servers(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let hosts = yonder(cx).hosts.clone();
-        let hub = yonder(cx).hub.clone();
-        let here = self.here.as_ref().and_then(|h| h.source.host()).map(str::to_string);
-        let row = |(at, host): (usize, yonder_core::ssh::Host)| {
-            let source = Source::ssh(&host.name);
-            let connected = hub.is_open(&source);
-            let place = Location::new(source.clone(), "~");
+        let mut rows = Vec::new();
+        let settings = yonder(cx).settings.clone();
+        for (at, host) in yonder(cx).hosts.clone().into_iter().enumerate().filter(|_| settings.ssh.enabled) {
             let about = match (&host.user, &host.address) {
                 (Some(user), Some(address)) => format!("{user}@{address}"),
                 (None, Some(address)) => address.clone(),
                 _ => host.name.clone(),
             };
-            let on = here.as_deref() == Some(&host.name);
-            let name = host.name.clone();
-            let menu_place = place.clone();
-            let row = self
-                .entry(
-                    ("server", at),
-                    Icon::server,
-                    if connected { ui.remote } else { ui.muted },
-                    host.name.clone(),
-                    on,
-                    ui,
-                )
-                .tooltip(tip(about))
-                .when(connected, |d| d.child(div().size(px(6.)).rounded_full().bg(ui.success)))
-                .on_click({
-                    let place = place.clone();
-                    move |e, window, cx| Shell::go(place.clone(), e.modifiers().secondary(cx), window, cx)
-                })
-                .on_mouse_down(MouseButton::Right, move |e, window, cx| {
-                    let (place, name) = (menu_place.clone(), name.clone());
-                    let root = Location::new(place.source.with_root(true), "/");
-                    let mut items = vec![
-                        Item::run("Open in a new tab", Icon::plus, move |window, cx| {
-                            Shell::go(place.clone(), true, window, cx)
-                        }),
-                        Item::run("Open as administrator", Icon::shield, move |window, cx| {
-                            Shell::go(root.clone(), true, window, cx)
-                        }),
-                        Item::run("Open a terminal", Icon::terminal, {
-                            let name = name.clone();
-                            move |_, cx| crate::system::terminal(&Location::new(Source::ssh(&name), "~"), cx)
-                        }),
-                    ];
-                    if connected {
-                        items.push(Item::Line);
-                        items.push(Item::run("Disconnect", Icon::eject, move |_, cx| {
-                            yonder(cx).hub.close(&name);
-                            cx.refresh_windows();
-                        }));
+            let place = Location::new(Source::ssh(&host.name), "~");
+            rows.push(self.far(("server", at).into(), place, about, ui, cx));
+        }
+        for (at, storage) in settings.storage.iter().enumerate() {
+            let host = storage.endpoint.as_deref().unwrap_or("Amazon S3");
+            let about = host.trim_start_matches("https://").to_string();
+            let place = Location::new(Source::s3(&storage.name), "/");
+            rows.push(self.far(("storage", at).into(), place, about, ui, cx));
+        }
+        if settings.docker.enabled {
+            match yonder(cx).containers.clone() {
+                Err(why) => rows.push(hint(why, ui)),
+                Ok(all) if all.is_empty() => rows.push(hint("No container is running.", ui)),
+                Ok(all) => {
+                    for (at, container) in all.into_iter().enumerate() {
+                        let mut about = container.image.clone();
+                        if let Some(project) = &container.project {
+                            about = format!("{project}: {about}");
+                        }
+                        let place = Location::new(Source::docker(&container.name), "/");
+                        rows.push(self.far(("container", at).into(), place, about, ui, cx));
                     }
-                    menu::open(e.position, items, window, cx);
-                });
-            if connected { drop_target(row, place, ui).into_any_element() } else { row.into_any_element() }
+                }
+            }
+        }
+        rows
+    }
+
+    /// The colours that are in use
+    fn tags(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let row = |colour: Colour| {
+            let count = yonder(cx).tags.with_colour(colour).len();
+            (count > 0).then(|| {
+                div()
+                    .id(("tag", colour as usize))
+                    .role(Role::ListItem)
+                    .aria_label(colour.label())
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(ui.row)
+                    .px(px(8.))
+                    .rounded(ui.inner())
+                    .hover(|d| d.bg(ui.hover))
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().size(px(10.)).rounded_full().bg(ui.tag(colour))),
+                    )
+                    .child(div().flex_1().child(colour.label()))
+                    .child(div().text_size(ui.small()).text_color(ui.muted).child(text::count(count)))
+                    .on_click(move |_, window, cx| Shell::show_tagged(Some(colour), window, cx))
+                    .into_any_element()
+            })
         };
-        hosts.into_iter().enumerate().map(row).collect()
+        Colour::ALL.iter().filter_map(|c| row(*c)).collect()
     }
 
     fn disks(&self, ui: &Rc<Ui>, _: &mut Context<Self>) -> Vec<AnyElement> {
@@ -331,6 +415,46 @@ impl Sidebar {
     }
 }
 
+fn hint(text: impl Into<SharedString>, ui: &Rc<Ui>) -> AnyElement {
+    div().px(px(8.)).pb_1().text_size(ui.small()).text_color(ui.muted).child(text.into()).into_any_element()
+}
+
+pub fn set_read_only(source: &Source, on: bool, cx: &mut App) {
+    let place = Location::new(source.with_root(false), "/");
+    change_settings(
+        |s| {
+            s.read_only.retain(|p| !p.source.same_machine(source));
+            if on {
+                s.read_only.push(place);
+            }
+        },
+        cx,
+    );
+    let text = if on {
+        format!("Yonder changes nothing on {} any more", source.label())
+    } else {
+        format!("Yonder may change things on {} again", source.label())
+    };
+    toast(Tone::Good, text, None, cx);
+}
+
+/// What the list of servers can hold
+fn more_places(e: &ClickEvent, window: &mut Window, cx: &mut App) {
+    let settings = &yonder(cx).settings;
+    let (ssh, docker) = (settings.ssh.enabled, settings.docker.enabled);
+    let items = vec![
+        Item::run("Show SSH servers", Icon::server, move |_, cx| change_settings(|s| s.ssh.enabled = !ssh, cx))
+            .ticked(ssh),
+        Item::run("Show Docker containers", Icon::container, move |_, cx| {
+            change_settings(|s| s.docker.enabled = !docker, cx)
+        })
+        .ticked(docker),
+        Item::Line,
+        Item::command("add_storage", Icon::bucket),
+    ];
+    menu::open(e.position(), items, window, cx);
+}
+
 fn move_item<T>(list: &mut Vec<T>, from: usize, to: usize) {
     if from < list.len() && from != to {
         let item = list.remove(from);
@@ -342,37 +466,49 @@ impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = ui(cx);
         let (favourites, views, disks) = (self.favourites(&ui, cx), self.views(&ui, cx), self.disks(&ui, cx));
-        let ssh = yonder(cx).settings.ssh.enabled;
-        let servers = if ssh { self.servers(&ui, cx) } else { Vec::new() };
+        let tags = self.tags(&ui, cx);
+        let servers = self.servers(&ui, cx);
         let save = command_tool("save_view", Icon::plus, false, true, &ui).size(px(20.)).into_any_element();
-        let hint = |text: &'static str| {
-            div().px(px(8.)).pb_1().text_size(ui.small()).text_color(ui.muted).child(text).into_any_element()
-        };
+        let more = tool("more-places", Icon::plus, false, &ui)
+            .size(px(20.))
+            .aria_label("Servers, containers and storage")
+            .tooltip(tip("Servers, containers and storage"))
+            .on_click(more_places)
+            .into_any_element();
         let views = if views.is_empty() {
-            vec![hint("Save a folder with its filter and order, to come back to it.")]
+            vec![hint("Save a folder with its filter and order, to come back to it.", &ui)]
         } else {
             views
         };
-        let servers = match (ssh, servers.is_empty()) {
-            (true, true) => vec![hint("Your SSH configuration names no servers.")],
-            (true, false) => servers,
+        let settings = &yonder(cx).settings;
+        let offer = |id: &'static str, which: Icon, name: &'static str, about: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(ui.row)
+                .px(px(8.))
+                .rounded(ui.inner())
+                .text_color(ui.muted)
+                .hover(|d| d.bg(ui.hover).text_color(ui.text))
+                .child(icon(which, px(16.), ui.muted))
+                .child(name)
+                .tooltip(tip(about))
+        };
+        let servers = match (settings.ssh.enabled, servers.is_empty()) {
+            (_, false) => servers,
+            (true, true) => vec![hint("Your SSH configuration names no servers.", &ui)],
             // Off until someone wants it.
-            (false, _) => vec![
-                div()
-                    .id("enable-ssh")
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(ui.row)
-                    .px(px(8.))
-                    .rounded(ui.inner())
-                    .text_color(ui.muted)
-                    .hover(|d| d.bg(ui.hover).text_color(ui.text))
-                    .child(icon(Icon::server, px(16.), ui.muted))
-                    .child("Show SSH servers")
-                    .tooltip(tip("Reads the names in your SSH configuration. You can turn this off in the settings."))
-                    .on_click(|_, _, cx| change_settings(|s| s.ssh.enabled = true, cx))
-                    .into_any_element(),
+            (false, true) => vec![
+                offer(
+                    "enable-ssh",
+                    Icon::server,
+                    "Show SSH servers",
+                    "Reads the names in your SSH configuration. You can turn this off in the settings.",
+                )
+                .on_click(|_, _, cx| change_settings(|s| s.ssh.enabled = true, cx))
+                .into_any_element(),
             ],
         };
         let favourites_area = div()
@@ -404,7 +540,8 @@ impl Render for Sidebar {
                     .px(px(8.))
                     .child(favourites_area)
                     .child(self.section("Saved views", Some(save), views, &ui))
-                    .child(self.section("Servers", None, servers, &ui))
+                    .child(self.section("Servers", Some(more), servers, &ui))
+                    .when(!tags.is_empty(), |d| d.child(self.section("Colours", None, tags, &ui)))
                     .child(self.section("Disks", None, disks, &ui)),
             )
             .child(scrollbar("places-scroll", &self.scroll, &ui))

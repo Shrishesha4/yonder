@@ -1,14 +1,20 @@
 //! Copies, moves and deletions while they run, and how to take them back.
 
 use crate::commands;
-use crate::state::{Asking, Tone, off, toast, toast_with, yonder};
+use crate::state::{Asking, Tone, change_state, change_tags, off, toast, toast_with, yonder};
 use gpui::*;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
-use yonder_core::ops::{self, Action as Work, Outcome, Progress, Task as Order};
+use yonder_core::config::{self, Unfinished};
+use yonder_core::ops::{self, Action as Work, Choice, Outcome, Progress, Task as Order};
 use yonder_core::ssh::{Hub, Lane};
 use yonder_core::{Location, Source, text};
+
+/// Goes on with a copy that broke off, by the number of its job.
+#[derive(Clone, PartialEq, Debug, gpui::Action)]
+#[action(namespace = yonder, no_json)]
+pub struct GoOn(pub usize);
 
 pub struct Job {
     pub id: usize,
@@ -22,11 +28,27 @@ pub struct Job {
     /// Bytes per second, smoothed
     pub speed: f64,
     last: (Instant, u64),
+    /// What is written down while a copy to or from a server runs, in case Yonder or the computer stops
+    journal: Option<Unfinished>,
+    /// It broke off, and this is how to go on.
+    pub unfinished: Option<Unfinished>,
+}
+
+/// How to do a piece of work
+#[derive(Default)]
+pub struct How {
+    /// Decided already, so nobody is asked about what is in the way.
+    pub always: Option<Choice>,
+    /// Only a step of something else, which says itself how it went. Problems are always told.
+    pub quiet: bool,
+    pub then: Option<Then>,
 }
 
 pub enum Undo {
     /// Where things are now, and where they were
     PutBack { items: Vec<(Location, Location)>, what: String },
+    /// Names that were changed together, as they are now and as they were
+    Names { items: Vec<(Location, Location)>, what: String },
     /// Things that weren't there before
     Remove { items: Vec<Location>, what: String },
 }
@@ -39,6 +61,7 @@ pub struct Jobs {
     undoing: bool,
     next: usize,
     ticking: bool,
+    ticks: usize,
 }
 
 pub enum JobEvent {
@@ -51,6 +74,8 @@ pub enum JobEvent {
 impl EventEmitter<JobEvent> for Jobs {}
 
 pub type Then = Box<dyn FnOnce(&Outcome, &mut App)>;
+/// Told whether everything went well
+pub type AllDone = Box<dyn FnOnce(bool, &mut App)>;
 
 impl Job {
     pub fn is_running(&self) -> bool {
@@ -73,6 +98,10 @@ impl Job {
         let p = &self.progress;
         let (bytes, all) = (p.ticker.bytes.load(Relaxed), p.total_bytes.load(Relaxed));
         let (files, all_files) = (p.files.load(Relaxed) as usize, p.total_files.load(Relaxed) as usize);
+        if self.unfinished.is_some() {
+            let so_far = if bytes > 0 { format!(" after {}", text::size(bytes)) } else { String::new() };
+            return format!("Broke off{so_far}. It can go on where it stopped.");
+        }
         if self.ended.is_some() {
             let mut out = if self.stopped { "Stopped after ".to_string() } else { String::new() };
             out += &text::items(files);
@@ -83,6 +112,9 @@ impl Job {
                 out += &format!(", {} failed", text::count(self.problems.len()));
             }
             return out;
+        }
+        if let Some(note) = p.note.lock().clone() {
+            return note;
         }
         if all == 0 {
             return if all_files > 1 {
@@ -124,8 +156,50 @@ impl Jobs {
     }
 
     pub fn clear_finished(&mut self, cx: &mut Context<Self>) {
-        self.list.retain(Job::is_running);
+        self.list.retain(|j| j.is_running() || j.unfinished.is_some());
         cx.notify();
+    }
+
+    /// Writes down what isn't finished, so that it can go on after the next start.
+    fn write_down(&mut self, cx: &mut Context<Self>) {
+        for job in self.list.iter_mut().filter(|j| j.is_running()) {
+            if let Some(journal) = &mut job.journal {
+                journal.targets = job.progress.targets.lock().clone();
+                journal.parts = job.progress.parts.lock().iter().cloned().collect();
+                journal.parts.sort();
+            }
+        }
+        let open = |j: &Job| if j.is_running() { j.journal.clone() } else { j.unfinished.clone() };
+        let all: Vec<Unfinished> = self.list.iter().filter_map(open).collect();
+        if yonder(cx).state.unfinished != all {
+            change_state(|s| s.unfinished = all, cx);
+        }
+    }
+
+    fn add(&mut self, title: String, into: Option<Location>, progress: Arc<Progress>) -> &mut Job {
+        self.next += 1;
+        let now = Instant::now();
+        self.list.push(Job {
+            id: self.next,
+            title,
+            into,
+            progress,
+            started: now,
+            ended: None,
+            problems: Vec::new(),
+            stopped: false,
+            speed: 0.0,
+            last: (now, 0),
+            journal: None,
+            unfinished: None,
+        });
+        let idle = |j: &Job| !j.is_running() && j.unfinished.is_none();
+        if self.list.iter().filter(|j| idle(j)).count() > 20
+            && let Some(at) = self.list.iter().position(idle)
+        {
+            self.list.remove(at);
+        }
+        self.list.last_mut().expect("it was just added")
     }
 
     pub fn stop(&mut self, id: usize) {
@@ -151,6 +225,11 @@ impl Jobs {
                             job.last = (now, bytes);
                         }
                     }
+                    this.ticks += 1;
+                    if this.ticks.is_multiple_of(20) && this.list.iter().any(|j| j.is_running() && j.journal.is_some())
+                    {
+                        this.write_down(cx);
+                    }
                     cx.notify();
                     this.ticking = this.running() > 0;
                     this.ticking
@@ -164,41 +243,102 @@ impl Jobs {
     }
 }
 
-fn begin(title: String, into: Option<Location>, progress: Arc<Progress>, cx: &mut App) -> usize {
+/// Brings back copies that hadn't finished when Yonder ended.
+pub fn recall(cx: &mut App) {
+    let left = yonder(cx).state.unfinished.clone();
+    if left.is_empty() {
+        return;
+    }
+    let titles: Vec<String> = left
+        .iter()
+        .map(|u| {
+            let doing = if u.moving { "Moving" } else { "Copying" };
+            format!("{doing} {} to {}", named(&u.items), yonder(cx).name_of(&u.into))
+        })
+        .collect();
+    let text = match &titles[..] {
+        [one] => format!("{one} isn't finished"),
+        many => format!("{} copies aren't finished", many.len()),
+    };
     let jobs = yonder(cx).jobs.clone();
-    jobs.update(cx, |jobs, cx| {
-        jobs.next += 1;
-        let now = Instant::now();
-        jobs.list.push(Job {
-            id: jobs.next,
-            title,
-            into,
-            progress,
-            started: now,
-            ended: None,
-            problems: Vec::new(),
-            stopped: false,
-            speed: 0.0,
-            last: (now, 0),
-        });
-        let finished = jobs.list.iter().filter(|j| !j.is_running()).count();
-        if finished > 20
-            && let Some(at) = jobs.list.iter().position(|j| !j.is_running())
-        {
-            jobs.list.remove(at);
+    jobs.update(cx, |jobs, _| {
+        for (title, unfinished) in titles.into_iter().zip(left) {
+            let job = jobs.add(title, Some(unfinished.into.clone()), Default::default());
+            (job.ended, job.unfinished) = (Some(Instant::now()), Some(unfinished));
         }
-        jobs.tick(cx);
+    });
+    toast(Tone::Plain, text, Some(("Show".into(), Box::new(commands::ToggleTransfers))), cx);
+}
+
+/// Goes on with a copy that broke off.
+pub fn go_on(id: usize, cx: &mut App) {
+    let jobs = yonder(cx).jobs.clone();
+    let found = jobs.update(cx, |jobs, _| {
+        let at = jobs.list.iter().position(|j| j.id == id && j.unfinished.is_some())?;
+        jobs.list.remove(at).unfinished
+    });
+    if let Some(unfinished) = found {
+        start(Order::again(unfinished), cx);
+    }
+}
+
+/// Nobody wants the rest of a copy any more, so its incomplete files go too.
+pub fn give_up(id: usize, cx: &mut App) {
+    let jobs = yonder(cx).jobs.clone();
+    let found = jobs.update(cx, |jobs, cx| {
+        let at = jobs.list.iter().position(|j| j.id == id && j.unfinished.is_some())?;
+        let found = jobs.list.remove(at).unfinished;
+        jobs.write_down(cx);
         cx.notify();
-        jobs.next
+        found
+    });
+    if let Some(unfinished) = found {
+        clean_up(unfinished, cx);
+    }
+}
+
+fn clean_up(unfinished: Unfinished, cx: &mut App) {
+    if unfinished.parts.is_empty() {
+        return;
+    }
+    let hub = yonder(cx).hub.clone();
+    let work = off(move || ops::forget(&hub, &unfinished));
+    cx.spawn(async move |cx| {
+        if let Err(e) = work.await {
+            let text = format!("An incomplete file couldn't be removed: {}", crate::folder::plain(&e));
+            cx.update(|cx| toast(Tone::Bad, text, None, cx));
+        }
     })
+    .detach();
 }
 
 /// Copies, moves or deletes, and shows how it goes.
 pub fn start(order: Order, cx: &mut App) {
-    start_then(order, None, cx)
+    start_how(order, How::default(), cx)
 }
 
-pub fn start_then(order: Order, then: Option<Then>, cx: &mut App) {
+/// A step of something that says itself how it went.
+pub fn start_then(order: Order, then: Then, cx: &mut App) {
+    start_how(order, How { quiet: true, then: Some(then), ..Default::default() }, cx)
+}
+
+/// One after the other, for as long as nothing goes wrong. Tells at the end whether everything went well.
+pub fn start_all(mut orders: Vec<Order>, always: Choice, done: AllDone, cx: &mut App) {
+    if orders.is_empty() {
+        return done(true, cx);
+    }
+    let first = orders.remove(0);
+    let then: Then = Box::new(move |outcome, cx| {
+        if outcome.problems.is_empty() && !outcome.stopped && outcome.unfinished.is_none() {
+            start_all(orders, always, done, cx)
+        } else {
+            done(false, cx)
+        }
+    });
+    start_how(first, How { always: Some(always), quiet: true, then: Some(then) }, cx)
+}
+
+pub fn start_how(order: Order, how: How, cx: &mut App) {
     if order.items.is_empty() {
         return;
     }
@@ -207,24 +347,55 @@ pub fn start_then(order: Order, then: Option<Then>, cx: &mut App) {
         Work::Move => ("Moving", "Moved"),
         Work::Trash => ("Moving to the trash:", "Moved to the trash:"),
         Work::Delete => ("Deleting", "Deleted"),
+        Work::Rename => ("Renaming", "Renamed"),
+        Work::Extract => ("Unpacking", "Unpacked"),
+        Work::Compress(_) => ("Packing", "Packed"),
     };
     let what = named(&order.items);
     let mut title = format!("{doing} {what}");
-    if let Some(into) = &order.into {
+    let copies = matches!(order.action, Work::Copy | Work::Move);
+    if let Some(into) = order.into.as_ref().filter(|_| copies) {
         title += &format!(" to {}", yonder(cx).name_of(into));
     }
+    // Copies of server files that are only looked at can be fetched again.
+    let far = |l: &Location| l.source.is_remote();
+    let passing =
+        order.into.as_ref().is_some_and(|i| i.source == Source::LOCAL && i.path.starts_with(config::cache_dir()));
+    let journal = match &order.into {
+        Some(into) if copies && !passing && (far(into) || order.items.iter().any(far)) => Some(Unfinished {
+            moving: order.action == Work::Move,
+            items: order.items.clone(),
+            into: into.clone(),
+            targets: order.targets.clone(),
+            parts: order.again.iter().flat_map(|a| a.parts.clone()).collect(),
+        }),
+        _ => None,
+    };
     let progress = Arc::new(Progress::default());
-    let id = begin(title, order.into.clone(), progress.clone(), cx);
+    let jobs = yonder(cx).jobs.clone();
+    let id = jobs.update(cx, |jobs, cx| {
+        let job = jobs.add(title, order.into.clone(), progress.clone());
+        job.journal = journal;
+        let id = job.id;
+        jobs.tick(cx);
+        cx.notify();
+        id
+    });
     let (hub, asker) = (yonder(cx).hub.clone(), yonder(cx).asker());
     let mut changed: Vec<Location> = order.into.iter().cloned().collect();
     if order.action != Work::Copy {
         changed.extend(order.items.iter().filter_map(Location::parent));
     }
+    changed.extend(order.targets.iter().filter_map(|(_, to)| to.parent()));
     changed.sort();
     changed.dedup();
     let action = order.action;
+    let How { always, quiet, then } = how;
     let work = off(move || {
         let judge = |clash: &ops::Clash| {
+            if let Some(always) = always {
+                return Some((always, true));
+            }
             let (tx, rx) = crossbeam_channel::bounded(1);
             asker.unbounded_send(Asking::Clash(Box::new(clash.clone()), tx)).ok()?;
             rx.recv().ok().flatten()
@@ -232,9 +403,16 @@ pub fn start_then(order: Order, then: Option<Then>, cx: &mut App) {
         ops::run(&hub, &order, &progress, &judge)
     });
     cx.spawn(async move |cx| {
-        let outcome = work.await;
+        let mut outcome = work.await;
         cx.update(|cx| {
-            finished(id, action, &format!("{done} {what}"), &outcome, changed, then.is_none(), cx);
+            if passing && let Some(rest) = outcome.unfinished.take() {
+                clean_up(rest, cx);
+            }
+            let said = match (action, &outcome.done[..]) {
+                (Work::Compress(_), [(_, Some(made))]) => format!("{done} {what} into “{}”", made.name()),
+                _ => format!("{done} {what}"),
+            };
+            finished(id, action, &said, &outcome, changed, quiet, cx);
             if let Some(then) = then {
                 then(&outcome, cx);
             }
@@ -243,33 +421,49 @@ pub fn start_then(order: Order, then: Option<Then>, cx: &mut App) {
     .detach();
 }
 
-fn finished(id: usize, action: Work, said: &str, outcome: &Outcome, changed: Vec<Location>, tell: bool, cx: &mut App) {
+fn finished(id: usize, action: Work, said: &str, outcome: &Outcome, changed: Vec<Location>, quiet: bool, cx: &mut App) {
     let jobs = yonder(cx).jobs.clone();
     let mut took = Duration::ZERO;
+    let there = |(from, to): &(Location, Option<Location>)| Some((from.clone(), to.clone()?));
+    let went: Vec<(Location, Location)> = outcome.done.iter().filter_map(there).collect();
+    match action {
+        Work::Move | Work::Trash | Work::Rename => change_tags(|tags| tags.moved(&went), cx),
+        Work::Delete => {
+            let gone: Vec<Location> = outcome.done.iter().map(|(from, _)| from.clone()).collect();
+            change_tags(|tags| tags.removed(&gone), cx);
+        }
+        _ => {}
+    }
     jobs.update(cx, |jobs, cx| {
         if let Some(job) = jobs.list.iter_mut().find(|j| j.id == id) {
             job.ended = Some(Instant::now());
             job.problems = outcome.problems.clone();
             job.stopped = outcome.stopped;
+            job.unfinished = outcome.unfinished.clone();
             took = job.started.elapsed();
         }
+        jobs.write_down(cx);
         let undo = undo_of(action, said, outcome);
-        if tell && let Some(undo) = undo {
+        if !quiet && let Some(undo) = undo {
             jobs.undo.push(undo);
             if jobs.undo.len() > 50 {
                 jobs.undo.remove(0);
             }
         }
         cx.emit(JobEvent::Changed(changed));
-        if matches!(action, Work::Copy | Work::Move) {
-            cx.emit(JobEvent::Arrived(outcome.done.iter().filter_map(|(_, to)| to.clone()).collect()));
+        if !matches!(action, Work::Trash | Work::Delete) {
+            cx.emit(JobEvent::Arrived(went.into_iter().map(|(_, to)| to).collect()));
         }
         cx.notify();
     });
-    if !tell && outcome.problems.is_empty() {
+    if quiet && outcome.problems.is_empty() && outcome.unfinished.is_none() {
         return;
     }
-    if let Some((place, problem)) = outcome.problems.first() {
+    if outcome.unfinished.is_some() {
+        let detail = outcome.problems.first().map(|(_, why)| why.clone().into());
+        let button: (SharedString, Box<dyn gpui::Action>) = ("Continue".into(), Box::new(GoOn(id)));
+        toast_with(Tone::Bad, "The copy broke off, and can go on later", detail, Some(button), cx);
+    } else if let Some((place, problem)) = outcome.problems.first() {
         let detail = format!("{}: {problem}", place.name());
         let more = match outcome.problems.len() {
             1 => detail,
@@ -309,16 +503,17 @@ fn undo_of(action: Work, what: &str, outcome: &Outcome) -> Option<Undo> {
         return None;
     }
     let what = what.to_string();
+    let back = || {
+        let items: Vec<_> = outcome.done.iter().filter_map(|(from, to)| Some((to.clone()?, from.clone()))).collect();
+        (items.len() == outcome.done.len()).then_some(items)
+    };
     match action {
-        Work::Copy => {
+        Work::Copy | Work::Extract | Work::Compress(_) => {
             let items = outcome.done.iter().filter_map(|(_, to)| to.clone()).collect();
             Some(Undo::Remove { items, what })
         }
-        Work::Move | Work::Trash => {
-            let items: Vec<_> =
-                outcome.done.iter().filter_map(|(from, to)| Some((to.clone()?, from.clone()))).collect();
-            (items.len() == outcome.done.len()).then_some(Undo::PutBack { items, what })
-        }
+        Work::Move | Work::Trash => Some(Undo::PutBack { items: back()?, what }),
+        Work::Rename => Some(Undo::Names { items: back()?, what }),
         Work::Delete => None,
     }
 }
@@ -349,7 +544,16 @@ pub fn undo(cx: &mut App) -> Option<Vec<Location>> {
                     toast(Tone::Good, format!("Undone: {what}"), None, cx);
                 }
             });
-            start_then(Order { action: Work::Trash, items, into: None }, Some(then), cx);
+            start_then(Order::new(Work::Trash, items, None), then, cx);
+        }
+        Undo::Names { items, what } => {
+            let then: Then = Box::new(move |outcome, cx| {
+                if outcome.problems.is_empty() {
+                    toast(Tone::Good, format!("Undone: {what}"), None, cx);
+                }
+            });
+            let now = items.iter().map(|(now, _)| now.clone()).collect();
+            start_then(Order { targets: items, ..Order::new(Work::Rename, now, None) }, then, cx);
         }
         Undo::PutBack { items, what } => {
             let hub = yonder(cx).hub.clone();
@@ -357,6 +561,7 @@ pub fn undo(cx: &mut App) -> Option<Vec<Location>> {
             changed.sort();
             changed.dedup();
             let count = items.len();
+            let all = items.clone();
             jobs.update(cx, |jobs, _| jobs.undoing = true);
             let work =
                 off(move || items.iter().filter_map(|(now, was)| put_back(&hub, now, was).err()).collect::<Vec<_>>());
@@ -367,6 +572,9 @@ pub fn undo(cx: &mut App) -> Option<Vec<Location>> {
                         jobs.undoing = false;
                         cx.emit(JobEvent::Changed(changed));
                     });
+                    if problems.is_empty() {
+                        change_tags(|tags| tags.moved(&all), cx);
+                    }
                     match problems.first() {
                         None => toast(Tone::Good, format!("Undone: {what}"), None, cx),
                         Some(first) => {
@@ -392,7 +600,7 @@ fn put_back(hub: &Hub, now: &Location, was: &Location) -> std::io::Result<()> {
         }
     }
     let into = was.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
-    let order = Order { action: Work::Move, items: vec![now.clone()], into: Some(into.clone()) };
+    let order = Order::new(Work::Move, vec![now.clone()], Some(into.clone()));
     let outcome = ops::run(hub, &order, &Progress::default(), &|_| Some((ops::Choice::KeepBoth, true)));
     if let Some((_, problem)) = outcome.problems.first() {
         return Err(std::io::Error::other(format!("{}: {problem}", was.name())));

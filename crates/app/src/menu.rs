@@ -4,14 +4,16 @@ use crate::commands::{self, *};
 use crate::folder::Folder;
 use crate::icons::{Icon, icon};
 use crate::shell::Shell;
-use crate::state::yonder;
+use crate::state::{set_tag, yonder};
 use crate::style::ui;
 use crate::system;
-use crate::widgets::{key, keys_of};
+use crate::widgets::{key, keys_of, tip};
 use gpui::{prelude::*, *};
 use std::rc::Rc;
+use yonder_core::archive::is_archive;
 use yonder_core::config::Layout;
 use yonder_core::sort::SortKey;
+use yonder_core::tags::Colour;
 use yonder_core::{Location, Source};
 
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -19,19 +21,37 @@ type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 #[derive(Clone)]
 pub enum Item {
     Line,
-    Do { name: SharedString, icon: Icon, keys: Option<&'static str>, on: bool, danger: bool, run: Run },
+    /// The seven colours to give to files, and which of them all have now
+    Colours(Vec<Location>, Option<Colour>),
+    Do {
+        name: SharedString,
+        icon: Icon,
+        color: Option<Hsla>,
+        keys: Option<&'static str>,
+        on: bool,
+        danger: bool,
+        run: Run,
+    },
 }
 
 impl Item {
     pub fn run(name: impl Into<SharedString>, icon: Icon, run: impl Fn(&mut Window, &mut App) + 'static) -> Self {
-        Item::Do { name: name.into(), icon, keys: None, on: false, danger: false, run: Rc::new(run) }
+        Item::Do { name: name.into(), icon, color: None, keys: None, on: false, danger: false, run: Rc::new(run) }
     }
 
     /// One of the commands, with its own name and keys.
     pub fn command(name: &'static str, icon: Icon) -> Self {
         let command = commands::find(name).expect("a command");
         let run = move |window: &mut Window, cx: &mut App| window.dispatch_action((command.build)(), cx);
-        Item::Do { name: command.title.into(), icon, keys: Some(name), on: false, danger: false, run: Rc::new(run) }
+        let (name, keys) = (command.title.into(), Some(name));
+        Item::Do { name, icon, color: None, keys, on: false, danger: false, run: Rc::new(run) }
+    }
+
+    pub fn colored(mut self, with: Hsla) -> Self {
+        if let Item::Do { color, .. } = &mut self {
+            *color = Some(with);
+        }
+        self
     }
 
     pub fn ticked(mut self, ticked: bool) -> Self {
@@ -115,7 +135,38 @@ impl Render for Menu {
             .enumerate()
             .map(|(at, item)| match item {
                 Item::Line => div().h(px(1.)).my_1().mx_2().bg(ui.border).into_any_element(),
-                Item::Do { name, icon: which, keys, on, danger, .. } => {
+                Item::Colours(places, now) => {
+                    let dots = Colour::ALL.iter().map(|&colour| {
+                        let (on, places) = (*now == Some(colour), places.clone());
+                        div()
+                            .id(("colour", colour as usize))
+                            .role(Role::MenuItem)
+                            .aria_label(colour.label())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded_full()
+                            .hover(|d| d.bg(ui.hover))
+                            .tooltip(tip(colour.label()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                set_tag(&places, |t| t.colour = (!on).then_some(colour), cx);
+                                this.close(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(14.))
+                                    .rounded_full()
+                                    .bg(ui.tag(colour))
+                                    .when(on, |d| d.child(icon(Icon::check, px(11.), white()))),
+                            )
+                    });
+                    div().flex().px_2().py(px(2.)).gap(px(2.)).children(dots).into_any_element()
+                }
+                Item::Do { name, icon: which, color: tint, keys, on, danger, .. } => {
                     let marked = self.marked == Some(at);
                     let color = if *danger { ui.danger } else { ui.text };
                     let keys = keys.and_then(|k| keys_of(commands::find(k).expect("a command"), cx));
@@ -142,7 +193,9 @@ impl Render for Menu {
                         .child(icon(
                             if *on { Icon::check } else { *which },
                             px(15.),
-                            if *danger {
+                            if let Some(tint) = tint {
+                                *tint
+                            } else if *danger {
                                 ui.danger
                             } else if *on {
                                 ui.accent
@@ -219,6 +272,9 @@ pub fn for_files(folder: &Folder, at: Point<Pixels>, window: &mut Window, cx: &m
         }
     }
     items.push(Item::command("quick_look", Icon::eye));
+    if one && !entry.is_dir() && !place.source.is_storage() {
+        items.push(Item::command("follow", Icon::log));
+    }
     items.push(Item::command("info", Icon::info));
     items.push(Item::Line);
     items.push(Item::command("cut", Icon::cut));
@@ -229,7 +285,21 @@ pub fn for_files(folder: &Folder, at: Point<Pixels>, window: &mut Window, cx: &m
         items.push(Item::command("copy_to_other", Icon::move_to));
         items.push(Item::command("move_to_other", Icon::move_to));
     }
-    items.push(Item::command("rename", Icon::pencil));
+    items.push(Item::command(if one { "rename" } else { "rename_many" }, Icon::pencil));
+    items.push(Item::Line);
+    if chosen.iter().all(|(p, e)| !e.is_dir() && is_archive(&p.name())) {
+        items.push(Item::command("extract", Icon::archive));
+    }
+    items.push(Item::command("compress", Icon::archive));
+    let own = crate::own::items(cx);
+    match own.len() {
+        0 => {}
+        1..=4 => items.extend(own),
+        _ => items.push(Item::run("Your commands…", Icon::play, move |window, cx| open(at, own.clone(), window, cx))),
+    }
+    items.push(Item::Line);
+    items.push(Item::Colours(chosen.iter().map(|(p, _)| p.clone()).collect(), shared_colour(&chosen, cx)));
+    items.push(Item::command("note", Icon::note));
     items.push(Item::Line);
     if entry.is_dir() {
         items.push(Item::command("measure", Icon::gauge));
@@ -244,6 +314,32 @@ pub fn for_files(folder: &Folder, at: Point<Pixels>, window: &mut Window, cx: &m
     }
     items.push(Item::command("delete", Icon::trash).danger());
     open(at, items, window, cx);
+}
+
+/// The colour that all of them have
+pub fn shared_colour(chosen: &[(Location, yonder_core::Entry)], cx: &App) -> Option<Colour> {
+    let of = |place: &Location| yonder(cx).tags.get(place).and_then(|t| t.colour);
+    let first = of(&chosen.first()?.0)?;
+    chosen.iter().all(|(p, _)| of(p) == Some(first)).then_some(first)
+}
+
+/// The colours by name, for those who use the keyboard
+pub fn colours(chosen: Vec<(Location, yonder_core::Entry)>, window: &mut Window, cx: &mut App) {
+    let now = shared_colour(&chosen, cx);
+    let places: Vec<Location> = chosen.into_iter().map(|(p, _)| p).collect();
+    let entry = |name: &'static str, colour: Option<Colour>| {
+        let places = places.clone();
+        Item::run(name, if colour.is_some() { Icon::tag } else { Icon::close }, move |_, cx| {
+            set_tag(&places, |t| t.colour = colour, cx)
+        })
+        .ticked(colour.is_some() && colour == now)
+    };
+    let ui = ui(cx);
+    let mut items: Vec<Item> = Colour::ALL.iter().map(|&c| entry(c.label(), Some(c)).colored(ui.tag(c))).collect();
+    items.push(Item::Line);
+    items.push(entry("No colour", None));
+    let size = window.viewport_size();
+    open(point(size.width / 2. - px(100.), size.height / 3.), items, window, cx);
 }
 
 /// For the folder itself.
@@ -267,12 +363,20 @@ pub fn for_folder(folder: &Folder, at: Point<Pixels>, window: &mut Window, cx: &
         Item::command("measure", Icon::gauge),
         Item::Line,
         Item::command("find", Icon::search),
+        Item::command("search_inside", Icon::text_search),
+        Item::command("disk_map", Icon::map),
+        Item::command("duplicates", Icon::twins),
+        Item::command("compare", Icon::compare),
+        Item::Line,
         Item::command("terminal", Icon::terminal),
         Item::command("save_view", Icon::bookmark),
         Item::command("add_favourite", Icon::star),
     ];
-    if cfg!(unix) {
+    if cfg!(unix) && !place.source.is_storage() {
         items.push(Item::command("admin", Icon::shield).ticked(place.source.is_root()));
+    }
+    if place.source.is_remote() {
+        items.push(Item::command("read_only", Icon::lock).ticked(yonder(cx).hub.locks.has(&place.source)));
     }
     if place.source.is_remote() && yonder(cx).hub.is_open(&place.source) {
         items.push(Item::command("disconnect", Icon::eject));

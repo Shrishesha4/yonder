@@ -12,6 +12,7 @@ These are especially welcome:
 - a password that ends up in a file, a log, a list of processes, or with another program
 - a server, or a file with a crafted name or content, that makes Yonder run something or write outside the chosen folder
 - administrator rights that last longer than shown
+- anything that changes on a server that is set to read-only
 
 ## What Yonder does
 
@@ -24,8 +25,16 @@ These are especially welcome:
   tab you switched it on in. The rest of Yonder keeps your usual rights.
 - **Copies of server files.** Files you open from a server are kept in Yonder's cache folder, readable only by you, for a week
   or until you empty it.
-- **Internet.** Yonder contacts nothing by itself. Only searching for themes asks open-vsx.org. Themes are data: no code in
-  them is run.
+- **Internet.** Yonder contacts nothing by itself. Searching for themes asks open-vsx.org, and only if you switch it on, GitHub is
+  asked once a day for a new version. Neither is told anything about you. Themes are data: no code in them is run. Yonder never
+  downloads or installs an update.
+- **Keys for storage** are in the key store of your system, or stay in `~/.aws/credentials`. They are never written to Yonder's
+  settings, and only used over HTTPS or to this computer itself.
+- **Read-only** servers are guarded in the one place through which every change has to pass, not in single buttons.
+- **Your own commands** come only from your settings. Names of files are handed to the shell as arguments and never become part
+  of the line.
+- **Archives and Git projects** from strangers are treated as such: nothing is unpacked outside its folder, and Git is kept from
+  running programs that a project names.
 - **Deleting** the root folder, your home folder and the system's folders is refused.
 
 Yonder doesn't protect against other programs that run as you. Releases aren't notarized by Apple or signed for Windows.

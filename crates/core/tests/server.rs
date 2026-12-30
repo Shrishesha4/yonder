@@ -1,11 +1,14 @@
 //! Against a real server. `mise run test-ssh` starts one in a container. Without it, this does nothing.
 
+mod tools;
+
 use parking_lot::Mutex;
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use yonder_core::ops::{Action, Choice, Clash, Outcome, Progress, SavedBack, Task, run, save_back};
 use yonder_core::ssh::{Hub, Lane, Options, Question, QuestionKind, askpass};
@@ -21,7 +24,7 @@ fn hub(answers: &[Option<&str>]) -> (Hub, Asked) {
     let log = asked.clone();
     let config = std::env::var_os("YONDER_TEST_SSH").map(PathBuf::from);
     let hub = Hub::new(
-        Options { config, reuse: true },
+        Options { config, reuse: true, ..Default::default() },
         Arc::new(move |q| {
             log.lock().push(q);
             answers.lock().pop().expect("an unexpected question").map(Zeroizing::new)
@@ -51,7 +54,7 @@ fn noise(len: usize) -> Vec<u8> {
 }
 
 fn task(hub: &Hub, action: Action, items: &[Location], into: &Location) -> Outcome {
-    let task = Task { action, items: items.to_vec(), into: Some(into.clone()) };
+    let task = Task::new(action, items.to_vec(), Some(into.clone()));
     let out = run(hub, &task, &Progress::default(), &|c: &Clash| panic!("asked about {c:?}"));
     assert!(out.problems.is_empty(), "{:?}", out.problems);
     out
@@ -296,7 +299,7 @@ fn replacing_on_a_server() {
     std::fs::write(room.path().join("a"), "new").unwrap();
     let from = Location::local(room.path().canonicalize().unwrap().join("a"));
     let go = |choice| {
-        let task = Task { action: Action::Copy, items: vec![from.clone()], into: Some(far("box", "~/r")) };
+        let task = Task::new(Action::Copy, vec![from.clone()], Some(far("box", "~/r")));
         run(&hub, &task, &Progress::default(), &|_| Some((choice, false)))
     };
     assert_eq!(go(Choice::Skip).skipped, 1);
@@ -307,6 +310,182 @@ fn replacing_on_a_server() {
     assert_eq!(docker("cat /home/ada/r/a; ls -A /home/ada/r | wc -l"), "new2\n");
 }
 
+fn cut() {
+    docker("pkill -f '[s]shd-session: ada' || pkill -f '[s]shd: ada'");
+}
+
+/// Bytes that went through the server's network, both ways
+fn traffic() -> u64 {
+    docker("cat /sys/class/net/eth0/statistics/rx_bytes /sys/class/net/eth0/statistics/tx_bytes")
+        .lines()
+        .map(|l| l.parse::<u64>().unwrap())
+        .sum()
+}
+
+fn going_on_after_a_break() {
+    const SIZE: usize = 60_000_000;
+    let (hub, _) = hub(&[]);
+    let hub = &hub;
+    let room = tempfile::tempdir().unwrap();
+    let room = room.path().canonicalize().unwrap();
+    std::fs::create_dir(room.join("tree")).unwrap();
+    std::fs::write(room.join("tree/large"), noise(SIZE)).unwrap();
+    for i in 0..300 {
+        std::fs::write(room.join(format!("tree/{i}")), format!("{i}")).unwrap();
+    }
+    docker(
+        "rm -rf /home/ada/back; mkdir /home/ada/back; chown ada: /home/ada/back; tc qdisc add dev eth0 root netem delay 5ms",
+    );
+    let never = |c: &Clash| -> Option<(Choice, bool)> { panic!("asked about {c:?}") };
+    let up = Task::new(Action::Copy, vec![Location::local(room.join("tree"))], Some(far("box", "/home/ada/back")));
+    let down =
+        Task::new(Action::Copy, vec![far("box", "/home/ada/back/tree")], Some(Location::local(room.join("down"))));
+    std::fs::create_dir(room.join("down")).unwrap();
+    for (what, task) in [("up", up), ("down", down)] {
+        let progress = Progress::default();
+        let (before, start) = (traffic(), Instant::now());
+        let out = std::thread::scope(|s| {
+            let work = s.spawn(|| run(hub, &task, &progress, &never));
+            while progress.ticker.bytes.load(Relaxed) < SIZE as u64 / 2 {
+                assert!(!work.is_finished(), "{what}: finished too early");
+                std::thread::yield_now();
+            }
+            cut();
+            work.join().unwrap()
+        });
+        println!("  {what}: {:?}, {} MB sent for 60 MB", start.elapsed(), (traffic() - before) / 1_000_000);
+        assert!(out.problems.is_empty() && out.unfinished.is_none(), "{:?}", out.problems);
+        assert_eq!((out.done.len(), out.skipped), (1, 0));
+        assert!(traffic() - before < SIZE as u64 * 8 / 5, "the large file went on where it stopped");
+        assert_eq!(progress.ticker.bytes.load(Relaxed), progress.total_bytes.load(Relaxed));
+        assert_eq!(progress.files.load(Relaxed), 301);
+        assert!(progress.parts.lock().is_empty());
+    }
+    assert!(std::fs::read(room.join("down/tree/large")).unwrap() == noise(SIZE), "every byte is right");
+    assert_eq!(std::fs::read_dir(room.join("down/tree")).unwrap().count(), 301);
+    assert_eq!(docker("ls -A /home/ada/back/tree | wc -l"), "301\n");
+
+    // Whoever doesn't want to wait can go on later, even after a restart.
+    docker("rm -rf /home/ada/back/tree");
+    let task = Task::new(Action::Copy, vec![Location::local(room.join("tree"))], Some(far("box", "/home/ada/back")));
+    let stop_it = || {
+        let progress = Progress::default();
+        std::thread::scope(|s| {
+            let work = s.spawn(|| run(hub, &task, &progress, &never));
+            while progress.ticker.bytes.load(Relaxed) < SIZE as u64 / 2 {
+                std::thread::yield_now();
+            }
+            docker("tc qdisc change dev eth0 root netem delay 5ms loss 100%");
+            cut();
+            while !progress.note.lock().as_ref().is_some_and(|n| n.contains("Trying again")) {
+                assert!(!work.is_finished());
+                std::thread::yield_now();
+            }
+            progress.ticker.stop.store(true, Relaxed);
+            let out = work.join().unwrap();
+            docker("tc qdisc change dev eth0 root netem delay 5ms");
+            assert!(out.done.is_empty() && out.stopped);
+            out.unfinished.unwrap()
+        })
+    };
+    let unfinished = stop_it();
+    assert!(!unfinished.parts.is_empty() && unfinished.targets.len() == 1);
+    assert!(docker("ls -A /home/ada/back/tree").contains(".part"));
+    let text = serde_json::to_string(&unfinished).unwrap();
+    let before = traffic();
+    let out = run(hub, &Task::again(serde_json::from_str(&text).unwrap()), &Progress::default(), &never);
+    assert!(out.problems.is_empty() && out.unfinished.is_none() && out.done.len() == 1, "{:?}", out.problems);
+    assert!(traffic() - before < SIZE as u64 * 4 / 5);
+    assert_eq!(docker("ls -A /home/ada/back/tree | wc -l"), "301\n");
+    let sum = docker("sha256sum < /home/ada/back/tree/large");
+    let here = Command::new("shasum").args(["-a", "256"]).arg(room.join("tree/large")).output().unwrap();
+    assert_eq!(sum[..64], String::from_utf8_lossy(&here.stdout)[..64]);
+
+    // Or let go of it, which leaves no incomplete files.
+    docker("rm -rf /home/ada/back/tree");
+    let unfinished = stop_it();
+    yonder_core::ops::forget(hub, &unfinished).unwrap();
+    assert!(!docker("ls -A /home/ada/back/tree").contains(".part"));
+    docker("tc qdisc del dev eth0 root; rm -rf /home/ada/back");
+}
+
+fn read_only_servers() {
+    let (hub, _) = hub(&[]);
+    docker("cd /home/ada && mkdir -p locked && echo safe > locked/a && chown -R ada: locked");
+    let source = Source::ssh("box");
+    hub.locks.set([source.clone()]);
+    let room = tempfile::tempdir().unwrap();
+    let here = Location::local(room.path().canonicalize().unwrap());
+    std::fs::write(here.path.join("b"), "b").unwrap();
+    let never = |_: &Clash| panic!("asked");
+    let refused = |task: Task| {
+        let out = run(&hub, &task, &Progress::default(), &never);
+        assert!(out.problems[0].1.contains("read-only") && out.done.is_empty(), "{:?}", out.problems);
+    };
+    let (a, dir) = (far("box", "/home/ada/locked/a"), far("box", "/home/ada/locked"));
+    refused(Task::new(Action::Delete, vec![a.clone()], None));
+    refused(Task::new(Action::Move, vec![a.clone()], Some(here.clone())));
+    refused(Task::new(Action::Copy, vec![Location::local(here.path.join("b"))], Some(dir.clone())));
+    // As administrator too
+    let root = |l: &Location| Location::new(l.source.with_root(true), &l.path);
+    refused(Task::new(Action::Delete, vec![root(&a)], None));
+    let fs = hub.fs(&source, Lane::Browse).unwrap();
+    assert!(fs.make_dir(Path::new("/home/ada/locked/x")).is_err() && fs.set_mode(&a.path, 0o777).is_err());
+    // Copying from there is fine.
+    task(&hub, Action::Copy, &[a], &here);
+    assert_eq!(docker("cat /home/ada/locked/a; ls /home/ada/locked"), "safe\na\n");
+}
+
+fn scripts_on_a_server() {
+    let (hub, asked) = hub(&[]);
+    // Whatever the login shell is, and whatever the text holds.
+    docker("chsh -s /bin/dash eve; printf 'echo noise from a profile >&2\\n' >> /home/eve/.profile");
+    for host in ["box", "eve"] {
+        let odd = "it's $HOME `id` \"q\" \\ %s\nnew";
+        let script = format!("printf '%s|' {} \"$(pwd)\"", yonder_core::ssh::quote(odd));
+        let text = hub.script(&Source::ssh(host), &script).unwrap().text().unwrap();
+        assert!(text.starts_with(&format!("{odd}|/home/")), "{text}");
+    }
+    let e = hub.script(&Source::ssh("box"), "cat /none").unwrap().text().unwrap_err();
+    assert!(e.to_string().contains("No such file"), "{e}");
+    assert!(asked.lock().is_empty());
+    assert!(hub.script(&Source::ssh("box").with_root(true), "id").is_err());
+    // Letting go of it ends it there too.
+    let mut running = hub.script(&Source::ssh("box"), "echo ready; sleep 4321 | cat").unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut running, &mut line).unwrap();
+    assert_eq!(docker("pgrep -fc '^sleep 4321'"), "1\n");
+    drop(running);
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(docker("pgrep -fc '^sleep 4321' || true"), "0\n");
+}
+
+fn tools_on_a_server() {
+    let (hub, _) = hub(&[]);
+    let hub = Arc::new(hub);
+    tools::tools(&hub, &Source::ssh("box"), Path::new("/home/ada/tools here"));
+    // As administrator, no script can run, so everything passes through here.
+    let (hub, _) = self::hub(&[]);
+    tools::tools(&Arc::new(hub), &Source::ssh("bob").with_root(true), Path::new("/root/tools here"));
+
+    // Git, asked on the server
+    let (hub, _) = self::hub(&[]);
+    docker(
+        "mkdir -p '/home/ada/a repo/src' && cd '/home/ada/a repo' && git init -q -b main && echo 1 > src/a && echo 1 > b \
+         && echo target > .gitignore && git add . && git -c user.name=A -c user.email=a@example.com commit -qm 1 \
+         && echo 2 > src/a && echo 1 > new && mkdir target && echo 1 > target/x \
+         && git config filter.x.clean 'touch /tmp/ran; cat' && echo '* filter=x' > .git/info/attributes \
+         && git config core.fsmonitor 'touch /tmp/ran' && rm -f /tmp/ran && chown -R ada: .",
+    );
+    let status = yonder_core::git::status(&hub, &far("box", "/home/ada/a repo")).unwrap().unwrap();
+    let mark = |n: &str| status.mark(OsStr::new(n)).map(|m| m.label());
+    assert_eq!((&*status.branch, mark("src"), mark("b")), ("main", Some("changed"), None));
+    assert_eq!((mark("new"), mark("target")), (Some("new"), Some("ignored")));
+    assert_eq!(docker("ls /tmp/ran 2>/dev/null | wc -l"), "0\n", "nothing from the folder ran");
+    assert!(yonder_core::git::status(&hub, &far("box", "/etc")).unwrap().is_none());
+    docker("rm -rf '/home/ada/a repo'");
+}
+
 fn main() {
     if let Some(code) = askpass::run() {
         std::process::exit(code);
@@ -315,7 +494,7 @@ fn main() {
         println!("no test server, so nothing to do here (see packaging/test-ssh.sh)");
         return;
     }
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 12] = [
         ("files_and_folders", files_and_folders),
         ("copies_both_ways", copies_both_ways),
         ("replacing_on_a_server", replacing_on_a_server),
@@ -324,6 +503,10 @@ fn main() {
         ("logging_in", logging_in),
         ("far_away", far_away),
         ("losing_the_connection", losing_the_connection),
+        ("read_only_servers", read_only_servers),
+        ("scripts_on_a_server", scripts_on_a_server),
+        ("tools_on_a_server", tools_on_a_server),
+        ("going_on_after_a_break", going_on_after_a_break),
     ];
     let only = std::env::args().nth(1).filter(|a| !a.starts_with('-'));
     for (name, test) in tests {

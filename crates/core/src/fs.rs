@@ -88,7 +88,11 @@ pub trait Fs: Send + Sync {
 
     /// Up to `len` bytes from `at`. Fewer only at the end of the file.
     fn read_range(&self, path: &Path, at: u64, len: usize) -> io::Result<Vec<u8>>;
-    fn reader(&self, path: &Path) -> io::Result<Box<dyn Read + Send>>;
+    /// Reads on from `at` to the end.
+    fn reader_at(&self, path: &Path, at: u64) -> io::Result<Box<dyn Read + Send>>;
+    fn reader(&self, path: &Path) -> io::Result<Box<dyn Read + Send>> {
+        self.reader_at(path, 0)
+    }
 
     /// Fails if `path` exists.
     fn make_dir(&self, path: &Path) -> io::Result<()>;
@@ -96,6 +100,10 @@ pub trait Fs: Send + Sync {
     fn writer(&self, path: &Path, mode: u32) -> io::Result<Box<dyn Sink>>;
     /// Writes into a file that is there, from its start, and keeps nothing of what was in it.
     fn overwrite(&self, path: &Path) -> io::Result<Box<dyn Sink>>;
+    /// Goes on writing a file that is there, from `at`. What was in it after that is dropped.
+    fn append(&self, _path: &Path, _at: u64) -> io::Result<Box<dyn Sink>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn make_link(&self, target: &Path, link: &Path) -> io::Result<()>;
     /// Without `replace`, fails if `to` exists, and never overwrites it.
     fn rename(&self, from: &Path, to: &Path, replace: bool) -> io::Result<()>;
@@ -129,6 +137,11 @@ pub trait Fs: Send + Sync {
     /// Why the connection is gone, if it is.
     fn lost(&self) -> Option<String> {
         None
+    }
+
+    /// Whether the person said that nothing may be changed here.
+    fn read_only(&self) -> bool {
+        false
     }
 
     /// How many files to work on at once.

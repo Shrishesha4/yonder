@@ -1,5 +1,5 @@
 #!/bin/bash
-# Uses Yonder on Linux like a person would. packaging/test-linux.sh runs this in a container.
+# Uses Yonder on Linux like a person would. packaging/test-linux.sh and test-packages.sh run this in a container.
 set -euo pipefail
 [ -f /.dockerenv ] || { echo "Only in the container of packaging/test-linux.sh" >&2; exit 1; }
 export HOME=/home/ada YONDER_HOME=/home/ada DISPLAY=:7
@@ -12,7 +12,7 @@ for _ in $(seq 50); do xdotool getdisplaygeometry >/dev/null 2>&1 && break; slee
 eval "$(dbus-launch --sh-syntax)"
 openbox >/dev/null 2>&1 &
 start=$(date +%s%N)
-/built/target/debug/yonder ~/Projects/lighthouse >/out/yonder.log 2>&1 &
+"${PROGRAM:-/built/target/debug/yonder}" ~/Projects/lighthouse >/out/yonder.log 2>&1 &
 program=$!
 window=$(timeout 30 xdotool search --sync --onlyvisible --class yonder | head -1) || { cat /out/yonder.log; exit 1; }
 echo "the window opened after $((($(date +%s%N) - start) / 1000000)) ms"

@@ -1,6 +1,7 @@
-# Servers
+# Servers, containers and storage
 
-Yonder can show the files on any computer you reach with SSH, next to your own.
+Yonder can show the files on any computer you reach with SSH, next to your own. The same goes for running
+[containers](#containers) and [S3 storage](#s3-and-r2-storage).
 
 ## Switching it on
 
@@ -44,6 +45,40 @@ the warning colour and says “Administrator” for as long as it lasts. Click t
 It runs the `sftp-server` program of that computer with `sudo`. It asks for the password if `sudo` does. What you may do is
 decided by `sudo` there, not by Yonder. The rights belong to the tab, other tabs keep the usual ones. This needs `sudo`, so it
 isn't available on Windows.
+
+## Read-only servers
+
+Right-click a server, container or storage in the sidebar and choose **Read-only**. From then on Yonder refuses to copy to it, to
+rename, to delete, to change permissions and to run your own commands there, also as the administrator. The path says so for as
+long as it lasts. Looking, searching and copying from it still work.
+
+This keeps Yonder from changing anything. It doesn't change what you may do there in other ways, such as in a terminal.
+
+## When the connection breaks
+
+A copy to or from a server waits and goes on by itself when the server is back. If that takes too long, it stays in the list of
+transfers with a **Continue** button, also after you quit Yonder. Large files go on where they stopped. Before that, Yonder
+compares what is already there with the original.
+
+## Containers
+
+Settings → Servers → **Show Docker containers** lists the running ones, also Podman's. Open one to browse, copy both ways, edit,
+search inside its files and follow its log. “Open a terminal here” starts a shell in it.
+
+Yonder uses the `docker` program and the container's own `sh`, `stat` and `find`. An image without a shell can't be opened. What
+you change in a container is gone when it is made anew, unless the folder is a volume.
+
+## S3 and R2 storage
+
+The + next to “Servers” in the sidebar adds a storage: Amazon S3, Cloudflare R2, or anything else that speaks S3, such as MinIO or
+Backblaze. Yonder tries the key before it keeps it. You can enter one, which then goes into the key store of your system, or name a
+profile in `~/.aws/credentials`.
+
+Then it is a folder like others, with some differences that come from S3:
+
+- There is no trash. If the bucket keeps old versions, it still does.
+- Renaming or moving a folder copies every file in it, which takes a while.
+- There are no permissions, no links, and nothing to run your own commands on.
 
 ## If something doesn't work
 

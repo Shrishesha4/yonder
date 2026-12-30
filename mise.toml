@@ -24,6 +24,10 @@ run = "packaging/tour.sh"
 description = "Tests against a throwaway SSH server in Docker"
 run = "packaging/test-ssh.sh"
 
+[tasks.test-places]
+description = "Tests against throwaway containers and a throwaway storage server"
+run = "packaging/test-places.sh"
+
 [tasks.test-linux]
 description = "Build and test in a Linux container"
 run = "packaging/test-linux.sh"
@@ -39,3 +43,11 @@ run = "cargo run --release -p yonder-core --example bench"
 [tasks.package]
 description = "Build the release package in build/, without installing it"
 run = "packaging/build.sh"
+
+[tasks.package-linux]
+description = "Build the Linux packages for both processors in a container"
+run = "packaging/build-linux.sh"
+
+[tasks.test-packages]
+description = "Install the Linux packages on clean systems in containers, and use them"
+run = "packaging/test-packages.sh"

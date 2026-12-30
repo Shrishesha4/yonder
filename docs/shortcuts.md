@@ -13,6 +13,7 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Quick look with the system's viewer | <kbd>Option+Space</kbd> |  | `full_quick_look` |
 | Edit | <kbd>Cmd+E</kbd> <kbd>F4</kbd> | <kbd>Ctrl+E</kbd> <kbd>F4</kbd> | `edit` |
 | Rename | <kbd>F2</kbd> <kbd>Shift+Enter</kbd> | <kbd>F2</kbd> | `rename` |
+| Rename several at once | <kbd>Cmd+Shift+R</kbd> | <kbd>Ctrl+Shift+R</kbd> | `rename_many` |
 | New folder | <kbd>Cmd+Shift+N</kbd> | <kbd>Ctrl+Shift+N</kbd> | `new_folder` |
 | New file | <kbd>Cmd+Option+N</kbd> | <kbd>Ctrl+Alt+N</kbd> | `new_file` |
 | Copy | <kbd>Cmd+C</kbd> | <kbd>Ctrl+C</kbd> | `copy` |
@@ -23,6 +24,10 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Move to the other half | <kbd>F6</kbd> | <kbd>Shift+F6</kbd> | `move_to_other` |
 | Duplicate | <kbd>Cmd+D</kbd> | <kbd>Ctrl+D</kbd> | `duplicate` |
 | Copy path | <kbd>Cmd+Option+C</kbd> | <kbd>Ctrl+Alt+C</kbd> | `copy_path` |
+| Unpack | <kbd>Cmd+Option+E</kbd> | <kbd>Ctrl+Alt+E</kbd> | `extract` |
+| Pack into an archive | <kbd>Cmd+Option+A</kbd> | <kbd>Ctrl+Alt+A</kbd> | `compress` |
+| Give a colour | <kbd>Cmd+Option+L</kbd> | <kbd>Ctrl+Alt+L</kbd> | `colour` |
+| Write a note | <kbd>Cmd+Option+O</kbd> | <kbd>Ctrl+Alt+O</kbd> | `note` |
 | Move to the trash | <kbd>Cmd+Backspace</kbd> | <kbd>Delete</kbd> | `trash` |
 | Delete for good | <kbd>Cmd+Option+Backspace</kbd> | <kbd>Shift+Delete</kbd> | `delete` |
 | Undo | <kbd>Cmd+Z</kbd> | <kbd>Ctrl+Z</kbd> | `undo` |
@@ -42,11 +47,14 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Enclosing folder | <kbd>Cmd+Up</kbd> | <kbd>Alt+Up</kbd> <kbd>Backspace</kbd> | `parent` |
 | Go to a folder or server | <kbd>Cmd+L</kbd> <kbd>Cmd+Shift+G</kbd> | <kbd>Ctrl+L</kbd> | `go_to` |
 | Find files below this folder | <kbd>Cmd+P</kbd> | <kbd>Ctrl+P</kbd> | `find` |
+| Search inside files | <kbd>Cmd+Shift+F</kbd> | <kbd>Ctrl+Shift+F</kbd> | `search_inside` |
 | Filter this folder | <kbd>Cmd+F</kbd> | <kbd>Ctrl+F</kbd> | `filter` |
 | Home folder | <kbd>Cmd+Shift+H</kbd> | <kbd>Alt+Home</kbd> | `home` |
+| Files with a colour or a note |  |  | `tagged` |
 | Refresh | <kbd>Cmd+R</kbd> | <kbd>Ctrl+R</kbd> <kbd>F5</kbd> | `refresh` |
 | Administrator mode | <kbd>Ctrl+Cmd+A</kbd> | <kbd>Ctrl+Shift+A</kbd> | `admin` |
-| Disconnect from this server |  |  | `disconnect` |
+| Read-only here, or not |  |  | `read_only` |
+| Disconnect |  |  | `disconnect` |
 
 ## View
 
@@ -68,12 +76,23 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Usual text size | <kbd>Cmd+0</kbd> | <kbd>Ctrl+0</kbd> | `usual_size` |
 | Full screen | <kbd>Ctrl+Cmd+F</kbd> | <kbd>F11</kbd> | `full_screen` |
 
+## Tools
+
+| | Mac | Windows and Linux | Name |
+|---|---|---|---|
+| Follow a log live | <kbd>Cmd+Option+F</kbd> | <kbd>Ctrl+Alt+F</kbd> | `follow` |
+| Compare two folders | <kbd>Cmd+Shift+C</kbd> | <kbd>Ctrl+Shift+C</kbd> | `compare` |
+| See what fills this folder | <kbd>Cmd+Shift+M</kbd> | <kbd>Ctrl+Shift+M</kbd> | `disk_map` |
+| Find duplicates below this folder | <kbd>Cmd+Shift+U</kbd> | <kbd>Ctrl+Shift+U</kbd> | `duplicates` |
+| Your own commands |  |  | `own_commands` |
+
 ## Places
 
 | | Mac | Windows and Linux | Name |
 |---|---|---|---|
 | Save this view | <kbd>Cmd+Shift+D</kbd> | <kbd>Ctrl+Shift+D</kbd> | `save_view` |
 | Add to favourites | <kbd>Ctrl+Cmd+T</kbd> | <kbd>Ctrl+Shift+B</kbd> | `add_favourite` |
+| Add S3 or R2 storage |  |  | `add_storage` |
 
 ## Window
 
@@ -90,6 +109,8 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Settings | <kbd>Cmd+,</kbd> | <kbd>Ctrl+,</kbd> | `settings` |
 | Caches and storage |  |  | `storage` |
 | Keyboard shortcuts | <kbd>Cmd+/</kbd> | <kbd>Ctrl+/</kbd> | `shortcuts` |
+| Access and new versions |  |  | `welcome` |
+| Look for a new version |  |  | `look_for_updates` |
 | About Yonder |  |  | `about` |
 | Quit Yonder | <kbd>Cmd+Q</kbd> | <kbd>Ctrl+Q</kbd> | `quit` |
 

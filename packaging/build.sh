@@ -1,9 +1,10 @@
 #!/bin/bash
-# Builds the release package for this computer in build/, and installs nothing.
+# Builds the release package in build/, and installs nothing. Without an argument for this computer, or else for the
+# target that is named. packaging/build-linux.sh uses it for both kinds of Linux.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-target=$(rustc -vV | sed -n 's/^host: //p')
+target=${1:-$(rustc -vV | sed -n 's/^host: //p')}
 case "$target" in
     *-apple-darwin) name="yonder-$version-macos-${target%%-*}" ;;
     *-linux-*) name="yonder-$version-linux-${target%%-*}" ;;
@@ -13,11 +14,11 @@ name=${name/aarch64/arm64}
 out="build/$name"
 
 # Same result on every computer: no names of folders of the person who built it.
-export RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$PWD=/yonder"
+export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/home --remap-path-prefix=$PWD=/yonder"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}/package"
 export MACOSX_DEPLOYMENT_TARGET=13.0
-cargo build --release --locked -p yonder
-program="$CARGO_TARGET_DIR/release/yonder"
+cargo build --release --locked -p yonder --target "$target"
+program="$CARGO_TARGET_DIR/$target/release/yonder"
 
 rm -rf "$out" "$out.zip" "$out.tar.gz" && mkdir -p "$out"
 cp LICENSE "$out/"
@@ -39,7 +40,8 @@ else
     install -Dm644 assets/icon.svg "$out/share/icons/hicolor/scalable/apps/yonder.svg"
     install -Dm644 assets/icon.png "$out/share/icons/hicolor/512x512/apps/yonder.png"
 fi
-if strings -a "$program" | grep -F "$HOME" >/dev/null; then
+# /root, as in a container, names nobody, and is part of other addresses.
+if [ "$HOME" != /root ] && strings -a "$program" | grep -F "$HOME/" >/dev/null; then
     echo "The program still names your home folder." >&2; exit 1
 fi
 if [ "$(uname)" = Darwin ]; then
@@ -48,5 +50,6 @@ if [ "$(uname)" = Darwin ]; then
 else
     package="$out.tar.gz"
     tar -C build --owner=0 --group=0 -czf "$package" "$name"
+    packaging/deb.sh "$out" "$target" "$version"
 fi
 echo "packed $package ($(du -h "$package" | cut -f1 | tr -d ' '))"

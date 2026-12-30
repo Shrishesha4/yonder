@@ -43,12 +43,60 @@ pub struct Settings {
     pub look: Look,
     pub files: Files,
     pub ssh: Ssh,
+    pub docker: Docker,
+    /// Accounts at Amazon S3, Cloudflare R2 and others that speak the same. Their secret keys are never in here.
+    pub storage: Vec<Storage>,
+    /// Places where Yonder must not change anything, such as `ssh://harbor`.
+    pub read_only: Vec<Location>,
     pub cache: Limits,
     pub apps: Apps,
+    /// The person's own commands for the selected files.
+    pub commands: Vec<OwnCommand>,
     /// Extra or changed shortcuts: keys such as `cmd-shift-n`, and the action's name.
     pub keys: BTreeMap<String, String>,
     /// Move with `h j k l`, `g g`, `G`, and use `y`, `d` and `p`.
     pub vim_keys: bool,
+    /// Ask GitHub once a day whether there is a new version.
+    pub look_for_updates: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Docker {
+    /// Offer the running containers in the sidebar.
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Storage {
+    /// As shown, and as in its address `s3://name/bucket/file`
+    pub name: String,
+    /// `https://…`. None is Amazon.
+    pub endpoint: Option<String>,
+    /// `auto` for Cloudflare R2
+    pub region: String,
+    /// For a key that may only see this one bucket
+    pub bucket: Option<String>,
+    /// Take the key from this part of `~/.aws/credentials`, instead of from the system's password store.
+    pub profile: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwnCommand {
+    pub name: String,
+    /// A line for the shell. `"$@"` are the selected files, and it starts in their folder.
+    pub run: String,
+    pub keys: Option<String>,
+    /// Show what it writes, while it runs.
+    pub show: bool,
+}
+
+impl Settings {
+    pub fn is_read_only(&self, place: &crate::Source) -> bool {
+        self.read_only.iter().any(|p| p.source.same_machine(place))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +189,8 @@ pub struct Files {
     pub folder_sizes: bool,
     pub thumbnails: bool,
     pub reopen_tabs: bool,
+    /// Show which files Git finds changed, new or ignored.
+    pub git: bool,
 }
 
 impl Default for Files {
@@ -153,6 +203,7 @@ impl Default for Files {
             folder_sizes: false,
             thumbnails: true,
             reopen_tabs: true,
+            git: true,
         }
     }
 }
@@ -260,6 +311,29 @@ pub struct State {
     pub sidebar: Option<f32>,
     pub sidebar_hidden: bool,
     pub recent: Vec<Location>,
+    /// The first question, about access and new versions, was answered.
+    pub welcomed: bool,
+    /// The Mac gave access to the whole disk the last time Yonder looked.
+    pub had_disk_access: bool,
+    /// When Yonder last asked for a new version, and which one it has told about
+    pub looked_for_updates: i64,
+    pub told_about: String,
+    /// Copies that were cut off and can go on
+    pub unfinished: Vec<Unfinished>,
+}
+
+/// A copy that broke off. Parts of large files are still where they were going.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Unfinished {
+    pub moving: bool,
+    pub items: Vec<Location>,
+    pub into: Location,
+    /// Where each item goes, as far as that was decided
+    #[serde(default)]
+    pub targets: Vec<(Location, Location)>,
+    /// Files that are incomplete
+    #[serde(default)]
+    pub parts: Vec<Location>,
 }
 
 impl State {
@@ -273,6 +347,7 @@ impl State {
 pub const SETTINGS: &str = "settings.json";
 pub const PLACES: &str = "places.json";
 pub const STATE: &str = "state.json";
+pub const TAGS: &str = "tags.json";
 
 /// None if there is no such file yet. A file that can't be read is an error, so that nobody saves over it.
 pub fn load<T: DeserializeOwned>(name: &str) -> io::Result<Option<T>> {
