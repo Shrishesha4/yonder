@@ -99,6 +99,12 @@ Measured on an Apple M4 with files already in the system's memory. `mise run ben
 No account, nothing measured, nothing sent. Yonder talks to the servers you open, and to open-vsx.org if you search for a
 theme there. [Security](SECURITY.md) has the details.
 
+## Support
+
+Yonder is free, and stays free. If it saves you time, you can [buy me a coffee](https://buymeacoffee.com/shrishesha4). Thank you!
+
+<a href="https://buymeacoffee.com/shrishesha4"><img alt="Buy me a coffee" src="https://img.shields.io/badge/Buy%20me%20a%20coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black"></a>
+
 ## More
 
 [Shortcuts](docs/shortcuts.md) · [Servers](docs/servers.md) · [Themes](docs/themes.md) · [Settings](docs/settings.md) ·
