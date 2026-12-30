@@ -1,0 +1,422 @@
+//! What all windows share: settings, places, connections, and the questions that come up while working.
+
+use crate::folder::Folder;
+use crate::jobs::Jobs;
+use crate::shell::Shell;
+use crate::style;
+use futures::StreamExt;
+use futures::channel::mpsc::{UnboundedSender, unbounded};
+use gpui::{prelude::*, *};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+use yonder_core::cache::Folders;
+use yonder_core::config::{self, PLACES, Places, SETTINGS, STATE, Settings, State, View};
+use yonder_core::ops::{Clash, ClashAnswer};
+use yonder_core::ssh::{self, Host, Hub, Options, Question};
+use yonder_core::theme::{self, Choice};
+use yonder_core::watch::Watch;
+use yonder_core::{Location, Source};
+use zeroize::Zeroizing;
+
+/// A question from a thread that waits for the answer.
+pub enum Asking {
+    Ssh(Question, crossbeam_channel::Sender<Option<Zeroizing<String>>>),
+    Clash(Box<Clash>, crossbeam_channel::Sender<ClashAnswer>),
+}
+
+pub struct Clip {
+    pub items: Vec<Location>,
+    pub cut: bool,
+    /// The clipboard's count right after copying
+    pub turn: Option<isize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tone {
+    Good,
+    Plain,
+    Bad,
+}
+
+pub struct Toast {
+    pub id: usize,
+    pub tone: Tone,
+    pub text: SharedString,
+    pub detail: Option<SharedString>,
+    pub action: Option<(SharedString, Box<dyn Action>)>,
+    _gone: Task<()>,
+}
+
+pub struct Yonder {
+    pub settings: Settings,
+    pub places: Places,
+    pub state: State,
+    pub themes: Rc<Vec<Choice>>,
+    pub hub: Arc<Hub>,
+    pub hosts: Vec<Host>,
+    pub folders: Folders,
+    pub clip: Option<Clip>,
+    /// What is being dragged from one of our windows
+    pub dragged: Rc<Vec<Location>>,
+    pub jobs: Entity<Jobs>,
+    pub toasts: Vec<Toast>,
+    pub closed: Vec<View>,
+    pub shells: Vec<(AnyWindowHandle, WeakEntity<Shell>)>,
+    pub open: Vec<WeakEntity<Folder>>,
+    pub watch: Option<Watch>,
+    pub edits: crate::system::Edits,
+    asking: UnboundedSender<Asking>,
+    /// Files that couldn't be read. They may hold something the person can still save, so they aren't written over.
+    damaged: HashSet<&'static str>,
+    saving: HashMap<&'static str, Task<()>>,
+    next: usize,
+}
+
+impl Global for Yonder {}
+
+pub fn yonder(cx: &App) -> &Yonder {
+    cx.global::<Yonder>()
+}
+
+/// Runs something that may take long, or wait for a disk or a server, away from the window.
+pub fn off<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> blocking::Task<T> {
+    blocking::unblock(work)
+}
+
+pub fn start(cx: &mut App) {
+    let mut damaged = HashSet::new();
+    let mut problems = Vec::new();
+    let mut read = |name: &'static str, e: std::io::Error| {
+        damaged.insert(name);
+        problems.push(e.to_string());
+    };
+    let settings: Settings = config::load(SETTINGS).unwrap_or_else(|e| (read(SETTINGS, e), None).1).unwrap_or_default();
+    let places = config::load(PLACES).unwrap_or_else(|e| (read(PLACES, e), None).1).unwrap_or_else(Places::usual);
+    let state: State = config::load(STATE).unwrap_or_else(|e| (read(STATE, e), None).1).unwrap_or_default();
+
+    let (asking, mut questions) = unbounded();
+    let sender = asking.clone();
+    let hub = Arc::new(Hub::new(
+        options(&settings),
+        Arc::new(move |question| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            sender.unbounded_send(Asking::Ssh(question, tx)).ok()?;
+            rx.recv().ok().flatten()
+        }),
+    ));
+    let (changes, mut changed) = unbounded::<HashSet<PathBuf>>();
+    let watch = Watch::new(move |dirs| _ = changes.unbounded_send(dirs)).ok();
+    let jobs = cx.new(|_| Jobs::default());
+    let folders = Folders::new(settings.cache.folders_mb as usize * 1_000_000);
+    let hosts = if settings.ssh.enabled { ssh::hosts(&config::ssh_config(&settings)) } else { Vec::new() };
+    let themes = Rc::new(theme::all());
+    if let Some(problem) = style::apply(&settings, &themes, cx) {
+        problems.push(problem);
+    }
+    problems.extend(
+        crate::commands::bind(&settings.keys, settings.vim_keys, cx)
+            .into_iter()
+            .map(|k| format!("Unknown shortcut {k}")),
+    );
+    cx.set_global(Yonder {
+        settings,
+        places,
+        state,
+        themes,
+        hub,
+        hosts,
+        folders,
+        clip: None,
+        dragged: Rc::default(),
+        jobs,
+        toasts: Vec::new(),
+        closed: Vec::new(),
+        shells: Vec::new(),
+        open: Vec::new(),
+        watch,
+        edits: Default::default(),
+        asking,
+        damaged,
+        saving: HashMap::new(),
+        next: 0,
+    });
+    for problem in problems {
+        toast(Tone::Bad, problem, None, cx);
+    }
+
+    cx.spawn(async move |cx| {
+        while let Some(question) = questions.next().await {
+            cx.update(|cx| ask(question, cx));
+        }
+    })
+    .detach();
+    cx.spawn(async move |cx| {
+        while let Some(dirs) = changed.next().await {
+            cx.update(|cx| something_changed(dirs, cx));
+        }
+    })
+    .detach();
+    tidy_caches(cx);
+}
+
+fn options(settings: &Settings) -> Options {
+    Options { config: settings.ssh.config.clone(), reuse: settings.ssh.reuse }
+}
+
+/// Shows a question in the window in front. Without a window nobody can answer, so then the answer is no.
+fn ask(question: Asking, cx: &mut App) {
+    let front = cx.active_window();
+    let shells = &yonder(cx).shells;
+    let found = shells.iter().find(|(w, _)| Some(*w) == front).or(shells.last()).cloned();
+    if let Some((window, shell)) = found {
+        let _ = window.update(cx, |_, window, cx| shell.update(cx, |shell, cx| shell.ask(question, window, cx)));
+    }
+}
+
+fn something_changed(dirs: HashSet<PathBuf>, cx: &mut App) {
+    let folders: Vec<_> = yonder(cx).open.iter().filter_map(|f| f.upgrade()).collect();
+    for folder in folders {
+        let place = folder.read(cx).place().clone();
+        let y = yonder(cx);
+        if place.source == Source::LOCAL && y.watch.as_ref().is_some_and(|w| w.concerns(&place.path, &dirs)) {
+            folder.update(cx, |folder, cx| folder.refresh(cx));
+        }
+    }
+    crate::system::copies_changed(&dirs, cx);
+    let config_dir = config::config_dir();
+    if yonder(cx).watch.as_ref().is_some_and(|w| w.concerns(&config_dir, &dirs)) {
+        reread_settings(cx);
+    }
+}
+
+/// Somebody edited the settings by hand.
+fn reread_settings(cx: &mut App) {
+    if yonder(cx).saving.contains_key(SETTINGS) {
+        return;
+    }
+    match config::load::<Settings>(SETTINGS) {
+        Ok(Some(new)) => {
+            let y = cx.global_mut::<Yonder>();
+            y.damaged.remove(SETTINGS);
+            if new != y.settings {
+                let old = std::mem::replace(&mut y.settings, new);
+                settings_changed(&old, cx);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            if cx.global_mut::<Yonder>().damaged.insert(SETTINGS) {
+                toast(Tone::Bad, e.to_string(), None, cx);
+            }
+        }
+    }
+}
+
+/// Watches the folders that are open, and no others.
+pub fn rewatch(cx: &mut App) {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let y = cx.global_mut::<Yonder>();
+    y.open.retain(|f| f.upgrade().is_some());
+    let open: Vec<_> = y.open.iter().filter_map(|f| f.upgrade()).collect();
+    for folder in open {
+        let place = folder.read(cx).place();
+        if place.source == Source::LOCAL {
+            dirs.push(place.path.clone());
+        }
+    }
+    dirs.push(config::config_dir());
+    let y = cx.global_mut::<Yonder>();
+    dirs.extend(y.edits.dirs());
+    if let Some(watch) = &mut y.watch {
+        watch.set(&dirs);
+    }
+}
+
+pub fn change_settings(change: impl FnOnce(&mut Settings), cx: &mut App) {
+    let y = cx.global_mut::<Yonder>();
+    let old = y.settings.clone();
+    change(&mut y.settings);
+    if y.settings != old {
+        settings_changed(&old, cx);
+        save(SETTINGS, cx);
+    }
+}
+
+fn settings_changed(old: &Settings, cx: &mut App) {
+    let settings = yonder(cx).settings.clone();
+    let y = cx.global_mut::<Yonder>();
+    y.folders.set_limit(settings.cache.folders_mb as usize * 1_000_000);
+    if settings.ssh != old.ssh {
+        y.hub.set_options(options(&settings));
+        y.hosts = if settings.ssh.enabled { ssh::hosts(&config::ssh_config(&settings)) } else { Vec::new() };
+    }
+    if settings.theme != old.theme || settings.look != old.look {
+        restyle(cx);
+    }
+    if (&settings.keys, settings.vim_keys) != (&old.keys, old.vim_keys) {
+        for key in crate::commands::bind(&settings.keys, settings.vim_keys, cx) {
+            toast(Tone::Bad, format!("Unknown shortcut {key}"), None, cx);
+        }
+    }
+    if settings.files != old.files {
+        let open: Vec<_> = yonder(cx).open.iter().filter_map(|f| f.upgrade()).collect();
+        for folder in open {
+            folder.update(cx, |folder, cx| folder.settings_changed(&old.files, cx));
+        }
+    }
+    cx.refresh_windows();
+}
+
+/// Uses the theme that fits now, after a change of settings or when the system switches between light and dark.
+pub fn restyle(cx: &mut App) {
+    let (settings, themes) = (yonder(cx).settings.clone(), yonder(cx).themes.clone());
+    if let Some(problem) = style::apply(&settings, &themes, cx) {
+        toast(Tone::Bad, problem, None, cx);
+    }
+    let background = style::ui(cx).window_background();
+    let windows: Vec<_> = yonder(cx).shells.iter().map(|(w, _)| *w).collect();
+    // Windows that are being drawn or changed right now can't be reached at once.
+    cx.defer(move |cx| {
+        for window in windows {
+            let _ = window.update(cx, |_, window, _| window.set_background_appearance(background));
+        }
+    });
+}
+
+/// Finds themes again after some were added or removed.
+pub fn reload_themes(cx: &mut App) {
+    cx.global_mut::<Yonder>().themes = Rc::new(theme::all());
+}
+
+/// Writes one of our files, a moment later, so that dragging a slider doesn't write a hundred times.
+pub fn save(name: &'static str, cx: &mut App) {
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_millis(400)).await;
+        cx.update(|cx| save_now(name, cx));
+    });
+    cx.global_mut::<Yonder>().saving.insert(name, task);
+}
+
+pub fn save_now(name: &'static str, cx: &mut App) {
+    let y = cx.global_mut::<Yonder>();
+    // Dropped only at the end: this may be running inside it.
+    let task = y.saving.remove(name);
+    if y.damaged.contains(name) {
+        let text =
+            format!("{name} could not be read earlier, so changes to it are not saved. Repair or remove it first.");
+        toast(Tone::Bad, text, None, cx);
+    } else {
+        let result = match name {
+            SETTINGS => config::save(name, &y.settings),
+            PLACES => config::save(name, &y.places),
+            _ => config::save(name, &y.state),
+        };
+        if let Err(e) = result {
+            toast(Tone::Bad, format!("Could not save {name}: {e}"), None, cx);
+        }
+    }
+    if let Some(task) = task {
+        task.detach();
+    }
+}
+
+/// Writes what is still waiting to be written, before the app ends.
+pub fn save_all(cx: &mut App) {
+    let waiting: Vec<_> = yonder(cx).saving.keys().copied().collect();
+    for name in waiting {
+        save_now(name, cx);
+    }
+}
+
+pub fn change_places(change: impl FnOnce(&mut Places), cx: &mut App) {
+    change(&mut cx.global_mut::<Yonder>().places);
+    save(PLACES, cx);
+    cx.refresh_windows();
+}
+
+pub fn change_state(change: impl FnOnce(&mut State), cx: &mut App) {
+    change(&mut cx.global_mut::<Yonder>().state);
+    save(STATE, cx);
+}
+
+pub fn toast(tone: Tone, text: impl Into<SharedString>, action: Option<(SharedString, Box<dyn Action>)>, cx: &mut App) {
+    toast_with(tone, text, None, action, cx)
+}
+
+pub fn toast_with(
+    tone: Tone,
+    text: impl Into<SharedString>,
+    detail: Option<SharedString>,
+    action: Option<(SharedString, Box<dyn Action>)>,
+    cx: &mut App,
+) {
+    let y = cx.global_mut::<Yonder>();
+    y.next += 1;
+    let id = y.next;
+    let time = Duration::from_secs(if tone == Tone::Bad { 14 } else { 6 });
+    let gone = cx.spawn(async move |cx| {
+        cx.background_executor().timer(time).await;
+        cx.update(|cx| dismiss(id, cx));
+    });
+    let y = cx.global_mut::<Yonder>();
+    // Good news replaces older good news. Bad news stays until it was seen.
+    if tone != Tone::Bad {
+        let old: Vec<Toast> = y.toasts.extract_if(.., |t| t.tone != Tone::Bad).collect();
+        // One of them may be what is running this.
+        old.into_iter().for_each(|t| t._gone.detach());
+    }
+    y.toasts.push(Toast { id, tone, text: text.into(), detail, action, _gone: gone });
+    if y.toasts.len() > 4 {
+        y.toasts.remove(0);
+    }
+    cx.refresh_windows();
+}
+
+pub fn dismiss(id: usize, cx: &mut App) {
+    let y = cx.global_mut::<Yonder>();
+    if let Some(at) = y.toasts.iter().position(|t| t.id == id) {
+        let toast = y.toasts.remove(at);
+        // This may be running inside its own task.
+        toast._gone.detach();
+        cx.refresh_windows();
+    }
+}
+
+impl Yonder {
+    pub fn asker(&self) -> UnboundedSender<Asking> {
+        self.asking.clone()
+    }
+
+    pub fn is_host(&self, name: &str) -> bool {
+        self.hosts.iter().any(|h| h.name == name)
+    }
+
+    /// The name of a saved view or favourite, or the folder's own.
+    pub fn name_of(&self, place: &Location) -> String {
+        if place.source == Source::LOCAL && place.path == config::home() { "Home".into() } else { place.name() }
+    }
+
+    /// A place as people write it, with `~` for the home folder.
+    pub fn short(&self, place: &Location) -> String {
+        match place.path.strip_prefix(config::home()) {
+            Ok(rest) if place.source == Source::LOCAL && rest.as_os_str().is_empty() => "~".into(),
+            Ok(rest) if place.source == Source::LOCAL => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+            _ => place.to_string(),
+        }
+    }
+}
+
+/// Keeps the caches on disk within their limits.
+pub fn tidy_caches(cx: &mut App) {
+    let limits = yonder(cx).settings.cache.clone();
+    let keep: Vec<PathBuf> = yonder(cx).edits.dirs();
+    off(move || {
+        crate::thumbs::shelf().trim(limits.thumbnails_mb as u64 * 1_000_000, None, &[]);
+        let age = Duration::from_secs(limits.server_files_days.max(1) as u64 * 86400);
+        crate::system::server_files().trim(limits.server_files_mb as u64 * 1_000_000, Some(age), &keep);
+    })
+    .detach();
+}

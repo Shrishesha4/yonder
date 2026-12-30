@@ -1,0 +1,585 @@
+//! Questions in the middle of the window: passwords, what to do with a file that's in the way, whether to delete.
+
+use crate::commands::Cancel;
+use crate::folder::{describe, plain};
+use crate::icons::{Icon, icon};
+use crate::input::{Input, InputEvent};
+use crate::jobs::JobEvent;
+use crate::shell::Shell;
+use crate::state::{Asking, Tone, off, toast, yonder};
+use crate::style::{Ui, ui};
+use crate::widgets::{Look, button, field, switch};
+use gpui::{prelude::*, *};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use yonder_core::ops::{Choice, Clash, ClashAnswer};
+use yonder_core::ssh::{Lane, Question, QuestionKind};
+use yonder_core::walk::Counting;
+use yonder_core::{Entry, Kind, Location, Meta, text};
+use zeroize::Zeroizing;
+
+type Yes = Box<dyn FnOnce(&mut Window, &mut App)>;
+type Named = Box<dyn FnOnce(String, &mut Window, &mut App)>;
+
+enum What {
+    Ssh {
+        question: Question,
+        input: Option<Entity<Input>>,
+        answer: crossbeam_channel::Sender<Option<Zeroizing<String>>>,
+    },
+    Clash {
+        clash: Box<Clash>,
+        all: bool,
+        answer: crossbeam_channel::Sender<ClashAnswer>,
+    },
+    Confirm {
+        title: SharedString,
+        text: SharedString,
+        button: SharedString,
+        danger: bool,
+        yes: Option<Yes>,
+    },
+    Name {
+        title: SharedString,
+        button: SharedString,
+        input: Entity<Input>,
+        then: Option<Named>,
+    },
+    Info(Box<Info>),
+}
+
+struct Info {
+    items: Vec<(Location, Entry)>,
+    meta: Option<Meta>,
+    owner: Option<(String, String)>,
+    target: Option<String>,
+    size: Arc<Counting>,
+    measuring: bool,
+    stop: Arc<AtomicBool>,
+    mode: Option<u32>,
+}
+
+pub struct Dialog {
+    what: What,
+    focus: FocusHandle,
+    _events: Vec<Subscription>,
+}
+
+pub struct Closed;
+impl EventEmitter<Closed> for Dialog {}
+
+impl Focusable for Dialog {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match &self.what {
+            What::Ssh { input: Some(input), .. } | What::Name { input, .. } => input.focus_handle(cx),
+            _ => self.focus.clone(),
+        }
+    }
+}
+
+impl Dialog {
+    fn build(what: What, cx: &mut Context<Self>) -> Self {
+        Self { what, focus: cx.focus_handle(), _events: Vec::new() }
+    }
+
+    fn enter_submits(&mut self, input: &Entity<Input>, window: &mut Window, cx: &mut Context<Self>) {
+        let events = cx.subscribe_in(input, window, |this, _, event, window, cx| {
+            if *event == InputEvent::Submitted {
+                this.accept(window, cx);
+            }
+        });
+        self._events.push(events);
+    }
+
+    pub fn ask(asking: Asking, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        match asking {
+            Asking::Ssh(question, answer) => {
+                let input = (question.kind != QuestionKind::Confirm)
+                    .then(|| cx.new(|cx| Input::new("Password", "Password", window, cx).secret()));
+                let mut this = Self::build(What::Ssh { question, input: input.clone(), answer }, cx);
+                if let Some(input) = &input {
+                    this.enter_submits(input, window, cx);
+                }
+                this
+            }
+            Asking::Clash(clash, answer) => Self::build(What::Clash { clash, all: false, answer }, cx),
+        }
+    }
+
+    pub fn confirm(
+        title: impl Into<SharedString>,
+        text: impl Into<SharedString>,
+        button: impl Into<SharedString>,
+        danger: bool,
+        yes: impl FnOnce(&mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(
+            What::Confirm {
+                title: title.into(),
+                text: text.into(),
+                button: button.into(),
+                danger,
+                yes: Some(Box::new(yes)),
+            },
+            cx,
+        )
+    }
+
+    pub fn name(
+        title: impl Into<SharedString>,
+        button: impl Into<SharedString>,
+        value: String,
+        then: impl FnOnce(String, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| Input::new("Name", "Name", window, cx));
+        input.update(cx, |i, cx| {
+            let end = value.len();
+            i.set_text(value, cx);
+            i.select(0..end, cx);
+        });
+        let what =
+            What::Name { title: title.into(), button: button.into(), input: input.clone(), then: Some(Box::new(then)) };
+        let mut this = Self::build(what, cx);
+        this.enter_submits(&input, window, cx);
+        this
+    }
+
+    pub fn info(items: Vec<(Location, Entry)>, cx: &mut Context<Self>) -> Self {
+        let size = Arc::new(Counting::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let info = Info {
+            items: items.clone(),
+            meta: None,
+            owner: None,
+            target: None,
+            size: size.clone(),
+            measuring: true,
+            stop: stop.clone(),
+            mode: None,
+        };
+        let hub = yonder(cx).hub.clone();
+        let (first, one) = (items[0].0.clone(), items.len() == 1);
+        let facts = off({
+            let hub = hub.clone();
+            move || {
+                let fs = hub.fs(&first.source, Lane::Browse).ok()?;
+                let meta = fs.stat(&first.path, false).ok()?;
+                let target = (meta.kind == Kind::Link).then(|| fs.read_link(&first.path).ok()).flatten();
+                one.then(|| (meta, fs.owner(meta.uid, meta.gid), target.map(|t| t.display().to_string())))
+            }
+        });
+        let count = off(move || {
+            for (place, entry) in items {
+                if entry.kind == Kind::Dir {
+                    if let Ok(fs) = hub.fs(&place.source, Lane::Transfer) {
+                        yonder_core::walk::measure(&*fs, &place.path, &stop, &size);
+                    }
+                } else {
+                    size.bytes.fetch_add(entry.size, Relaxed);
+                    size.files.fetch_add(1, Relaxed);
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Some((meta, owner, target)) = facts.await {
+                let _ = this.update(cx, |this, cx| {
+                    if let What::Info(info) = &mut this.what {
+                        info.mode = (meta.kind != Kind::Link).then_some(meta.mode & 0o777);
+                        (info.meta, info.owner, info.target) = (Some(meta), Some(owner), target);
+                        cx.notify();
+                    }
+                });
+            }
+            futures::pin_mut!(count);
+            loop {
+                let tick = cx.background_executor().timer(std::time::Duration::from_millis(100));
+                let ended = matches!(futures::future::select(&mut count, tick).await, futures::future::Either::Left(_));
+                let kept = this.update(cx, |this, cx| {
+                    if let What::Info(info) = &mut this.what {
+                        info.measuring = !ended;
+                    }
+                    cx.notify();
+                });
+                if ended || kept.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self::build(What::Info(Box::new(info)), cx)
+    }
+
+    /// The button that says yes.
+    fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &mut self.what {
+            What::Ssh { input, answer, .. } => {
+                let text = match input {
+                    Some(input) => input.update(cx, |i, _| i.take_secret()),
+                    None => Zeroizing::new("yes".into()),
+                };
+                let _ = answer.send(Some(text));
+            }
+            What::Confirm { yes, .. } => {
+                if let Some(yes) = yes.take() {
+                    window.defer(cx, yes);
+                }
+            }
+            What::Name { input, then, .. } => {
+                let name = input.read(cx).text().trim().to_string();
+                if name.is_empty() {
+                    return;
+                }
+                if let Some(then) = then.take() {
+                    window.defer(cx, move |window, cx| then(name, window, cx));
+                }
+            }
+            What::Clash { .. } => return,
+            What::Info(_) => {}
+        }
+        cx.emit(Closed);
+    }
+
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        match &mut self.what {
+            What::Ssh { answer, .. } => _ = answer.send(None),
+            What::Clash { answer, .. } => _ = answer.send(None),
+            What::Info(info) => info.stop.store(true, Relaxed),
+            _ => {}
+        }
+        cx.emit(Closed);
+    }
+
+    fn choose(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        if let What::Clash { all, answer, .. } = &self.what {
+            let _ = answer.send(Some((choice, *all)));
+            cx.emit(Closed);
+        }
+    }
+
+    fn flip(&mut self, bit: u32, cx: &mut Context<Self>) {
+        let What::Info(info) = &mut self.what else { return };
+        let Some(old) = info.mode else { return };
+        let new = old ^ bit;
+        info.mode = Some(new);
+        cx.notify();
+        let (place, hub) = (info.items[0].0.clone(), yonder(cx).hub.clone());
+        let parent = place.parent();
+        let work = off(move || hub.fs(&place.source, Lane::Browse)?.set_mode(&place.path, new));
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Err(e) = result {
+                    if let What::Info(info) = &mut this.what {
+                        info.mode = Some(old);
+                    }
+                    toast(Tone::Bad, plain(&e), None, cx);
+                }
+                yonder(cx).jobs.clone().update(cx, |_, cx| cx.emit(JobEvent::Changed(parent.into_iter().collect())));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ssh(
+        &self,
+        question: &Question,
+        input: &Option<Entity<Input>>,
+        window: &Window,
+        ui: &Rc<Ui>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let sudo = question.kind == QuestionKind::Sudo;
+        let (which, color) = if sudo { (Icon::shield, ui.warning) } else { (Icon::server, ui.remote) };
+        let title = match question.kind {
+            QuestionKind::Sudo => format!("Administrator on {}", question.place),
+            QuestionKind::Secret => format!("Sign in to {}", question.place),
+            QuestionKind::Confirm => format!("Do you know {}?", question.place),
+        };
+        let yes = match question.kind {
+            QuestionKind::Confirm => "Trust this server",
+            QuestionKind::Sudo => "Continue",
+            QuestionKind::Secret => "Sign in",
+        };
+        let body = div()
+            .when(question.kind == QuestionKind::Confirm, |d| d.font_family(ui.mono.clone()).text_size(ui.small()))
+            .text_color(ui.muted)
+            .child(question.text.trim().to_string());
+        let input = input.as_ref().map(|i| {
+            field(ui, i.focus_handle(cx).is_focused(window))
+                .h(px(32.))
+                .child(icon(Icon::lock, px(14.), ui.muted))
+                .child(i.clone())
+        });
+        let note = sudo.then(|| {
+            div()
+                .text_size(ui.small())
+                .text_color(ui.muted)
+                .child("Yonder doesn't keep the password. The rights last until you end them or quit.")
+        });
+        self.frame(which, color, title, ui).child(body).children(input).children(note).child(self.buttons(
+            yes,
+            if question.kind == QuestionKind::Confirm { Look::Plain } else { Look::Main },
+            ui,
+            cx,
+        ))
+    }
+
+    fn frame(&self, which: Icon, color: Hsla, title: impl Into<SharedString>, ui: &Rc<Ui>) -> Div {
+        div().flex().flex_col().gap_3().p_5().w(px(440.)).child(
+            div().flex().items_center().gap_2().child(icon(which, px(20.), color)).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(ui.size * 1.15)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.into()),
+            ),
+        )
+    }
+
+    fn buttons(&self, yes: impl Into<SharedString>, look: Look, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .pt_1()
+            .child(button("cancel", "Cancel", Look::Plain, ui).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
+            .child(button("yes", yes, look, ui).on_click(cx.listener(|this, _, window, cx| this.accept(window, cx))))
+    }
+
+    fn clash(&self, clash: &Clash, all: bool, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Div {
+        let name = clash.to.name();
+        let side = |title: &'static str, new: bool| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .p_2()
+                .rounded(ui.radius)
+                .bg(ui.muted.opacity(0.1))
+                .child(ui.heading(title))
+                .child(div().child(describe(clash, new)))
+                .child(
+                    div().text_size(ui.small()).text_color(ui.muted).truncate().text_ellipsis_start().child(
+                        if new { &clash.from } else { &clash.to }
+                            .parent()
+                            .map(|p| yonder(cx).short(&p))
+                            .unwrap_or_default(),
+                    ),
+                )
+        };
+        let merge = clash.both_folders();
+        let newer = clash.new.modified.cmp(&clash.old.modified);
+        let hint = match newer {
+            _ if merge => "Putting them together replaces nothing without asking.",
+            std::cmp::Ordering::Greater => "The one that is coming is newer.",
+            std::cmp::Ordering::Less => "The one that is there is newer.",
+            _ => "Both have the same date.",
+        };
+        let mut row =
+            div().flex().justify_end().gap_2().pt_1().child(div().flex().flex_1().child(
+                button("stop", "Stop", Look::Plain, ui).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+            ));
+        row = row.child(
+            button("skip", "Skip", Look::Plain, ui)
+                .on_click(cx.listener(|this, _, _, cx| this.choose(Choice::Skip, cx))),
+        );
+        row = row.child(
+            button("both", "Keep both", Look::Main, ui)
+                .on_click(cx.listener(|this, _, _, cx| this.choose(Choice::KeepBoth, cx))),
+        );
+        if clash.can_replace() {
+            let (text, look) = if merge { ("Put together", Look::Plain) } else { ("Replace", Look::Danger) };
+            row = row.child(
+                button("replace", text, look, ui)
+                    .on_click(cx.listener(|this, _, _, cx| this.choose(Choice::Replace, cx))),
+            );
+        }
+        self.frame(Icon::warning, ui.warning, format!("“{name}” is already there"), ui)
+            .w(px(520.))
+            .child(div().flex().gap_2().child(side("Coming", true)).child(side("There", false)))
+            .child(div().text_color(ui.muted).child(hint))
+            .child(
+                div()
+                    .id("all")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(switch("all-switch", all, "Do the same with the rest", ui))
+                    .child("Do the same with the rest")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let What::Clash { all, .. } = &mut this.what {
+                            *all = !*all;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(row)
+    }
+
+    fn info_box(&self, info: &Info, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Div {
+        let (first, entry) = &info.items[0];
+        let one = info.items.len() == 1;
+        let class = if entry.is_dir() {
+            yonder_core::entry::Class::Folder
+        } else {
+            yonder_core::entry::class_of(first.path.file_name().unwrap_or_default().as_encoded_bytes())
+        };
+        let title = if one { first.name() } else { text::items(info.items.len()) };
+        let size = info.size.get();
+        let clock = text::Clock::default();
+        let mut facts: Vec<(&str, String)> = Vec::new();
+        if one {
+            facts.push(("Kind", if entry.is_link() { "Link".into() } else { class.label().into() }));
+            facts.push(("Where", first.parent().map(|p| yonder(cx).short(&p)).unwrap_or_else(|| "/".into())));
+        }
+        let mut total = format!("{} ({} bytes)", text::size(size.bytes), text::count(size.bytes as usize));
+        if size.files > 1 || size.dirs > 0 {
+            total +=
+                &format!("\n{} files in {} folders", text::count(size.files as usize), text::count(size.dirs as usize));
+        }
+        if size.unread > 0 {
+            total += &format!("\n{} folders could not be read", text::count(size.unread as usize));
+        }
+        facts.push((if info.measuring { "Size so far" } else { "Size" }, total));
+        if let Some(meta) = info.meta {
+            facts.push(("Changed", clock.date(meta.modified)));
+        }
+        if let Some(target) = &info.target {
+            facts.push(("Points to", target.clone()));
+        }
+        if let Some((user, group)) = info.owner.as_ref().filter(|(u, _)| !u.is_empty()) {
+            facts.push(("Belongs to", if group.is_empty() { user.clone() } else { format!("{user}, group {group}") }));
+        }
+        let facts = facts.into_iter().map(|(name, value)| {
+            div()
+                .flex()
+                .gap_3()
+                .child(div().w(px(84.)).flex_none().text_color(ui.muted).child(name))
+                .child(div().flex_1().min_w_0().child(value))
+        });
+        let rights = info.mode.filter(|_| cfg!(unix) || first.source.is_remote()).map(|mode| {
+            let row = |who: &'static str, shift: u32| {
+                let cell = |what: &'static str, bit: u32| {
+                    let bit = bit << shift;
+                    let on = mode & bit != 0;
+                    div()
+                        .id((who, bit as usize))
+                        .role(Role::CheckBox)
+                        .aria_label(format!("{who} may {what}"))
+                        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                        .px_2()
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .rounded(ui.inner())
+                        .bg(if on { ui.accent.opacity(0.22) } else { ui.muted.opacity(0.1) })
+                        .text_color(if on { ui.text } else { ui.muted })
+                        .hover(|d| d.opacity(0.8))
+                        .child(what)
+                        .on_click(cx.listener(move |this, _, _, cx| this.flip(bit, cx)))
+                };
+                let run = if entry.is_dir() { "enter" } else { "run" };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().w(px(84.)).mr_2().text_color(ui.muted).child(who))
+                    .child(cell("read", 4))
+                    .child(cell("write", 2))
+                    .child(cell(run, 1))
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().flex().justify_between().child(ui.heading("Permissions")).child(
+                    div().font_family(ui.mono.clone()).text_size(ui.small()).text_color(ui.muted).child(format!(
+                        "{} {:03o}",
+                        text::mode(mode),
+                        mode
+                    )),
+                ))
+                .child(row("Owner", 6))
+                .child(row("Group", 3))
+                .child(row("Everyone", 0))
+        });
+        self.frame(crate::icons::of_class(class), ui.class(class), title, ui).children(facts).children(rights).child(
+            div()
+                .flex()
+                .justify_end()
+                .child(button("yes", "Close", Look::Plain, ui).on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))),
+        )
+    }
+}
+
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        // Threads that wait for an answer must not wait forever.
+        match &self.what {
+            What::Ssh { answer, .. } => _ = answer.try_send(None),
+            What::Clash { answer, .. } => _ = answer.try_send(None),
+            What::Info(info) => info.stop.store(true, Relaxed),
+            _ => {}
+        }
+    }
+}
+
+impl Render for Dialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = ui(cx);
+        let body = match &self.what {
+            What::Ssh { question, input, .. } => self.ssh(question, input, window, &ui, cx),
+            What::Clash { clash, all, .. } => self.clash(clash, *all, &ui, cx),
+            What::Confirm { title, text, button, danger, .. } => {
+                let (which, color) = if *danger { (Icon::trash, ui.danger) } else { (Icon::info, ui.accent) };
+                self.frame(which, color, title.clone(), &ui)
+                    .child(div().text_color(ui.muted).child(text.clone()))
+                    .child(self.buttons(button.clone(), if *danger { Look::Danger } else { Look::Main }, &ui, cx))
+            }
+            What::Name { title, button, input, .. } => {
+                let focused = input.focus_handle(cx).is_focused(window);
+                self.frame(Icon::bookmark, ui.accent, title.clone(), &ui)
+                    .child(field(&ui, focused).h(px(32.)).child(input.clone()))
+                    .child(self.buttons(button.clone(), Look::Main, &ui, cx))
+            }
+            What::Info(info) => self.info_box(info, &ui, cx),
+        };
+        div()
+            .id("dialog")
+            .key_context("Dialog")
+            .track_focus(&self.focus)
+            .role(Role::Dialog)
+            .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                if e.keystroke.key == "enter" && !e.keystroke.modifiers.modified() {
+                    cx.stop_propagation();
+                    this.accept(window, cx);
+                }
+            }))
+            .child(ui.floating().child(body))
+    }
+}
+
+/// Asks before something is deleted for good.
+pub fn before_deleting(items: Vec<Location>, folders: bool, window: &mut Window, cx: &mut App) {
+    let Some(shell) = Shell::of(window) else { return };
+    let what = match &items[..] {
+        [] => return,
+        [one] => format!("“{}”", one.name()),
+        many => text::items(many.len()),
+    };
+    let place = items[0].source.label();
+    let on = if items[0].source.is_remote() { format!(" on {place}") } else { String::new() };
+    let text = if folders { "Everything inside goes with it. This can't be undone." } else { "This can't be undone." };
+    let order = yonder_core::ops::Task { action: yonder_core::ops::Action::Delete, items, into: None };
+    let title = format!("Delete {what}{on} for good?");
+    let dialog =
+        cx.new(|cx| Dialog::confirm(title, text, "Delete", true, move |_, cx| crate::jobs::start(order, cx), cx));
+    // Later, because the window itself may be what is asking.
+    window.defer(cx, move |window, cx| shell.update(cx, |shell, cx| shell.show(dialog, window, cx)));
+}

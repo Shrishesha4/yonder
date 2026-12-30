@@ -1,0 +1,35 @@
+name: Something doesn't work
+description: Report a bug in Yonder
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Take out private names, paths and servers before you paste anything. Everyone can see an issue.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations: { required: true }
+  - type: textarea
+    id: how
+    attributes:
+      label: How can it be repeated?
+    validations: { required: true }
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where?
+      options: [Browsing, Copying or deleting, Servers, Administrator mode, Quick look, Themes and settings, Caches, Something else]
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: From `yonder --version`, or Settings → About
+    validations: { required: true }
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: macOS 27.3 on an M4, or Fedora 44 with Wayland
+    validations: { required: true }

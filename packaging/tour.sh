@@ -1,0 +1,38 @@
+#!/bin/bash
+# Walks through the real window off screen, checks what each key does, and saves pictures to build/tour.
+# It uses made-up home folders, and can't write anywhere else. Names of groups (looking, moving, working,
+# settings, large) run only those, and ONLY=name only the parts with that in their name.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[ "$(uname)" = Darwin ] || { echo "Only on macOS, for now" >&2; exit 1; }
+out="$PWD/build/tour"
+mkdir -p "$out"
+rm -f "$out"/failed-*.png
+cargo build -p yonder --features tour --target-dir target/tour
+room=$(cd "$(mktemp -d)" && pwd -P)
+trap 'rm -rf "$room"' EXIT
+# macOS keeps compiled shaders in its own cache folder.
+caches=$(cd "$(getconf DARWIN_USER_CACHE_DIR)" && pwd -P)
+rules="(version 1)(allow default)(deny file-write*)
+(allow file-write* (subpath \"$room\") (subpath \"$out\") (subpath \"$caches/yonder\") (subpath \"/private/tmp/yonder-$(id -u)\") (literal \"/dev/null\") (literal \"/dev/tty\"))"
+
+walk() {
+    mkdir -p "$room/$1/home" "$room/$1/tmp"
+    HOME="$room/$1/home" YONDER_HOME="$room/$1/home" TMPDIR="$room/$1/tmp" YONDER_TOUR="$out" GROUP="$1" ONLY="${ONLY:-}" \
+        sandbox-exec -p "$rules" "$PWD/target/tour/debug/yonder" >"$room/$1.txt" 2>&1
+}
+failed=0
+jobs=()
+if [ $# -gt 0 ]; then
+    for group; do walk "$group" || failed=1; done
+    cat "$room"/*.txt
+    exit $failed
+fi
+for group in looking moving working settings; do
+    walk "$group" & jobs+=($!)
+done
+for job in "${jobs[@]}"; do wait "$job" || failed=1; done
+# This one measures time, so it runs by itself.
+walk large || failed=1
+cat "$room"/*.txt
+exit $failed

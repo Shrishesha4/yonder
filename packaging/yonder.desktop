@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Yonder
+GenericName=File Manager
+Comment=A fast file explorer for this computer and your servers
+Exec=yonder %U
+Icon=yonder
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+Keywords=files;folders;ssh;sftp;
+StartupNotify=true
+StartupWMClass=yonder

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#12303f"/>
+      <stop offset="0.55" stop-color="#1f6a6b"/>
+      <stop offset="0.8" stop-color="#58b394"/>
+    </linearGradient>
+    <linearGradient id="near" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0f2b31"/>
+      <stop offset="1" stop-color="#0a1c22"/>
+    </linearGradient>
+    <linearGradient id="cream" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fffaf0"/>
+      <stop offset="1" stop-color="#efe3cc"/>
+    </linearGradient>
+    <linearGradient id="green" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#7be5bf"/>
+      <stop offset="1" stop-color="#43c69b"/>
+    </linearGradient>
+    <clipPath id="shape"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+  </defs>
+  <g clip-path="url(#shape)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#sky)"/>
+    <circle cx="716" cy="604" r="150" fill="#ffe9b8" opacity="0.16"/>
+    <circle cx="716" cy="604" r="92" fill="#ffefc9"/>
+    <path d="M100 672c110-70 190-62 290-14s190 40 300-16 170-46 234-20v302H100z" fill="#236065"/>
+    <path d="M100 742c140-44 232-30 330 6s226 34 330-14 124-34 164-30v220H100z" fill="#17464d"/>
+    <path d="M100 822c170-52 268-46 410-36s258 6 414-32v170H100z" fill="url(#near)"/>
+    <rect x="478" y="246" width="60" height="566" rx="30" fill="#c99b67"/>
+    <rect x="478" y="246" width="26" height="566" rx="13" fill="#dcb380"/>
+    <path d="M322 318h382q14 0 23 11l56 65q12 14 0 28l-56 65q-9 11-23 11H322q-26 0-26-26V344q0-26 26-26z" fill="url(#cream)"/>
+    <path d="M702 540H346q-14 0-23 11l-52 60q-12 14 0 28l52 60q9 11 23 11h356q26 0 26-26V566q0-26-26-26z" fill="url(#green)"/>
+    <path d="M362 408h236" stroke="#cdbd9e" stroke-width="26" stroke-linecap="round"/>
+    <path d="M424 625h236" stroke="#1f8f6f" stroke-width="26" stroke-linecap="round" opacity="0.75"/>
+  </g>
+</svg>

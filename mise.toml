@@ -1,0 +1,41 @@
+[tools]
+rust = { version = "stable", components = "clippy,rustfmt", profile = "minimal" }
+
+[tasks.run]
+description = "Run Yonder from source"
+run = "cargo run --release -p yonder --"
+
+[tasks.test]
+description = "Unit tests, on a Mac in a sandbox that protects your files"
+run = "packaging/safe-test.sh --lib --bins"
+
+[tasks.check]
+description = "Formatting and lint"
+run = '''
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+'''
+
+[tasks.tour]
+description = "Walk through the real window off screen, and save pictures in build/tour (Mac)"
+run = "packaging/tour.sh"
+
+[tasks.test-ssh]
+description = "Tests against a throwaway SSH server in Docker"
+run = "packaging/test-ssh.sh"
+
+[tasks.test-linux]
+description = "Build and test in a Linux container"
+run = "packaging/test-linux.sh"
+
+[tasks.check-windows]
+description = "Check in a container that it compiles for Windows"
+run = "packaging/check-windows.sh"
+
+[tasks.bench]
+description = "Time listing, sorting, searching and copying"
+run = "cargo run --release -p yonder-core --example bench"
+
+[tasks.package]
+description = "Build the release package in build/, without installing it"
+run = "packaging/build.sh"

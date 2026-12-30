@@ -1,0 +1,33 @@
+[package]
+name = "yonder"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "A fast file explorer for this computer and your servers"
+
+[features]
+# Walks through the window by itself, checks it and takes pictures: packaging/tour.sh
+tour = ["gpui/test-support", "gpui_platform/test-support"]
+
+[dependencies]
+yonder-core.workspace = true
+crossbeam-channel.workspace = true
+blocking = "1"
+dirs = "6"
+futures = "0.3"
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+zeroize = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"
+objc2-quick-look-thumbnailing = "0.3"

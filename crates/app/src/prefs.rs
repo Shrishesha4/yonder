@@ -1,0 +1,1336 @@
+//! The settings page, and with it the page about caches and storage.
+
+use crate::commands::{COMMANDS, Cancel};
+use crate::dialogs::Dialog;
+use crate::folder::plain;
+use crate::icons::{Icon, icon};
+use crate::input::{Input, InputEvent};
+use crate::shell::{Shell, moves_window};
+use crate::state::{self, Tone, Yonder, change_settings, off, toast, yonder};
+use crate::style::{self, Ui, hue, ui};
+use crate::thumbs;
+use crate::widgets::{Look, button, field, pretty_keys, running, scrollbar, segments, slider, switch, tip, tool};
+use gpui::{prelude::*, *};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use yonder_core::cache::{self, Known, Shelf};
+use yonder_core::config::{Density, Mode, Motion, SETTINGS, Settings, config_dir, ssh_config};
+use yonder_core::theme::{Choice, Color, Colors, Online, Theme};
+use yonder_core::{find, text, walk};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Section {
+    Look,
+    Files,
+    Servers,
+    Keys,
+    Storage,
+    About,
+}
+
+const SECTIONS: [(Section, &str, Icon); 6] = [
+    (Section::Look, "Look", Icon::palette),
+    (Section::Files, "Files", Icon::folder),
+    (Section::Servers, "Servers", Icon::server),
+    (Section::Keys, "Shortcuts", Icon::keyboard),
+    (Section::Storage, "Storage", Icon::gauge),
+    (Section::About, "About", Icon::info),
+];
+
+struct Measured {
+    known: Known,
+    size: Option<u64>,
+    emptying: bool,
+}
+
+pub struct Prefs {
+    pub section: Section,
+    pub focus: FocusHandle,
+    scroll: ScrollHandle,
+    /// Themes that were read, to show their colours
+    samples: HashMap<String, Theme>,
+    find_theme: Entity<Input>,
+    search: Entity<Input>,
+    online: Option<Result<Vec<Online>, String>>,
+    searching: bool,
+    installing: Option<String>,
+    /// The colour being changed
+    color: Option<&'static str>,
+    hex: Entity<Input>,
+    font: Entity<Input>,
+    mono: Entity<Input>,
+    editor: Entity<Input>,
+    terminal: Entity<Input>,
+    ssh_config: Entity<Input>,
+    find_key: Entity<Input>,
+    /// The command that waits for its new keys
+    recording: Option<(&'static str, Subscription)>,
+    others: Vec<Measured>,
+    disk: [(u64, usize); 2],
+    stop: Arc<AtomicBool>,
+    _events: Vec<Subscription>,
+}
+
+impl Prefs {
+    pub fn new(section: Section, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = yonder(cx).settings.clone();
+        let mut events = Vec::new();
+        let field =
+            |label: &'static str, hint: &'static str, value: String, window: &mut Window, cx: &mut Context<Self>| {
+                let input = cx.new(|cx| Input::new(label, hint, window, cx));
+                input.update(cx, |i, cx| i.set_text(value, cx));
+                input
+            };
+        let find_theme = field("Find a theme", "Find a theme", String::new(), window, cx);
+        let search = field("Search Open VSX", "Search Open VSX for themes", String::new(), window, cx);
+        let hex = field("Colour as hex", "#rrggbb", String::new(), window, cx);
+        let font = field("Font", "The system's font", settings.look.font.unwrap_or_default(), window, cx);
+        let mono = field("Font for code", "The system's font", settings.look.mono_font.unwrap_or_default(), window, cx);
+        let editor = field("Editor", "The usual app", settings.apps.editor.unwrap_or_default(), window, cx);
+        let terminal = field("Terminal", "The usual terminal", settings.apps.terminal.unwrap_or_default(), window, cx);
+        let config = settings.ssh.config.map(|p| p.display().to_string()).unwrap_or_default();
+        let ssh_config = field("SSH configuration", "~/.ssh/config", config, window, cx);
+        let find_key = field("Find a shortcut", "Find a command or its keys", String::new(), window, cx);
+
+        for input in [&find_theme, &find_key] {
+            events.push(cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()));
+        }
+        events.push(cx.subscribe(&search, |this: &mut Self, _, event, cx| {
+            if *event == InputEvent::Submitted {
+                this.search_online(cx);
+            }
+        }));
+        events.push(cx.subscribe(&hex, |this: &mut Self, input, event, cx| {
+            if *event == InputEvent::Changed
+                && let (Some(color), Some(name)) = (Color::parse(input.read(cx).text().trim()), this.color)
+            {
+                change_settings(|s| _ = s.theme.colors.insert(name.into(), color.to_string()), cx);
+            }
+        }));
+        type Set = fn(&mut Settings, Option<String>);
+        let texts: [(&Entity<Input>, Set); 5] = [
+            (&font, |s, v| s.look.font = v),
+            (&mono, |s, v| s.look.mono_font = v),
+            (&editor, |s, v| s.apps.editor = v),
+            (&terminal, |s, v| s.apps.terminal = v),
+            (&ssh_config, |s, v| s.ssh.config = v.map(PathBuf::from)),
+        ];
+        for (input, set) in texts {
+            // Half a font's name is no font, so these wait until the person is done.
+            events.push(cx.subscribe(input, move |_, input, event, cx| {
+                if matches!(event, InputEvent::Submitted | InputEvent::Left) {
+                    let value = input.read(cx).text().trim().to_string();
+                    change_settings(|s| set(s, (!value.is_empty()).then_some(value)), cx);
+                }
+            }));
+        }
+        let mut this = Self {
+            section,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            samples: HashMap::new(),
+            find_theme,
+            search,
+            online: None,
+            searching: false,
+            installing: None,
+            color: None,
+            hex,
+            font,
+            mono,
+            editor,
+            terminal,
+            ssh_config,
+            find_key,
+            recording: None,
+            others: Vec::new(),
+            disk: Default::default(),
+            stop: Arc::default(),
+            _events: events,
+        };
+        this.show(section, window, cx);
+        this
+    }
+
+    pub fn show(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        self.section = section;
+        self.recording = None;
+        self.scroll = ScrollHandle::new();
+        match section {
+            Section::Look => self.sample_themes(cx),
+            Section::Storage => self.measure(cx),
+            _ => {}
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    // ---- Look
+
+    fn sample_themes(&mut self, cx: &mut Context<Self>) {
+        let missing: Vec<Choice> =
+            yonder(cx).themes.iter().filter(|c| !self.samples.contains_key(&c.name)).cloned().collect();
+        let work =
+            off(move || missing.into_iter().filter_map(|c| Some((c.name.clone(), c.load().ok()?))).collect::<Vec<_>>());
+        cx.spawn(async move |this, cx| {
+            let themes = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.samples.extend(themes);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn use_theme(choice: &Choice, cx: &mut App) {
+        let (name, dark) = (choice.name.clone(), choice.dark);
+        let shown = style::wants_dark(&yonder(cx).settings, cx.window_appearance());
+        let by_system = yonder(cx).settings.theme.mode == Mode::System;
+        change_settings(
+            |s| {
+                if dark {
+                    s.theme.dark = name.clone()
+                } else {
+                    s.theme.light = name.clone()
+                }
+                if !by_system {
+                    s.theme.mode = if dark { Mode::Dark } else { Mode::Light };
+                }
+            },
+            cx,
+        );
+        if by_system && dark != shown {
+            let when = if dark { "dark" } else { "light" };
+            toast(Tone::Plain, format!("{name} will be used while your system is {when}"), None, cx);
+        }
+    }
+
+    fn search_online(&mut self, cx: &mut Context<Self>) {
+        let typed = self.search.read(cx).text().trim().to_string();
+        self.searching = true;
+        let work = off(move || yonder_core::theme::search_online(&typed));
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.searching = false;
+                this.online = Some(found.map_err(|e| plain(&e)));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn install(&mut self, title: String, work: blocking::Task<std::io::Result<Vec<Choice>>>, cx: &mut Context<Self>) {
+        self.installing = Some(title.clone());
+        cx.spawn(async move |this, cx| {
+            let added = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.installing = None;
+                match added {
+                    Err(e) => toast(Tone::Bad, format!("{title}: {}", plain(&e)), None, cx),
+                    Ok(themes) if themes.is_empty() => {
+                        toast(Tone::Bad, format!("{title} has no colour themes in it"), None, cx)
+                    }
+                    Ok(themes) => {
+                        state::reload_themes(cx);
+                        Self::use_theme(&themes[0], cx);
+                        this.sample_themes(cx);
+                        toast(
+                            Tone::Good,
+                            format!("Added {}", text::items(themes.len()).replace("item", "theme")),
+                            None,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn add_file(&mut self, cx: &mut Context<Self>) {
+        let options =
+            PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Add".into()) };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |this, cx| {
+                let title = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let work = off(move || {
+                    // An extension with themes is small. Anything else is a mistake.
+                    if std::fs::metadata(&path)?.len() > 64 << 20 {
+                        return Err(std::io::Error::other("That is too large for a theme"));
+                    }
+                    yonder_core::theme::install(&std::fs::read(&path)?)
+                });
+                this.install(title, work, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn themes(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let settings = &yonder(cx).settings.theme;
+        let (light, dark) = (settings.light.clone(), settings.dark.clone());
+        let themes = yonder(cx).themes.clone();
+        let wanted = self.find_theme.read(cx).text().trim().to_string();
+        let shown = find::rank(themes.iter().cloned(), &wanted, |c| format!("{} {}", c.name, c.from));
+        let cards = shown.into_iter().take(150).enumerate().map(|(at, choice)| {
+            let on = choice.name == if choice.dark { &dark } else { &light }.as_str();
+            let sample = self.samples.get(&choice.name).map(sample);
+            let blank = || div().h(px(64.)).bg(ui.muted.opacity(0.1)).into_any_element();
+            let (name, from) = (choice.name.clone(), choice.from.clone());
+            div()
+                .id(("theme", at))
+                .role(Role::RadioButton)
+                .aria_label(name.clone())
+                .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                .w(px(158.))
+                .rounded(ui.radius)
+                .overflow_hidden()
+                .border_2()
+                .border_color(if on { ui.accent } else { ui.border })
+                .hover(|d| d.border_color(if on { ui.accent } else { ui.muted }))
+                .child(sample.unwrap_or_else(blank))
+                .child(
+                    div()
+                        .px_2()
+                        .py_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().flex_1().min_w_0().truncate().child(name))
+                                .child(icon(if choice.dark { Icon::moon } else { Icon::sun }, px(12.), ui.muted)),
+                        )
+                        .child(div().truncate().text_size(ui.small()).text_color(ui.muted).child(from)),
+                )
+                .on_click(move |_, _, cx| Self::use_theme(&choice, cx))
+        });
+        div().flex().flex_wrap().gap_3().children(cards.collect::<Vec<_>>())
+    }
+
+    fn online(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let results: Vec<AnyElement> = match &self.online {
+            None => Vec::new(),
+            Some(Err(e)) => vec![div().text_color(ui.danger).child(e.clone()).into_any_element()],
+            Some(Ok(found)) if found.is_empty() => {
+                vec![div().text_color(ui.muted).child("Nothing found").into_any_element()]
+            }
+            Some(Ok(found)) => found
+                .iter()
+                .enumerate()
+                .map(|(at, theme)| {
+                    let title = theme.title.clone().unwrap_or_else(|| theme.name.clone());
+                    let busy = self.installing.as_ref() == Some(&title);
+                    let about = format!("{}, {} downloads", theme.namespace, text::count(theme.downloads as usize));
+                    let (online, name) = (theme.clone(), title.clone());
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(ui.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().flex().gap_2().child(title).child(div().text_color(ui.muted).child(about)))
+                                .children(
+                                    theme
+                                        .description
+                                        .clone()
+                                        .map(|d| div().truncate().text_size(ui.small()).text_color(ui.muted).child(d)),
+                                ),
+                        )
+                        .child(button(("install", at), if busy { "Adding…" } else { "Add" }, Look::Plain, ui).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if this.installing.is_none() {
+                                    let online = online.clone();
+                                    this.install(name.clone(), off(move || online.install()), cx);
+                                }
+                            }),
+                        ))
+                        .into_any_element()
+                })
+                .collect(),
+        };
+        div().flex().flex_col().children(results)
+    }
+
+    fn pick_color(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        self.color = if self.color == Some(name) { None } else { Some(name) };
+        let color = ui(cx).theme.colors.get(name).unwrap_or_default();
+        self.hex.update(cx, |i, cx| i.set_text(color.to_string(), cx));
+        cx.notify();
+    }
+
+    fn colors(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let own = yonder(cx).settings.theme.colors.clone();
+        let swatches: Vec<_> = Colors::NAMES
+            .iter()
+            .map(|&(name, what)| {
+                let color = ui.theme.colors.get(name).unwrap_or_default();
+                let on = self.color == Some(name);
+                div()
+                    .id(name)
+                    .role(Role::Button)
+                    .aria_label(name.replace('_', " "))
+                    .tooltip(tip(what))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w(px(158.))
+                    .h(px(30.))
+                    .px_2()
+                    .rounded(ui.radius)
+                    .border_1()
+                    .border_color(if on { ui.accent } else { ui.border })
+                    .hover(|d| d.bg(ui.hover))
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .flex_none()
+                            .rounded(px(4.))
+                            .bg(hue(color))
+                            .border_1()
+                            .border_color(ui.border),
+                    )
+                    .child(div().flex_1().truncate().child(name.replace('_', " ")))
+                    .when(own.contains_key(name), |d| d.child(div().size(px(6.)).rounded_full().bg(ui.accent)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_color(name, cx)))
+            })
+            .collect();
+        let editor = self.color.map(|name| {
+            let color = hue(ui.theme.colors.get(name).unwrap_or_default());
+            let set = |change: fn(&mut Hsla, f32)| {
+                let hex = self.hex.clone();
+                move |value: f32, _: &mut Window, cx: &mut App| {
+                    let mut new = hue(style::ui(cx).theme.colors.get(name).unwrap_or_default());
+                    change(&mut new, value);
+                    let text = to_color(new).to_string();
+                    hex.update(cx, |i, cx| i.set_text(text.clone(), cx));
+                    change_settings(|s| _ = s.theme.colors.insert(name.into(), text), cx);
+                }
+            };
+            let part = |title: &'static str, slider: AnyElement| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(76.)).text_color(ui.muted).child(title))
+                    .child(slider)
+            };
+            let what = Colors::NAMES.iter().find(|(n, _)| *n == name).map_or("", |(_, w)| w);
+            div()
+                .flex()
+                .gap_6()
+                .mt_2()
+                .p_3()
+                .rounded(ui.radius)
+                .bg(ui.muted.opacity(0.08))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(part(
+                            "Hue",
+                            slider("hue", color.h * 360., 0.0..=360., 1., ui, set(|c, v| c.h = v / 360.))
+                                .into_any_element(),
+                        ))
+                        .child(part(
+                            "Strength",
+                            slider("saturation", color.s * 100., 0.0..=100., 1., ui, set(|c, v| c.s = v / 100.))
+                                .into_any_element(),
+                        ))
+                        .child(part(
+                            "Lightness",
+                            slider("lightness", color.l * 100., 0.0..=100., 1., ui, set(|c, v| c.l = v / 100.))
+                                .into_any_element(),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_color(ui.muted).child(what))
+                        .child(field(ui, false).w(px(130.)).child(self.hex.clone()))
+                        .child(button("reset-color", "Back to the theme's", Look::Plain, ui).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                change_settings(|s| _ = s.theme.colors.remove(name), cx);
+                                this.color = None;
+                                this.pick_color(name, cx);
+                            },
+                        ))),
+                )
+        });
+        div().flex().flex_col().child(div().flex().flex_wrap().gap_2().children(swatches)).children(editor)
+    }
+
+    fn look(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = yonder(cx).settings.clone();
+        let mode = segments(
+            "mode",
+            s.theme.mode,
+            &[(Mode::System, "As the system"), (Mode::Light, "Light"), (Mode::Dark, "Dark")],
+            ui,
+            |v, _, cx| change_settings(|s| s.theme.mode = v, cx),
+        );
+        let density = segments(
+            "density",
+            s.look.density,
+            &[(Density::Compact, "Compact"), (Density::Normal, "Normal"), (Density::Roomy, "Roomy")],
+            ui,
+            |v, _, cx| change_settings(|s| s.look.density = v, cx),
+        );
+        let motion = segments(
+            "motion",
+            s.look.motion,
+            &[(Motion::Off, "None"), (Motion::Quick, "Quick"), (Motion::Normal, "Normal")],
+            ui,
+            |v, _, cx| change_settings(|s| s.look.motion = v, cx),
+        );
+        let size = slider("font-size", s.look.font_size, 10.0..=24., 1., ui, |v, _, cx| {
+            change_settings(|s| s.look.font_size = v, cx)
+        });
+        let radius =
+            slider("radius", s.look.radius, 0.0..=16., 1., ui, |v, _, cx| change_settings(|s| s.look.radius = v, cx));
+        let changed = !s.theme.colors.is_empty();
+        vec![
+            line("Appearance", "", mode, ui),
+            line(
+                "See-through",
+                "Lets what is behind the window shine through.",
+                on_off("see-through", s.theme.see_through, |s, v| s.theme.see_through = v, ui),
+                ui,
+            ),
+            title("Theme", ui),
+            div()
+                .flex()
+                .gap_2()
+                .pb_3()
+                .child(
+                    field(ui, false)
+                        .w(px(260.))
+                        .child(icon(Icon::search, px(14.), ui.muted))
+                        .child(self.find_theme.clone()),
+                )
+                .child(
+                    button("add-vsix", "Add a .vsix file…", Look::Plain, ui)
+                        .on_click(cx.listener(|this, _, _, cx| this.add_file(cx))),
+                )
+                .into_any_element(),
+            self.themes(ui, cx).into_any_element(),
+            title("More themes", ui),
+            note(
+                "Themes for VS Code work here. Those of editors on this computer are already in the list above. Searching asks open-vsx.org.",
+                ui,
+            ),
+            div()
+                .relative()
+                .flex()
+                .gap_2()
+                .py_2()
+                .child(
+                    field(ui, false)
+                        .w(px(260.))
+                        .child(icon(Icon::search, px(14.), ui.muted))
+                        .child(self.search.clone()),
+                )
+                .child(
+                    button("search", if self.searching { "Searching…" } else { "Search" }, Look::Plain, ui)
+                        .on_click(cx.listener(|this, _, _, cx| this.search_online(cx))),
+                )
+                .into_any_element(),
+            self.online(ui, cx).into_any_element(),
+            title("Single colours", ui),
+            note("These go on top of whichever theme is chosen.", ui),
+            div().pt_2().child(self.colors(ui, cx)).into_any_element(),
+            div()
+                .pt_2()
+                .when(changed, |d| {
+                    d.child(div().flex().child(
+                        button("reset-colors", "Remove all my colours", Look::Plain, ui).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.color = None;
+                                change_settings(|s| s.theme.colors.clear(), cx);
+                            },
+                        )),
+                    ))
+                })
+                .into_any_element(),
+            title("Text and shape", ui),
+            line("Text size", "", valued(size, format!("{:.0}", s.look.font_size), ui), ui),
+            line("Font", "The name of an installed font.", field(ui, false).w(px(200.)).child(self.font.clone()), ui),
+            line("Font for code", "", field(ui, false).w(px(200.)).child(self.mono.clone()), ui),
+            line("Space between rows", "", density, ui),
+            line("Round corners", "", valued(radius, format!("{:.0}", s.look.radius), ui), ui),
+            line(
+                "Colourful icons",
+                "Shows the kind of a file by the colour of its icon.",
+                on_off("colorful", s.look.colorful_icons, |s, v| s.look.colorful_icons = v, ui),
+                ui,
+            ),
+            line(
+                "Movement",
+                if cfg!(target_os = "macos") { "None if the Mac is set to reduce motion." } else { "" },
+                motion,
+                ui,
+            ),
+        ]
+    }
+
+    // ---- Files and servers
+
+    fn files(&self, ui: &Rc<Ui>, _: &mut Context<Self>, s: &Settings) -> Vec<AnyElement> {
+        let f = &s.files;
+        vec![
+            line(
+                "Show hidden files",
+                "Files whose names start with a dot.",
+                on_off("hidden", f.show_hidden, |s, v| s.files.show_hidden = v, ui),
+                ui,
+            ),
+            line(
+                "Folders first",
+                "",
+                on_off("folders-first", f.folders_first, |s, v| s.files.folders_first = v, ui),
+                ui,
+            ),
+            line(
+                "Dates as time passed",
+                "“5 min ago” instead of the full date.",
+                on_off("relative", f.relative_dates, |s, v| s.files.relative_dates = v, ui),
+                ui,
+            ),
+            line(
+                "Small pictures in the grid",
+                "",
+                on_off("thumbnails", f.thumbnails, |s, v| s.files.thumbnails = v, ui),
+                ui,
+            ),
+            line(
+                "Work out folder sizes",
+                "Reads everything below each folder you open on this computer, so it costs some work.",
+                on_off("sizes", f.folder_sizes, |s, v| s.files.folder_sizes = v, ui),
+                ui,
+            ),
+            line(
+                "Ask before using the trash",
+                "Deleting for good always asks.",
+                on_off("confirm", f.confirm_trash, |s, v| s.files.confirm_trash = v, ui),
+                ui,
+            ),
+            line(
+                "Open the last tabs at the start",
+                "",
+                on_off("reopen", f.reopen_tabs, |s, v| s.files.reopen_tabs = v, ui),
+                ui,
+            ),
+            title("Apps", ui),
+            line(
+                "Editor",
+                "For “Edit”. An app's name, or the path to a program.",
+                field(ui, false).w(px(220.)).child(self.editor.clone()),
+                ui,
+            ),
+            line("Terminal", "", field(ui, false).w(px(220.)).child(self.terminal.clone()), ui),
+        ]
+    }
+
+    fn servers(&self, ui: &Rc<Ui>, cx: &mut Context<Self>, s: &Settings) -> Vec<AnyElement> {
+        let mut rows = vec![line(
+            "Show SSH servers",
+            "Reads the names in your SSH configuration and lists them in the sidebar. Nothing connects until you open one.",
+            on_off("ssh", s.ssh.enabled, |s, v| s.ssh.enabled = v, ui),
+            ui,
+        )];
+        if s.ssh.enabled {
+            let hosts = yonder(cx).hosts.len();
+            let file = yonder(cx).short(&yonder_core::Location::local(ssh_config(s)));
+            let found = match hosts {
+                0 => format!("No servers found in {file}"),
+                1 => format!("1 server found in {file}"),
+                n => format!("{n} servers found in {file}"),
+            };
+            let every = slider("refresh", s.ssh.refresh_seconds as f32, 0.0..=60., 5., ui, |v, _, cx| {
+                change_settings(|s| s.ssh.refresh_seconds = v as u32, cx)
+            });
+            let shown =
+                if s.ssh.refresh_seconds == 0 { "never".into() } else { format!("{} s", s.ssh.refresh_seconds) };
+            rows.extend([
+                note(&found, ui),
+                line("Configuration", "", field(ui, false).w(px(260.)).child(self.ssh_config.clone()), ui),
+                line(
+                    "One connection for everything",
+                    "Copying uses the connection that is already open, so you sign in once.",
+                    on_off("reuse", s.ssh.reuse, |s, v| s.ssh.reuse = v, ui),
+                    ui,
+                ),
+                line(
+                    "Look for changes",
+                    "Servers don't tell when a folder changes, so Yonder looks again now and then.",
+                    valued(every, shown, ui),
+                    ui,
+                ),
+            ]);
+        }
+        rows.extend([
+            title("How it works", ui),
+            note("Yonder uses the ssh program of your system. So your keys, agents, jump hosts and known hosts work as they do in a terminal, and Yonder never sees your keys.", ui),
+            note("Administrator mode runs the server's own file service with sudo. Yonder asks for the password when the server does, passes it on, and doesn't keep it.", ui),
+        ]);
+        rows
+    }
+
+    // ---- Shortcuts
+
+    fn record(&mut self, name: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let heard = cx.intercept_keystrokes(move |event, _, cx| {
+            let key = event.keystroke.clone();
+            // Only a modifier so far
+            if ["shift", "control", "alt", "platform", "function", ""].contains(&key.key.as_str()) {
+                return;
+            }
+            cx.stop_propagation();
+            let this = this.clone();
+            cx.defer(move |cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.recording = None;
+                    cx.notify();
+                });
+                if key.key != "escape" {
+                    let text = key.unparse(cx.platform_info().os);
+                    change_settings(
+                        |s| {
+                            s.keys.retain(|_, n| n != name);
+                            s.keys.insert(text, name.into());
+                        },
+                        cx,
+                    );
+                }
+            });
+        });
+        self.recording = Some((name, heard));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn keys(&self, ui: &Rc<Ui>, cx: &mut Context<Self>, s: &Settings) -> Vec<AnyElement> {
+        let wanted = self.find_key.read(cx).text().trim().to_lowercase();
+        let mut rows = vec![
+            line(
+                "Keys as in Vim",
+                "h j k l to move, gg and G, yy, dd and p to copy, cut and paste. Typing a name to jump to it is off then.",
+                on_off("vim", s.vim_keys, |s, v| s.vim_keys = v, ui),
+                ui,
+            ),
+            div()
+                .flex()
+                .gap_2()
+                .py_3()
+                .child(
+                    field(ui, false)
+                        .w(px(260.))
+                        .child(icon(Icon::search, px(14.), ui.muted))
+                        .child(self.find_key.clone()),
+                )
+                .child(
+                    button("keys-file", "Edit settings.json", Look::Plain, ui)
+                        .on_click(|_, _, cx| crate::system::open_settings_file(SETTINGS, cx)),
+                )
+                .into_any_element(),
+        ];
+        let mut group = "";
+        for command in COMMANDS {
+            let own: Vec<&String> = s.keys.iter().filter(|(_, n)| *n == command.name).map(|(k, _)| k).collect();
+            let usual = command.keys().iter().map(|k| k.to_string());
+            let keys: Vec<String> =
+                own.iter().map(|k| k.to_string()).chain(usual).map(|k| pretty_keys(&k, cx)).collect();
+            let about = format!("{} {} {}", command.title, command.group, keys.join(" ")).to_lowercase();
+            if !wanted.is_empty() && !wanted.split_whitespace().all(|w| about.contains(w)) {
+                continue;
+            }
+            let now = if command.group.is_empty() { "Moving about" } else { command.group };
+            if now != group {
+                group = now;
+                rows.push(title(now, ui));
+            }
+            let name = command.name;
+            let recording = self.recording.as_ref().is_some_and(|(n, _)| *n == name);
+            let shown = if recording { "Press the new keys, or esc".to_string() } else { keys.join("   ") };
+            let changed = !own.is_empty();
+            rows.push(
+                div()
+                    .id(name)
+                    .group("key")
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(30.))
+                    .border_b_1()
+                    .border_color(ui.border.opacity(0.6))
+                    .child(div().flex_1().child(command.title))
+                    .child(div().text_color(if recording { ui.accent } else { ui.muted }).child(shown))
+                    .child(
+                        tool(("record", rows.len()), Icon::pencil, recording, ui)
+                            .size(px(22.))
+                            .aria_label("Change these keys")
+                            .tooltip(tip("Change these keys"))
+                            .on_click(cx.listener(move |this, _, window, cx| this.record(name, window, cx))),
+                    )
+                    .child(
+                        tool(("usual", rows.len()), Icon::undo, false, ui)
+                            .size(px(22.))
+                            .aria_label("Back to the usual keys")
+                            .when(!changed, |d| d.invisible())
+                            .tooltip(tip("Back to the usual keys"))
+                            .on_click(move |_, _, cx| change_settings(|s| s.keys.retain(|_, n| n != name), cx)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    // ---- Storage
+
+    fn measure(&mut self, cx: &mut Context<Self>) {
+        self.stop.store(true, Relaxed);
+        self.stop = Arc::new(AtomicBool::new(false));
+        self.others = cache::known().into_iter().map(|known| Measured { known, size: None, emptying: false }).collect();
+        let paths: Vec<PathBuf> = self.others.iter().map(|m| m.known.path.clone()).collect();
+        let stop = self.stop.clone();
+        let (tx, mut rx) = futures::channel::mpsc::unbounded();
+        off(move || {
+            for path in paths {
+                let size = walk::measure(&yonder_core::local::Local, &path, &stop, &Default::default());
+                if stop.load(Relaxed) || tx.unbounded_send((path, size.bytes)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            while let Some((path, size)) = rx.next().await {
+                let kept = this.update(cx, |this, cx| {
+                    if let Some(m) = this.others.iter_mut().find(|m| m.known.path == path) {
+                        m.size = Some(size);
+                    }
+                    cx.notify();
+                });
+                if kept.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        self.measure_own(cx);
+    }
+
+    fn measure_own(&mut self, cx: &mut Context<Self>) {
+        let own = off(|| [thumbs::shelf().used(), crate::system::server_files().used()]);
+        cx.spawn(async move |this, cx| {
+            let disk = own.await;
+            let _ = this.update(cx, |this, cx| {
+                this.disk = disk;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_shelf(&mut self, shelf: Shelf, keep: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let work = off(move || shelf.clear(&keep));
+        cx.spawn(async move |this, cx| {
+            let freed = work.await;
+            let _ = this.update(cx, |this, cx| {
+                toast(Tone::Good, format!("Freed {}", text::size(freed)), None, cx);
+                this.measure_own(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn empty(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(m) = self.others.iter_mut().find(|m| m.known.path == path) else { return };
+        m.emptying = true;
+        let (known, before) =
+            (Known { name: m.known.name.clone(), path: path.clone(), note: m.known.note }, m.size.unwrap_or(0));
+        let name = known.name.clone();
+        let work = off(move || {
+            let problems = cache::empty(&known, &Default::default());
+            let left =
+                walk::measure(&yonder_core::local::Local, &known.path, &AtomicBool::new(false), &Default::default());
+            (problems, left.bytes)
+        });
+        cx.spawn(async move |this, cx| {
+            let (problems, left) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(m) = this.others.iter_mut().find(|m| m.known.path == path) {
+                    m.emptying = false;
+                    m.size = Some(left);
+                }
+                let freed = text::size(before.saturating_sub(left));
+                match problems {
+                    Err(e) => toast(Tone::Bad, format!("{name}: {}", plain(&e)), None, cx),
+                    Ok(p) if p.is_empty() => toast(Tone::Good, format!("Emptied {name}, {freed} freed"), None, cx),
+                    Ok(p) => toast(
+                        Tone::Plain,
+                        format!("{name}: {freed} freed, and {} in use or protected", text::items(p.len())),
+                        None,
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn storage(&self, ui: &Rc<Ui>, cx: &mut Context<Self>, s: &Settings) -> Vec<AnyElement> {
+        let y = yonder(cx);
+        let ((bytes, folders), hits, misses) = (y.folders.used(), y.folders.hits, y.folders.misses);
+        let asked = hits + misses;
+        let rate = if asked > 0 {
+            format!(", {} of {} visits came from it", text::count(hits as usize), text::count(asked as usize))
+        } else {
+            String::new()
+        };
+        let editing = y.edits.dirs();
+        let (count, memory) = thumbs::used(cx);
+        let [(thumb_bytes, thumb_files), (server_bytes, server_files)] = self.disk;
+        let limit = |id: &'static str, value: u32, most: f32, step: f32, set: fn(&mut Settings, u32)| {
+            let slide = slider(id, value as f32, step..=most, step, ui, move |v, _, cx| {
+                change_settings(|s| set(s, v as u32), cx)
+            });
+            valued(slide, text::size(value as u64 * 1_000_000), ui)
+        };
+        let own = |name: &'static str, about: String, used: u64, most: u32, clear: Stateful<Div>, limit: Div| {
+            let part = (used as f32 / (most as f32 * 1e6)).clamp(0.0, 1.0);
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .py_3()
+                .border_b_1()
+                .border_color(ui.border.opacity(0.6))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(name)
+                                .child(div().text_size(ui.small()).text_color(ui.muted).child(about)),
+                        )
+                        .child(div().child(text::size(used)))
+                        .child(clear),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_4()
+                        .child(div().flex_1().child(crate::widgets::bar(Some(part), ui.accent, ui, name)))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_color(ui.muted).child("Limit"))
+                                .child(limit),
+                        ),
+                )
+                .into_any_element()
+        };
+        let mut rows = vec![
+            title("Yonder's own", ui),
+            note(
+                "Everything here is made again when it's needed. Old things go by themselves when a limit is reached.",
+                ui,
+            ),
+            own(
+                "Folder contents, in memory",
+                format!("{} folders{rate}", text::count(folders)),
+                bytes as u64,
+                s.cache.folders_mb,
+                button("clear-folders", "Empty", Look::Plain, ui).on_click(cx.listener(|_, _, _, cx| {
+                    cx.global_mut::<Yonder>().folders.clear();
+                    cx.notify();
+                })),
+                limit("limit-folders", s.cache.folders_mb, 512., 16., |s, v| s.cache.folders_mb = v),
+            ),
+            own(
+                "Small pictures",
+                format!(
+                    "{} on disk, and {} in memory with {}",
+                    text::items(thumb_files),
+                    text::items(count),
+                    text::size(memory as u64)
+                ),
+                thumb_bytes,
+                s.cache.thumbnails_mb,
+                button("clear-thumbs", "Empty", Look::Plain, ui).on_click(cx.listener(|this, _, _, cx| {
+                    thumbs::clear(cx);
+                    this.clear_shelf(thumbs::shelf(), Vec::new(), cx);
+                })),
+                limit("limit-thumbs", s.cache.thumbnails_mb, 2048., 64., |s, v| s.cache.thumbnails_mb = v),
+            ),
+            own(
+                "Copies of server files",
+                format!("{}. Those you are working on ({}) are kept.", text::items(server_files), editing.len()),
+                server_bytes,
+                s.cache.server_files_mb,
+                button("clear-server", "Empty", Look::Plain, ui).on_click(cx.listener(move |this, _, _, cx| {
+                    let keep = yonder(cx).edits.dirs();
+                    this.clear_shelf(crate::system::server_files(), keep, cx);
+                })),
+                limit("limit-server", s.cache.server_files_mb, 10_240., 256., |s, v| s.cache.server_files_mb = v),
+            ),
+            line(
+                "Keep copies of server files",
+                "",
+                valued(
+                    slider("days", s.cache.server_files_days as f32, 1.0..=60., 1., ui, |v, _, cx| {
+                        change_settings(|s| s.cache.server_files_days = v as u32, cx)
+                    }),
+                    if s.cache.server_files_days == 1 {
+                        "1 day".into()
+                    } else {
+                        format!("{} days", s.cache.server_files_days)
+                    },
+                    ui,
+                ),
+                ui,
+            ),
+            title("Other programs' caches on this computer", ui),
+            note("Their programs make them again, which takes time or a download. Emptying one always asks first.", ui),
+        ];
+        let mut others: Vec<&Measured> = self.others.iter().filter(|m| m.size != Some(0)).collect();
+        others.sort_by_key(|m| std::cmp::Reverse(m.size));
+        let largest = others.iter().filter_map(|m| m.size).max().unwrap_or(1).max(1);
+        let total: u64 = others.iter().filter_map(|m| m.size).sum();
+        let waiting = others.iter().any(|m| m.size.is_none());
+        if others.is_empty() {
+            rows.push(note("None found.", ui));
+        }
+        for (at, m) in others.into_iter().enumerate() {
+            let path = m.known.path.clone();
+            let (name, size, about) = (m.known.name.clone(), m.size, m.known.note);
+            let shown = match size {
+                Some(size) => text::size(size),
+                None => "…".into(),
+            };
+            let part = size.unwrap_or(0) as f32 / largest as f32;
+            let ask = cx.listener(move |_, _, window, cx| {
+                let (this, path, name) = (cx.weak_entity(), path.clone(), name.clone());
+                let text = format!(
+                    "{about} This deletes what is in {}, {}.",
+                    path.display(),
+                    size.map(text::size).unwrap_or_default()
+                );
+                let Some(shell) = Shell::of(window) else { return };
+                window.defer(cx, move |window, cx| {
+                    let yes = move |_: &mut Window, cx: &mut App| _ = this.update(cx, |this, cx| this.empty(path, cx));
+                    let dialog = cx
+                        .new(|cx| Dialog::confirm(format!("Empty the cache of {name}?"), text, "Empty", true, yes, cx));
+                    shell.update(cx, |shell, cx| shell.show(dialog, window, cx));
+                });
+            });
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .h(px(46.))
+                    .border_b_1()
+                    .border_color(ui.border.opacity(0.6))
+                    .child(
+                        div().flex_1().min_w_0().child(m.known.name.clone()).child(
+                            div()
+                                .truncate()
+                                .text_size(ui.small())
+                                .text_color(ui.muted)
+                                .child(yonder(cx).short(&yonder_core::Location::local(&m.known.path))),
+                        ),
+                    )
+                    .child(div().w(px(110.)).child(crate::widgets::bar(
+                        size.map(|_| part),
+                        ui.archive,
+                        ui,
+                        ("other", at),
+                    )))
+                    .child(div().w(px(70.)).flex().justify_end().child(shown))
+                    .child(
+                        button(("empty", at), if m.emptying { "Emptying…" } else { "Empty…" }, Look::Plain, ui)
+                            .when(!m.emptying && size.is_some(), |d| d.on_click(ask)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if total > 0 {
+            rows.push(note(&format!("{}{} together", text::size(total), if waiting { " so far" } else { "" }), ui));
+        }
+        rows
+    }
+
+    fn about(&self, ui: &Rc<Ui>) -> Vec<AnyElement> {
+        let link = |id: &'static str, name: &'static str, url: &'static str| {
+            button(id, name, Look::Plain, ui).on_click(move |_, _, cx| cx.open_url(url))
+        };
+        vec![
+            div()
+                .flex()
+                .items_center()
+                .gap_4()
+                .py_4()
+                .child(icon(Icon::signpost, px(54.), ui.accent))
+                .child(
+                    div()
+                        .child(div().text_size(ui.size * 1.7).font_weight(FontWeight::SEMIBOLD).child("Yonder"))
+                        .child(div().text_color(ui.muted).child(format!("Version {}", env!("CARGO_PKG_VERSION")))),
+                )
+                .into_any_element(),
+            note("A fast file explorer for this computer and your servers. Free and open, under the MIT licence.", ui),
+            div()
+                .flex()
+                .gap_2()
+                .py_3()
+                .child(link("source", "Source code", env!("CARGO_PKG_REPOSITORY")))
+                .child(link("problem", "Report a problem", concat!(env!("CARGO_PKG_REPOSITORY"), "/issues")))
+                .child(
+                    button("folder", "Open the settings folder", Look::Plain, ui).on_click(|_, window, cx| {
+                        Shell::go(yonder_core::Location::local(config_dir()), true, window, cx)
+                    }),
+                )
+                .into_any_element(),
+            title("What leaves this computer", ui),
+            note(
+                "Yonder has no accounts and sends nothing about you or your files to anyone. It talks to your own servers when you open them, and to open-vsx.org when you search for or add themes there.",
+                ui,
+            ),
+        ]
+    }
+}
+
+impl Drop for Prefs {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+pub fn to_color(color: Hsla) -> Color {
+    let c = Rgba::from(color);
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    Color(byte(c.r) << 24 | byte(c.g) << 16 | byte(c.b) << 8 | byte(c.a))
+}
+
+/// A tiny window in the colours of a theme.
+fn sample(theme: &Theme) -> AnyElement {
+    let c = &theme.colors;
+    let bar = |color: Color, width: f32| div().h(px(4.)).w(px(width)).rounded_full().bg(hue(color));
+    let row = |mark: Color, name: Color, width: f32, on: bool| {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(11.))
+            .px_1()
+            .rounded(px(2.))
+            .when(on, |d| d.bg(hue(c.selection)))
+            .child(div().size(px(6.)).rounded(px(1.5)).bg(hue(mark)))
+            .child(bar(name, width))
+    };
+    div()
+        .flex()
+        .h(px(64.))
+        .bg(hue(c.background))
+        .child(
+            div()
+                .w(px(40.))
+                .h_full()
+                .bg(hue(c.sidebar))
+                .p_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(bar(c.muted, 18.))
+                .child(bar(c.accent, 24.))
+                .child(bar(c.muted, 14.)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .p_1()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(row(c.folder, c.text, 46., false))
+                .child(row(c.folder, c.on_selection, 58., true))
+                .child(row(c.image, c.text, 38., false))
+                .child(row(c.code, c.text, 52., false)),
+        )
+        .into_any_element()
+}
+
+fn title(text: &str, ui: &Rc<Ui>) -> AnyElement {
+    div()
+        .pt_6()
+        .pb_2()
+        .text_size(ui.size * 1.1)
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(text.to_string())
+        .into_any_element()
+}
+
+fn note(text: &str, ui: &Rc<Ui>) -> AnyElement {
+    div().max_w(px(620.)).py_1().text_color(ui.muted).child(text.to_string()).into_any_element()
+}
+
+fn line(name: &str, about: &str, control: impl IntoElement, ui: &Rc<Ui>) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_4()
+        .min_h(px(44.))
+        .py_2()
+        .border_b_1()
+        .border_color(ui.border.opacity(0.6))
+        .child(div().flex_1().min_w_0().child(name.to_string()).when(!about.is_empty(), |d| {
+            d.child(div().text_size(ui.small()).text_color(ui.muted).child(about.to_string()))
+        }))
+        .child(control)
+        .into_any_element()
+}
+
+fn valued(control: impl IntoElement, value: String, ui: &Rc<Ui>) -> Div {
+    div().flex().items_center().gap_3().child(control).child(div().w(px(56.)).text_color(ui.muted).child(value))
+}
+
+fn on_off(id: &'static str, on: bool, set: fn(&mut Settings, bool), ui: &Rc<Ui>) -> impl IntoElement + use<> {
+    switch(id, on, id.replace('-', " "), ui).on_click(move |_, _, cx| change_settings(|s| set(s, !on), cx))
+}
+
+impl Render for Prefs {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ui = ui(cx);
+        let settings = yonder(cx).settings.clone();
+        let rows = match self.section {
+            Section::Look => self.look(&ui, cx),
+            Section::Files => self.files(&ui, cx, &settings),
+            Section::Servers => self.servers(&ui, cx, &settings),
+            Section::Keys => self.keys(&ui, cx, &settings),
+            Section::Storage => self.storage(&ui, cx, &settings),
+            Section::About => self.about(&ui),
+        };
+        let (name, _) =
+            SECTIONS.iter().find(|(s, _, _)| *s == self.section).map_or(("", Icon::gear), |(_, n, i)| (*n, *i));
+        let tabs = SECTIONS.iter().map(|&(section, name, which)| {
+            let on = section == self.section;
+            div()
+                .id(name)
+                .role(Role::Tab)
+                .aria_label(name)
+                .aria_selected(on)
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(px(30.))
+                .px_2()
+                .rounded(ui.radius)
+                .text_color(if on { ui.text } else { ui.muted })
+                .when(on, |d| d.bg(ui.selection_idle))
+                .when(!on, |d| d.hover(|d| d.bg(ui.hover)))
+                .child(icon(which, px(16.), if on { ui.accent } else { ui.muted }))
+                .child(name)
+                .on_click(cx.listener(move |this, _, window, cx| this.show(section, window, cx)))
+        });
+        let busy = self.searching || self.installing.is_some();
+        div()
+            .id("prefs")
+            .key_context("Prefs")
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                moves_window(div().id("prefs-top"))
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(46.))
+                    .px_4()
+                    .border_b_1()
+                    .border_color(ui.border)
+                    .child(div().flex_1().text_size(ui.size * 1.2).font_weight(FontWeight::SEMIBOLD).child(name))
+                    .child(
+                        tool("close-prefs", Icon::close, false, &ui)
+                            .aria_label("Close the settings")
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(Cancel), cx)),
+                    )
+                    .when(busy, |d| {
+                        d.child(div().absolute().bottom_0().left_0().w_full().h(px(2.)).child(running(
+                            ui.accent,
+                            "prefs-busy",
+                            &ui,
+                        )))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(150.))
+                            .p_3()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(tabs.collect::<Vec<_>>()),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(
+                                div()
+                                    .id("prefs-scroll")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .pl_4()
+                                    .pr_8()
+                                    .pt_2()
+                                    .pb_8()
+                                    .child(div().max_w(px(700.)).children(rows)),
+                            )
+                            .child(scrollbar("prefs-bar", &self.scroll, &ui)),
+                    ),
+            )
+    }
+}
