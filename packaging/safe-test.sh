@@ -24,6 +24,7 @@ rules="(version 1)(allow default)(deny file-write*)
 (allow file-write* (subpath \"$room\") (subpath \"/private/tmp/yonder-$(id -u)\") (literal \"/dev/null\") (literal \"/dev/tty\"))"
 failed=0
 while read -r program; do
-    (cd "$room" && sandbox-exec -p "$rules" "$program" ${ONLY:-}) || failed=1
+    # What they start mustn't read the rest of this list.
+    (cd "$room" && sandbox-exec -p "$rules" "$program" ${ONLY:-} </dev/null) || failed=1
 done <<<"$programs"
 exit $failed

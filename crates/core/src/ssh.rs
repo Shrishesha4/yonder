@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use zeroize::Zeroizing;
@@ -321,6 +321,44 @@ impl Hub {
         Script::start(command, source)
     }
 
+    /// Runs a script as the administrator, and tells every line that it writes. Asks for the password if sudo wants one.
+    /// Names and other things from outside must have gone through [`quote`].
+    pub fn script_as_root(&self, source: &Source, script: &str, tell: &dyn Fn(&str)) -> io::Result<()> {
+        use base64::Engine;
+        let code = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        // Letters and digits mean the same to every shell on the way.
+        let script = format!("script=$(echo {} | base64 -d); {SUDO_SCRIPT}", code(script));
+        let mut command = match source {
+            Source::Local { .. } if cfg!(unix) => {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", &script]);
+                command
+            }
+            Source::Ssh { host, .. } if valid_host(host) => {
+                let mut command = self.ssh(host);
+                if let Some(askpass) = &self.askpass {
+                    askpass.attach(&mut command, host);
+                }
+                command
+                    .args(["--", host])
+                    .arg(format!("exec /bin/sh -c 'eval \"$(echo {} | base64 -d)\"'", code(&script)));
+                command
+            }
+            _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "There is no administrator there")),
+        };
+        self.locks.check(source)?;
+        let root = source.with_root(true);
+        let (running, input, output, said) = self.begin(&mut command, &root)?;
+        BufReader::new(output).lines().map_while(Result::ok).for_each(|line| tell(&line));
+        drop(input);
+        let child = running.0.lock().take();
+        if child.is_some_and(|mut c| c.wait().is_ok_and(|status| status.success())) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        Err(io::Error::other(explain(&said.lock(), &root)))
+    }
+
     /// Ends administrator mode everywhere, or for one place.
     pub fn end_root(&self, source: &Source) {
         self.slots.lock().remove(&(source.with_root(true), Lane::Browse));
@@ -356,9 +394,21 @@ impl Hub {
             }
             _ => return Err(io::ErrorKind::Unsupported.into()),
         };
+        let (running, input, output, said) = self.begin(&mut command, source)?;
+        let place = source.clone();
+        let why = move || {
+            // The program's last words can arrive a moment after its output ends.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            explain(&said.lock(), &place)
+        };
+        Sftp::connect(source.clone(), output, input, why, Box::new(running))
+    }
+
+    /// Starts a program, and lets it through sudo if it is to be the administrator's.
+    fn begin(&self, command: &mut Command, source: &Source) -> io::Result<(Running, ChildStdin, ChildStdout, Said)> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // No console window
+        std::os::windows::process::CommandExt::creation_flags(command, 0x0800_0000); // No console window
         let mut child = command.spawn().map_err(|e| match e.kind() {
             io::ErrorKind::NotFound => io::Error::new(e.kind(), "The ssh program isn't installed on this computer"),
             _ => e,
@@ -394,14 +444,7 @@ impl Hub {
                 }
             });
         }
-
-        let place = source.clone();
-        let why = move || {
-            // The program's last words can arrive a moment after its output ends.
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            explain(&said.lock(), &place)
-        };
-        Sftp::connect(source.clone(), output, input, why, Box::new(running))
+        Ok((running, input, output, said))
     }
 
     /// The ssh command with everything but the server and what to run there.
@@ -482,6 +525,12 @@ fn write_line(input: &mut ChildStdin, text: &str) -> io::Result<()> {
     input.write_all(&line)?;
     input.flush()
 }
+
+/// Runs `$script` as root, unless this is root already. First without a password, for servers set up that way.
+const SUDO_SCRIPT: &str = "if [ \"$(id -u)\" = 0 ]; then echo yonder-ready >&2; exec /bin/sh -c \"$script\"; fi; \
+command -v sudo >/dev/null || { echo \"sudo is not installed\" >&2; exit 127; }; \
+if sudo -n -- /bin/sh -c true </dev/null >/dev/null 2>&1; then echo yonder-ready >&2; exec sudo -n -- /bin/sh -c \"$script\"; fi; \
+exec sudo -S -p yonder-sudo-password: -- /bin/sh -c \"echo yonder-ready >&2; exec /bin/sh -c \\\"\\$0\\\"\" \"$script\"";
 
 const PROMPT: &str = "yonder-sudo-password:";
 const READY: &str = "yonder-ready";
@@ -593,6 +642,9 @@ fn explain(said: &[String], source: &Source) -> String {
         }
     }
 }
+
+/// What a program complained about last
+type Said = Arc<Mutex<Vec<String>>>;
 
 /// The program behind a connection.
 struct Running(Mutex<Option<Child>>);

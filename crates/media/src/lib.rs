@@ -5,6 +5,7 @@ pub mod ffmpeg;
 pub mod film;
 pub mod numbers;
 pub mod office;
+pub mod page;
 pub mod pdf;
 pub mod photo;
 pub mod player;

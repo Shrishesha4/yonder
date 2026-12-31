@@ -1,7 +1,7 @@
 # Looking into files, and changing them
 
-<kbd>Space</kbd> shows what is in a file, here and on servers. <kbd>Cmd+E</kbd> or <kbd>Ctrl+E</kbd> opens text, pictures and films to
-change them in Yonder. <kbd>Cmd+Shift+E</kbd> or <kbd>Ctrl+Shift+E</kbd> opens your other program for them instead.
+<kbd>Space</kbd> shows what is in a file, here and on servers. <kbd>Cmd+E</kbd> or <kbd>Ctrl+E</kbd> opens text, tables, pictures and
+films to change them in Yonder. <kbd>Cmd+Shift+E</kbd> or <kbd>Ctrl+Shift+E</kbd> opens your other program for them instead.
 
 ## What it shows
 
@@ -11,11 +11,31 @@ change them in Yonder. <kbd>Cmd+Shift+E</kbd> or <kbd>Ctrl+Shift+E</kbd> opens y
 | PDF | all pages. Text can be selected and copied. Asks for the password if it has one |
 | Films and sounds | plays them, and starts anywhere you click on the line. MP4, MOV, M4A, MP3 and WAV on a Mac. For all others, such as WebM and MKV, and on Linux, it needs [ffmpeg](#ffmpeg) |
 | Tables | `.csv`, `.tsv`, `.xlsx`, `.xls`, `.xlsb`, `.ods`. The size doesn't matter: only the rows in sight are read. Selected cells can be copied |
+| Pages | Markdown, Jupyter notebooks and SVG as they are meant to look, with their pictures. HTML too on a Mac. Elsewhere, only its text, headings, tables and pictures. “Show it as text” is at the top |
 | Word and PowerPoint | `.docx`, `.pptx`, for a quick look: text, pictures, tables and colours, without the page breaks and animations of the real thing. Charts are only marked. Not the old `.doc` and `.ppt` |
 | Code and text | with the colours of your theme |
 
-Tables, Word and PowerPoint files can only be looked at. Files from a server are fetched first if they have to be there as a whole,
+Excel, Word and PowerPoint files can only be looked at. Files from a server are fetched first if they have to be there as a whole,
 larger ones only after you say so.
+
+**Pages can't do anything.** Scripts in them are not run, and nothing is loaded from the internet, so nobody learns that you
+looked. Pictures and styles only come from the computer or server that the page is on.
+
+## Views
+
+The button with the lines at the top right, or <kbd>Cmd+Option</kbd> or <kbd>Ctrl+Alt</kbd> with a number:
+
+| | | |
+|---|---|---|
+| 1 | List | names, dates, kinds and sizes. A click on a heading sorts by it |
+| 2 | Grid | pictures, in four sizes: <kbd>Cmd+Option+=</kbd> and <kbd>Cmd+Option+-</kbd>, or <kbd>Ctrl+Alt</kbd> with these |
+| 3 | Cards | a small picture with two lines beside it |
+| 4 | Names only | as many as fit |
+| 5 | Tree | folders open where they are, with <kbd>Right</kbd> and <kbd>Left</kbd> |
+| 6 | Columns | the folders above on the left, what is selected on the right |
+| 7 | Gallery | one file large, and all of them in a row below it |
+
+Each tab keeps its own, and a saved view remembers it.
 
 ## Text and code
 
@@ -32,6 +52,15 @@ line end of a file, and opens files up to 64 MB. On a server it saves right ther
 | Break long lines, or don't | <kbd>Option+Z</kbd> | <kbd>Alt+Z</kbd> |
 
 If something else changed the file in the meantime, Yonder asks before it saves over that.
+
+Markdown, HTML, SVG and notebooks have what they look like beside their text, and it follows while you write.
+<kbd>Cmd+Shift+V</kbd> or <kbd>Ctrl+Shift+V</kbd> gives all of the room to one of the two.
+
+## Tables
+
+`.csv` and `.tsv` open as a table. <kbd>Enter</kbd> or typing changes a cell, <kbd>Tab</kbd> goes on to the next. A right click adds or
+removes rows and columns. Yonder finds out by itself what separates the cells, and writes back only the cells you
+changed: quotes, line ends and everything else stay as they were. “Show it as text” gives you the usual editor.
 
 ## Pictures
 

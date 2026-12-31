@@ -84,6 +84,13 @@ commands! {
 
     AsList "as_list" "View" "As a list" Yonder ["cmd-alt-1"] ["ctrl-alt-1"],
     AsGrid "as_grid" "View" "As a grid" Yonder ["cmd-alt-2"] ["ctrl-alt-2"],
+    AsCards "as_cards" "View" "As cards" Yonder ["cmd-alt-3"] ["ctrl-alt-3"],
+    AsCompact "as_compact" "View" "As names only" Yonder ["cmd-alt-4"] ["ctrl-alt-4"],
+    AsTree "as_tree" "View" "As a tree" Yonder ["cmd-alt-5"] ["ctrl-alt-5"],
+    AsColumns "as_columns" "View" "As columns" Yonder ["cmd-alt-6"] ["ctrl-alt-6"],
+    AsGallery "as_gallery" "View" "As a gallery" Yonder ["cmd-alt-7"] ["ctrl-alt-7"],
+    BiggerTiles "bigger_tiles" "View" "Bigger pictures in the grid" Yonder ["cmd-alt-="] ["ctrl-alt-="],
+    SmallerTiles "smaller_tiles" "View" "Smaller pictures in the grid" Yonder ["cmd-alt--"] ["ctrl-alt--"],
     SortByName "sort_by_name" "View" "Sort by name" Yonder ["ctrl-cmd-1"] [],
     SortByModified "sort_by_modified" "View" "Sort by date" Yonder ["ctrl-cmd-2"] [],
     SortBySize "sort_by_size" "View" "Sort by size" Yonder ["ctrl-cmd-3"] [],
@@ -111,7 +118,8 @@ commands! {
     AddStorage "add_storage" "Places" "Add S3 or R2 storage" Yonder [] [],
 
     NewTab "new_tab" "Window" "New tab" Yonder ["cmd-t"] ["ctrl-t"],
-    CloseTab "close_tab" "Window" "Close tab" Yonder ["cmd-w"] ["ctrl-w"],
+    CloseTab "close_tab" "Window" "Close what is in front, or the tab" Yonder ["cmd-w"] ["ctrl-w"],
+    CloseWindow "close_window" "Window" "Close window" Yonder ["cmd-shift-w"] ["ctrl-shift-w"],
     ReopenTab "reopen_tab" "Window" "Reopen the closed tab" Yonder ["cmd-shift-t"] ["ctrl-shift-t"],
     NextTab "next_tab" "Window" "Next tab" Yonder ["ctrl-tab" "cmd-shift-]"] ["ctrl-tab"],
     PreviousTab "previous_tab" "Window" "Previous tab" Yonder ["ctrl-shift-tab" "cmd-shift-["] ["ctrl-shift-tab"],
@@ -215,6 +223,7 @@ pub fn bind(settings: &yonder_core::config::Settings, cx: &mut App) -> Vec<Strin
     let mut problems = Vec::new();
     let mut keys = crate::input::keys();
     keys.extend(crate::editor::keys(cx));
+    keys.extend(crate::cells::keys(cx));
     keys.extend(crate::retouch::keys(cx));
     let context = |text: &str| Rc::new(KeyBindingContextPredicate::parse(text).expect("a context"));
     let mut add = |stroke: &str, action: Box<dyn Action>, place: &str, cx: &App| {

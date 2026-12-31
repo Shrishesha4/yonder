@@ -83,7 +83,7 @@ fn main() {
 
     println!("\nA tree of 50,000 files in 1,000 folders");
     time("read, and searched for “p42 mod7”", 5, || {
-        let mut finder = Finder::start(Arc::new(Local), tree.clone(), false, Arc::new(|| ()));
+        let mut finder = Finder::start(Arc::new(Local), tree.clone(), false, None, Arc::new(|| ()));
         finder.search("p42 mod7");
         while finder.is_busy() {
             finder.update();

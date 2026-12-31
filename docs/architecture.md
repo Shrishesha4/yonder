@@ -46,6 +46,15 @@ can't be undone, and Yonder doesn't pretend it can.
 **Going on.** A copy that loses its connection waits and tries again. What is left of it is written to `state.json` every two
 seconds while it runs, so it can go on after a new start. Before a part file is continued, its end is compared with the original.
 
+## Views and the index
+
+A folder has one listing, and seven ways to draw it ([`Layout`](../crates/core/src/config.rs)). A tree puts the listings of open folders
+into one ([`tree.rs`](../crates/core/src/tree.rs)), so sorting, selecting and copying work as in any other view.
+
+[`index`](../crates/core/src/index) is one thread that reads folders with the lowest priority, and keeps names, sizes and sums. On a
+Mac, the system's file events say what changed, also since the last time. Elsewhere folders are looked at again now and then.
+Folders ask it for sums, and `find.rs` for names. Where it doesn't know something, both read for themselves as they do without it.
+
 ## Tools
 
 These are in the core, one file each, and know nothing about the window: `grep.rs` (search inside files), `git.rs`, `archive.rs`,
@@ -73,13 +82,19 @@ HEIC, raw pictures and PDFs. `ffmpeg` is used as a separate program, if it is in
 writes a new file, and [`make.rs`](../crates/app/src/make.rs) gives it a free name.
 
 Text is edited in a [`Buffer`](../crates/core/src/edit.rs), which remembers how the file was written, so that saving
-changes only what the person changed.
+changes only what the person changed. A `.csv` is the same buffer: [`cells.rs`](../crates/core/src/cells.rs) finds the cells in it, and
+a new value replaces just those letters.
+
+Markdown, notebooks and HTML become a document of paragraphs, tables and pictures ([`page.rs`](../crates/media/src/page.rs)), drawn by the
+same code as a Word file. On a Mac, HTML and SVG with styles go to WebKit instead ([`web.rs`](../crates/app/src/web.rs)), which makes a PDF
+of them, without scripts and without a network: every file it wants comes through Yonder.
 
 ## Sharing
 
 [`crates/share`](../crates/share/src) uses [iroh](https://github.com/n0-computer/iroh): encrypted connections (QUIC) between two
 keys, with a direct way found through routers where there is one. All of its usual helpers are off: its makers' relay and name
-servers, public name servers, and opening ports at the router. `net.rs` has the only place where a connection starts.
+servers, public name servers, and opening ports at the router. `net.rs` has the only place where a connection starts, and knows the one address of the
+relay that Yonder's author runs, which is only used if the person chose it.
 
 - **A stranger** can say one small thing (4 kB), and only while the person wants to be seen, or with an invitation. Everything
   else needs a friend's key.
@@ -87,6 +102,8 @@ servers, public name servers, and opening ports at the router. `net.rs` has the 
   both keys, so nobody between the two can make them match.
 - **An offer** is a list, and what arrives has to be that list. The one who receives asks for each file, so a transfer goes
   on by asking for the rest. Little files come in bundles, because each question takes a round trip.
+- **A relay of one's own** is set up by [`relay.rs`](../crates/core/src/relay.rs) in the core: it makes one script from a plan, which the
+  window can show, and runs it as the administrator over SSH. `packaging/relay/build.sh` builds the program for it, unchanged.
 - **Arriving files** get into a hidden folder first (`.yonder-…`), and to their real names at the end. Names are checked, and nothing
   can end up outside.
 
@@ -104,9 +121,13 @@ others, and report back. If you open another folder before the first has arrived
 - `complaints.rs`: errors from the drawing libraries go to the terminal, more of them with `YONDER_LOG=info`
 - `sheet.rs`: the frame for the larger tools, each in a file of its own: `contents.rs` (search inside files), `names.rs`,
   `log_view.rs`, `compare_view.rs`, `disk_map.rs`, `twins.rs`, `accounts.rs` (adding storage) and `welcome.rs`
+- `views.rs`: the views besides the list and the grid
 - `grid.rs`, `pages.rs`, `paper.rs`, `film_view.rs`, `photo_view.rs`: tables, PDFs, documents, films and pictures in quick look
-- `editor.rs`, `retouch.rs`, `trim.rs`, `convert.rs`: changing text, pictures and films, and turning them into something else
-- `sharing.rs`, `people.rs`: what friends want, and the sheet with them
+- `written.rs`, `web.rs`, `beside.rs`: what Markdown and web pages look like, and showing that beside their text
+- `editor.rs`, `cells.rs`, `retouch.rs`, `trim.rs`, `convert.rs`: changing text, tables, pictures and films, and turning them into
+  something else
+- `indexing.rs`: starts and ends the index as the settings say
+- `sharing.rs`, `people.rs`, `relay.rs`: what friends want, the sheet with them, and the form for a relay server
 - `prefs.rs`: the settings
 - `commands.rs`: every action with its name and keys. Menus, the command list and [the documentation](shortcuts.md) are made
   from it
@@ -131,6 +152,7 @@ and what is in the system's cache folders, without Apple's.
 - **`packaging/test-places.sh`** does the same with containers and a storage server, all of them made for the test.
 - **`packaging/test-share.sh`** sends files between made-up computers in a container without any network: next to each other,
   behind two kinds of routers, over long and bad lines. It records every packet, and fails if anyone else is contacted.
+- **`packaging/test-relay.sh`** sets up a relay on a throwaway server with `systemd` and a firewall, twice, and also where it can't work.
 - **The tour** (`crates/app/src/tour.rs`) opens the real window off screen, presses keys, checks what happened to the files,
   and saves pictures.
 - **`packaging/test-linux.sh`** builds for Linux in a container and uses the program on a virtual screen.

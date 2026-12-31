@@ -29,9 +29,14 @@ These are especially welcome:
 - **Sharing** is off until you turn it on. Then Yonder waits for connections on one port. Everything is encrypted between the two
   computers, only friends can offer files, and nothing is written before you accept it, unless you said so for that friend.
   [What others can see](docs/sharing.md#what-others-can-see) has the rest.
-- **Pictures, films and documents** are only read, never run: no macros, no scripts, nothing is loaded from the internet. On
-  a Mac, the system reads some of them. If `ffmpeg` is installed, it is started for films.
-- **Internet.** Yonder contacts nothing by itself, apart from friends and your own relay server once sharing is on.
+- **Pictures, films, documents and web pages** are only read, never run: no macros, no scripts, nothing is loaded from the internet. On
+  a Mac, the system reads some of them, and its WebKit draws web pages, with scripts off and without a way to the network. If `ffmpeg` is installed, it is started for films.
+- **Relay server.** None is used before you choose one: the one that Yonder's author runs for everybody, or your own. If Yonder sets
+  yours up, it shows what it will run there, and sends the program it brought along. The password for the shared one is part of
+  Yonder and no secret. It only keeps other programs away.
+- **The index** is off until you turn it on. It holds names and sizes, never contents, in a file that only you can read, and goes
+  when you turn it off.
+- **Internet.** Yonder contacts nothing by itself, apart from friends and the relay server you chose once sharing is on.
   Searching for themes asks open-vsx.org, and only if you switch it on, GitHub is asked once a day for a new version. Neither is
   told anything about you. Themes are data: no code in them is run. Yonder never downloads or installs an update.
 - **Keys for storage** are in the key store of your system, or stay in `~/.aws/credentials`. They are never written to Yonder's

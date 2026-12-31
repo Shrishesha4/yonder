@@ -15,6 +15,8 @@ base64 = "0.23"
 dirs = "6"
 encoding_rs = "0.8"
 flate2 = "1"
+getrandom = "0.4"
+globset = "0.4"
 hmac = "0.13"
 ignore = "0.4"
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
@@ -46,6 +48,9 @@ tempfile.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
+dispatch2 = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-services = { version = "0.3", default-features = false, features = ["std", "libc", "dispatch2", "FSEvents"] }
 
 # Has its own `main`, because ssh runs this very program to ask for passwords.
 [[test]]

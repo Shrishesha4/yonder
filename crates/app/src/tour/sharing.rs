@@ -1,6 +1,7 @@
 //! The part of the walk about friends. The friend runs in the same program, and nobody on the real network sees them.
 
 use super::*;
+use crate::prefs::Section;
 use crate::sharing::Phase;
 use crate::state::change_settings;
 use std::sync::Arc;
@@ -245,5 +246,52 @@ pub fn sharing(t: &mut Tour, home: &Path) {
         t.picture("sharing-settings");
         t.with(|_, _, cx| change_settings(|s| s.sharing.enabled = false, cx));
         t.keys("escape");
+    });
+    t.part("a relay server", |t| {
+        let press = |t: &mut Tour, name: &str| match t.at(name) {
+            Some(place) => t.click(place.center()),
+            None => t.check(&format!("{name} is there"), false),
+        };
+        let relay = |cx: &App| yonder(cx).settings.sharing.relay.clone();
+        t.with(|_, _, cx| change_settings(|s| s.sharing.enabled = true, cx));
+        t.see("sharing is on", &|_, cx| phase(cx) == Phase::On);
+        t.with(|s, window, cx| s.open_prefs(Section::Sharing, window, cx));
+        t.wait(200);
+        t.see("no server is used unasked", &|_, cx| relay(cx).is_none());
+        t.picture("settings-sharing");
+        press(t, "relay-kind-1");
+        t.see("the one for everybody can be chosen", &|_, cx| relay(cx).as_deref() == Some(yonder_share::FOR_ALL));
+        t.see("sharing goes on", &|_, cx| phase(cx) == Phase::On);
+        t.picture("settings-sharing-shared");
+        press(t, "relay-kind-2");
+        t.see("one's own takes its place, and has no address yet", &|_, cx| relay(cx).is_none());
+        t.see("sharing goes on again", &|_, cx| phase(cx) == Phase::On);
+        t.picture("settings-sharing-own");
+
+        press(t, "relay-set-up");
+        t.see("there is a form for setting one up", &|s, _| s.sheet.is_some());
+        press(t, "relay-server");
+        t.write("garden");
+        press(t, "relay-start");
+        t.wait(100);
+        t.see("without a name it doesn't start", &|s, _| s.sheet.is_some());
+        t.picture("relay-without-name");
+        press(t, "relay-name");
+        t.write("relay.example.org");
+        press(t, "relay-show");
+        t.wait(100);
+        t.picture("relay-set-up");
+        t.keys("escape");
+        t.see("escape leads back to the settings", &|s, _| s.sheet.is_none() && s.prefs.is_some());
+
+        t.with(|_, _, cx| crate::sharing::use_own_server("relay.invalid".into(), "a-made-up-word", cx));
+        t.see("a server that was set up is used", &|_, cx| relay(cx).as_deref() == Some("relay.invalid"));
+        t.see("with its password", &|_, cx| {
+            yonder(cx).sharing.read(cx).share().is_some_and(|s| s.pass() == "a-made-up-word")
+        });
+        t.wait(200);
+        t.picture("settings-sharing-set-up");
+        press(t, "relay-kind-0");
+        t.see("none at all is a choice too", &|_, cx| relay(cx).is_none());
     });
 }

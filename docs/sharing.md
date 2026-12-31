@@ -21,8 +21,8 @@ them, by voice or phone. If they are the same, there is nobody between you, and 
 
 **Anywhere else**: click “Invite a friend”. The invitation is a line of text on your clipboard. Send it to your friend, who pastes
 it into the same place in their Yonder. It works once, for one day. When they use it, you are asked too. Whoever gets hold of
-the line can use it, so send it in a way you trust. For friends in another network, you need
-[a server of your own](#a-relay-server-of-your-own).
+the line can use it, so send it in a way you trust. For friends in another network, first
+[choose a relay server](#friends-in-other-networks).
 
 ## Sending
 
@@ -55,21 +55,64 @@ bundles.
 The last two are measured with made-up lines in a container (`mise run test-share`). Between two real homes, the slower upload
 usually decides.
 
-## A relay server of your own
+## Friends in other networks
 
 Two computers in different homes can't find each other by themselves, because their routers only let in what was asked for.
-Someone has to introduce them. Most programs use the servers of a company for that. Yonder doesn't, so without a server of
-your own, sharing works inside of one network (or a VPN such as WireGuard).
+Someone has to introduce them: a relay server. After that, most transfers go directly from one to the other. Only if a router
+doesn't allow that does everything go over the server, still encrypted.
 
-The server is small, since most transfers don't go through it: it introduces the two, and they carry on directly. Only if a router
-doesn't allow that does everything go over the server, still encrypted. Any cheap machine with a public address and a name will
-do. It runs [iroh-relay](https://github.com/n0-computer/iroh), the free counterpart to what is inside of Yonder. Take this version
-of it:
+Settings → Sharing has three choices. Your friends use the same server as you, because an invitation names it, and Yonder asks
+them before it uses it.
+
+| | |
+|---|---|
+| None | the usual. Sharing works inside of one network, or a VPN such as WireGuard |
+| Yonder's | one server for everybody, run by Yonder's author |
+| My own | a server of yours, or one of a friend |
+
+**Yonder's** is a small machine without any promise: it can be slow, full or gone. What goes over it is limited to 2 MB/s for each
+person. Transfers that find a direct way have no limit. [What it sees](#what-others-can-see) is little, but if you would
+rather not show even that to someone you don't know, take your own.
+
+## A relay server of your own
+
+Any cheap machine with Linux, a public address and a name will do. While it runs, the program
+([iroh-relay](https://github.com/n0-computer/iroh), the free counterpart to what is inside of Yonder) needs less than 15 MB of memory.
+Three things have to be right around it:
+
+- **The name** leads straight to the server. At Cloudflare, that means “DNS only”.
+- **TCP 443** is open. The certificate comes over it too.
+- **UDP 7842** is open. It tells both computers how they look from outside. Without it, everything goes over the server.
+
+Many providers have a firewall of their own in front of the one on the server, and both have to let these two through.
+
+### Let Yonder do it
+
+Settings → Sharing → “My own” → “Set one up…”. Choose a server that you reach over SSH and may administrate, and enter its name.
+Yonder brings the program along, for x86 and ARM, so the server downloads nothing.
+
+- “Show what will be run” shows every line before it runs.
+- It installs the program, its settings, a password and a service, which starts again with the server. If you leave that switched
+  on, it also opens the two ports in the server's own firewall (`ufw`, `firewalld` or `iptables`).
+- The certificate comes from Let's Encrypt and renews itself, or you take one that is already on the server.
+- “Each person” limits what everybody can send over it. There is no limit for all of them together, so keep an eye on it if you
+  pay for traffic.
+- Run it again to change something or to bring a newer version. The server needs `systemd`.
+
+Afterwards your Yonder uses it. Your friends get its name and password with your invitation.
+
+To remove it, on the server:
+
+    sudo systemctl disable --now yonder-relay
+    sudo rm -r /etc/yonder-relay /etc/systemd/system/yonder-relay.service /usr/local/bin/iroh-relay
+
+### By hand
+
+Take the program out of Yonder: it is in `Yonder.app/Contents/Resources/relay` or `/usr/share/yonder/relay`, as `iroh-relay-x86_64.gz`
+and `iroh-relay-aarch64.gz`. It needs glibc 2.35, so Ubuntu 22.04, Debian 12 or newer. Or build it, which takes more memory than the
+smallest machines have:
 
     cargo install --locked iroh-relay@1.7.0 --features server
-
-That takes more memory than the smallest machines have. If yours has 1 GB, build it on another computer with the same kind of
-processor, and a Linux that isn't newer, and copy `~/.cargo/bin/iroh-relay` over. While it runs, it needs less than 10 MB.
 
 Put your name for the server and your address into [`relay.toml`](../packaging/relay/relay.toml), and copy it to the server together
 with [`yonder-relay.service`](../packaging/relay/yonder-relay.service). Then, on the server:
@@ -81,28 +124,28 @@ with [`yonder-relay.service`](../packaging/relay/yonder-relay.service). Then, on
     sudo systemctl daemon-reload
     sudo systemctl enable --now yonder-relay
 
-It runs as a user of its own that can't do anything else, gets a certificate from Let's Encrypt and renews it by itself.
-Without a password it doesn't start, so it can't be open to everyone by mistake.
+It runs as a user of its own that can't do anything else. Without a password it doesn't start, so it can't be open to everyone by
+mistake.
 
-Three things have to be right around it:
+Then enter the name and the password (what is after the `=` in `/etc/yonder-relay/password`) in Settings → Sharing.
 
-- **The name** leads straight to the server. At Cloudflare, that means “DNS only”.
-- **TCP 443** is open. The certificate comes over it too.
-- **UDP 7842** is open. It tells both computers how they look from outside. Without it, everything goes over the server.
+For a limit for each person, add this to `relay.toml`:
 
-Many providers have a firewall of their own in front of the one on the server, and both have to let these two through.
+    [limits.client.rx]
+    bytes_per_second = 2000000
+    max_burst_bytes = 8000000
 
-Then enter the name and the password (what is after the `=` in `/etc/yonder-relay/password`) in Settings → Sharing. Your friends
-don't need to: an invitation contains both, and Yonder asks them before it uses that server.
+With `cert_mode = "Manual"`, it reads `default.crt` and `default.key` from `cert_dir` instead of asking Let's Encrypt. If you made
+that certificate yourself, name its root in “Its certificate”.
 
-With `cert_mode = "Manual"`, it reads `default.crt` and `default.key` from `cert_dir` instead. If you made that certificate
-yourself, name its root in “Its certificate”. Yonder's tests use the server this way. The one above, with Let's Encrypt, was tried
-on a small Ubuntu 26.04 server: from a Mac in another network, 60 MB took 13 s over the relay.
+Yonder's tests set a server up in a container this way, with a certificate of its own making. With Let's Encrypt, it was tried by
+hand on a small Ubuntu 26.04 server: from a Mac in another network, 60 MB took 13 s over the relay, without a limit.
 
 ## What others can see
 
-- **The relay server** sees which keys are there, from which addresses, who talks to whom and how much. It can't see names of
-  files or what is in them. That is why it should be yours, and have a password.
+- **The relay server**, if you chose one, sees which keys are there, from which addresses, who talks to whom and how much goes over
+  it. It can't see names of files or what is in them, nor your star's name. Yonder's only writes down errors, not who is there,
+  but nobody can check that from outside.
 - **People on the same network** see a name only while you let them. While you have friends, your Yonder does announce
   a key there, so that friends find each other. It is a long random number and not your name, but it stays the same, so
   someone who watches networks could recognize it. Without friends and with the switch off, nothing is announced.

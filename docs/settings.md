@@ -33,17 +33,26 @@ what was open last, and `themes/` the themes you added. A file may be a link int
     "radius": 7.0,
     "motion": "normal",        // off, quick or normal
     "colorful_icons": true,
-    "path_bar": true           // the whole way to a folder, below its files
+    "path_bar": true,          // the whole way to a folder, below its files
+    "tiles": "medium"          // pictures in the grid: small, medium, large or huge
   },
   "files": {
     "show_hidden": false,
     "folders_first": true,
     "relative_dates": true,
     "confirm_trash": false,
-    "folder_sizes": false,     // reads everything below a folder
+    "folder_sizes": false,     // work out those that the index doesn't know
     "thumbnails": true,
     "reopen_tabs": true,
     "git": true                // mark what Git finds changed, new or ignored
+  },
+  "index": {
+    "enabled": false,          // know all folder sizes and file names, see below
+    "folders": ["~"],
+    "leave_out": [],           // not read at all: names such as "*.tmp", or paths
+    "only_sizes": [            // measured, but not found by name
+      ".git", "node_modules", "target", ".venv", "__pycache__", ".cache", "Caches", "DerivedData", ".Trash"
+    ]
   },
   "ssh": {
     "enabled": false,          // read the names in your SSH configuration
@@ -58,7 +67,7 @@ what was open last, and `themes/` the themes you added. A file may be a link int
   "read_only": [],             // places Yonder must not change, such as "ssh://harbor"
   "sharing": {
     "enabled": false,          // send files straight to friends, see docs/sharing.md
-    "relay": null,             // your own relay server, for friends in other networks
+    "relay": null,             // for friends in other networks: "yonder", or the address of your own server
     "certificate": null,       // a file, if that server has a certificate of its own making
     "folder": null             // where received files go, else Downloads
   },
@@ -82,6 +91,28 @@ what was open last, and `themes/` the themes you added. A file may be a link int
 
 Leave out whatever you don't want to change. A file with a mistake in it is not used and not overwritten: Yonder says where
 the mistake is.
+
+## Index
+
+Switched on, Yonder knows how large every folder is and what all files are called. Sizes are there as soon as a folder opens, and
+<kbd>Cmd+P</kbd> or <kbd>Ctrl+P</kbd> finds without reading folders first. Settings → Index shows how far it is, how many files it
+knows and how much space it takes. You can pause it there, or have everything read again.
+
+One thread reads your folders with the lowest priority: 340,000 files took it 6 seconds on an Apple M4. After that, a Mac tells
+Yonder what changed, also while it was closed. Other systems don't, so there Yonder looks for changes every half hour and reads
+everything once a day.
+
+`folders` says where it looks. Two lists make exceptions, with names (`*` and `?` stand for anything) or whole paths:
+
+| | |
+|---|---|
+| `leave_out` | not read at all. The index can't say how large the folders above it are, so Yonder adds those up only when asked |
+| `only_sizes` | counted, but their files aren't found by name. The same goes for what a `.gitignore` names |
+
+A right click on a folder has “Leave out of the index”, too. Other disks, and files that are only in the cloud, are never read.
+On a Mac without Full Disk Access, Desktop, Documents, Downloads, Library, Pictures and Music are left out, because the system
+would ask about each of them. Names and sizes, never contents, are kept in one file in the cache folder that only you can read.
+Switching the index off deletes it.
 
 ## Shortcuts
 

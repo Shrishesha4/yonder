@@ -22,9 +22,10 @@ lists the packages for Debian.
     mise run test-ssh   # against a throwaway server (needs Docker)
     mise run test-places # against throwaway containers and storage (needs Docker)
     mise run test-share # sharing between made-up computers (needs Docker, after test-linux)
+    mise run test-relay # set up a relay on a throwaway server (needs Docker, after package-relay)
     mise run test-linux # build and test in a Linux container (needs Docker)
     mise run bench      # times for listing, sorting, searching and copying
-    mise run package    # the release package in build/
+    mise run package    # the release package in build/ (needs Docker once, for package-relay)
 
 The tour presses keys in the real window, checks what happened to the files, and saves pictures in `build/tour/`. It is the
 quickest way to see a change. `ONLY=themes packaging/tour.sh settings` runs one part of it.
@@ -40,7 +41,7 @@ The tests on a Mac also run in a sandbox that can't write anywhere else. Please 
 ## Before you open a pull request
 
 - `mise run test`, `mise run check` and `mise run tour` pass, and `mise run test-ssh` and `mise run test-places` if it touches
-  servers, containers or storage, or `mise run test-share` for sharing.
+  servers, containers or storage, or `mise run test-share` and `mise run test-relay` for sharing.
 - New behaviour has a test. For anything that writes or deletes, also test what must *not* happen.
 - Anything slow runs away from the window's thread. A frame has eight milliseconds.
 - Every action has a command in `commands.rs`, so it can be found by typing and given a key.
@@ -52,6 +53,7 @@ The tests on a Mac also run in a sandbox that can't write anywhere else. Please 
 ## Making a release
 
 1. Set the version in `Cargo.toml`, run `cargo check`, and update `CHANGELOG.md` and `README.md`.
-2. Run `mise run package` on a Mac, `mise run package-linux` and `mise run test-packages`.
+2. If iroh has a new version, run `mise run package-relay`. Then run `mise run package` on a Mac, `mise run package-linux` and
+   `mise run test-packages`.
 3. Tag the commit `v<version>` and attach the packages to a GitHub release. Mark alphas and betas as pre-releases.
 4. Put the output of `packaging/cask.sh` into `Casks/yonder.rb` of the Homebrew tap.

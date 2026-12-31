@@ -72,11 +72,13 @@ impl Entry {
 pub struct Listing {
     names: Vec<u8>,
     pub entries: Vec<Entry>,
+    /// Some names are paths, because folders are opened inside this one.
+    deep: bool,
 }
 
 impl Listing {
     pub fn with_capacity(entries: usize) -> Self {
-        Self { names: Vec::with_capacity(entries * 20), entries: Vec::with_capacity(entries) }
+        Self { names: Vec::with_capacity(entries * 20), entries: Vec::with_capacity(entries), deep: false }
     }
 
     /// Adds a file. A name starting with a dot counts as hidden.
@@ -98,8 +100,22 @@ impl Listing {
         self.entries.last_mut().unwrap()
     }
 
+    /// Adds what another listing has, under a name that can be a path.
+    pub fn push_like(&mut self, path: &OsStr, like: &Entry) -> &mut Entry {
+        self.deep |= path.as_encoded_bytes().contains(&b'/');
+        let flags = like.flags;
+        let entry = self.push(path, like.kind, like.size, like.modified);
+        *entry = Entry { name_at: entry.name_at, name_len: entry.name_len, flags, ..*like };
+        entry
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Whether some of the names are paths
+    pub fn is_deep(&self) -> bool {
+        self.deep
     }
 
     pub fn is_empty(&self) -> bool {
@@ -116,12 +132,31 @@ impl Listing {
         unsafe { OsStr::from_encoded_bytes_unchecked(self.name_bytes(index)) }
     }
 
+    /// The name without the folders before it
+    pub fn leaf_bytes(&self, index: usize) -> &[u8] {
+        let name = self.name_bytes(index);
+        if !self.deep {
+            return name;
+        }
+        &name[name.iter().rposition(|b| *b == b'/').map_or(0, |at| at + 1)..]
+    }
+
+    pub fn leaf(&self, index: usize) -> &OsStr {
+        // SAFETY: as for `name`, and it is only cut after a slash.
+        unsafe { OsStr::from_encoded_bytes_unchecked(self.leaf_bytes(index)) }
+    }
+
+    /// In how many opened folders it is
+    pub fn depth(&self, index: usize) -> usize {
+        if self.deep { self.name_bytes(index).iter().filter(|b| **b == b'/').count() } else { 0 }
+    }
+
     pub fn class(&self, index: usize) -> Class {
+        let name = self.leaf_bytes(index);
         if self.entries[index].is_dir() {
-            let name = self.name_bytes(index);
             return if name.ends_with(b".app") { Class::App } else { Class::Folder };
         }
-        class_of(self.name_bytes(index))
+        class_of(name)
     }
 
     pub fn find(&self, name: &OsStr) -> Option<usize> {

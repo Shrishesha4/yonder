@@ -66,6 +66,13 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 |---|---|---|---|
 | As a list | <kbd>Cmd+Option+1</kbd> | <kbd>Ctrl+Alt+1</kbd> | `as_list` |
 | As a grid | <kbd>Cmd+Option+2</kbd> | <kbd>Ctrl+Alt+2</kbd> | `as_grid` |
+| As cards | <kbd>Cmd+Option+3</kbd> | <kbd>Ctrl+Alt+3</kbd> | `as_cards` |
+| As names only | <kbd>Cmd+Option+4</kbd> | <kbd>Ctrl+Alt+4</kbd> | `as_compact` |
+| As a tree | <kbd>Cmd+Option+5</kbd> | <kbd>Ctrl+Alt+5</kbd> | `as_tree` |
+| As columns | <kbd>Cmd+Option+6</kbd> | <kbd>Ctrl+Alt+6</kbd> | `as_columns` |
+| As a gallery | <kbd>Cmd+Option+7</kbd> | <kbd>Ctrl+Alt+7</kbd> | `as_gallery` |
+| Bigger pictures in the grid | <kbd>Cmd+Option+=</kbd> | <kbd>Ctrl+Alt+=</kbd> | `bigger_tiles` |
+| Smaller pictures in the grid | <kbd>Cmd+Option+-</kbd> | <kbd>Ctrl+Alt+-</kbd> | `smaller_tiles` |
 | Sort by name | <kbd>Ctrl+Cmd+1</kbd> |  | `sort_by_name` |
 | Sort by date | <kbd>Ctrl+Cmd+2</kbd> |  | `sort_by_modified` |
 | Sort by size | <kbd>Ctrl+Cmd+3</kbd> |  | `sort_by_size` |
@@ -105,7 +112,8 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | | Mac | Windows and Linux | Name |
 |---|---|---|---|
 | New tab | <kbd>Cmd+T</kbd> | <kbd>Ctrl+T</kbd> | `new_tab` |
-| Close tab | <kbd>Cmd+W</kbd> | <kbd>Ctrl+W</kbd> | `close_tab` |
+| Close what is in front, or the tab | <kbd>Cmd+W</kbd> | <kbd>Ctrl+W</kbd> | `close_tab` |
+| Close window | <kbd>Cmd+Shift+W</kbd> | <kbd>Ctrl+Shift+W</kbd> | `close_window` |
 | Reopen the closed tab | <kbd>Cmd+Shift+T</kbd> | <kbd>Ctrl+Shift+T</kbd> | `reopen_tab` |
 | Next tab | <kbd>Ctrl+Tab</kbd> <kbd>Cmd+Shift+]</kbd> | <kbd>Ctrl+Tab</kbd> | `next_tab` |
 | Previous tab | <kbd>Ctrl+Shift+Tab</kbd> <kbd>Cmd+Shift+[</kbd> | <kbd>Ctrl+Shift+Tab</kbd> | `previous_tab` |

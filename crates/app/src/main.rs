@@ -2,6 +2,8 @@
 //! Yonder's window. What it does with files is in `yonder-core`.
 
 mod accounts;
+mod beside;
+mod cells;
 mod commands;
 mod compare_view;
 mod complaints;
@@ -15,6 +17,7 @@ mod folder;
 mod folder_view;
 mod grid;
 mod icons;
+mod indexing;
 mod input;
 mod jobs;
 mod log_view;
@@ -32,6 +35,7 @@ mod paper;
 mod people;
 mod photo_view;
 mod prefs;
+mod relay;
 mod retouch;
 mod sharing;
 mod sheet;
@@ -46,8 +50,12 @@ mod thumbs;
 mod tour;
 mod trim;
 mod twins;
+mod views;
+#[cfg(target_os = "macos")]
+mod web;
 mod welcome;
 mod widgets;
+mod written;
 mod zoom;
 
 use gpui::*;
@@ -96,6 +104,9 @@ fn main() {
         cx.on_action(|_: &commands::NewWindow, cx| open_window(Vec::new(), cx));
         cx.on_app_quit(|cx| {
             state::save_all(cx);
+            if let Some(index) = &state::yonder(cx).index {
+                index.write();
+            }
             sharing::end(cx);
             async {}
         })

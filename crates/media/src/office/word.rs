@@ -10,6 +10,10 @@ use std::io;
 pub struct Document {
     pub blocks: Vec<Block>,
     pub pictures: Pictures,
+    /// Where links inside of it lead: the number of a block
+    pub anchors: std::collections::HashMap<String, usize>,
+    /// For a page made of text: from which line on, counted from zero, it is which block
+    pub lines: Vec<(usize, usize)>,
 }
 
 /// How a style changes what it is based on
@@ -522,7 +526,7 @@ impl Document {
         }
         let mut names = Vec::new();
         named(&blocks, &mut names);
-        Ok(Self { pictures: parts.pictures(names), blocks })
+        Ok(Self { pictures: parts.pictures(names), blocks, ..Self::default() })
     }
 
     pub fn text(&self) -> String {
@@ -547,7 +551,12 @@ impl Document {
                             out.push('\n');
                         }
                     }
-                    Block::Picture(_) | Block::Page => {}
+                    Block::Code(lines) => lines.iter().for_each(|l| {
+                        out.push_str(&l.text);
+                        out.push('\n');
+                    }),
+                    Block::Part { blocks, .. } => all(blocks, out),
+                    Block::Picture(_) | Block::Page | Block::Rule => {}
                 }
             }
         }

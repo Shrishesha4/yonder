@@ -105,6 +105,70 @@ pub fn viewing(t: &mut Tour, home: &Path) {
         t.picture("look-slides");
         t.keys("space");
     });
+    t.part("written pages", |t| {
+        fs::write(desk.join("Star guide.md"), include_str!("../../samples/Star guide.md")).expect("writes");
+        fs::write(desk.join("stars.svg"), include_str!("../../samples/stars.svg")).expect("writes");
+        t.look_at(&desk, "Star guide.md");
+        t.see("Markdown is shown as a page", &shows("page"));
+        t.picture("look-markdown");
+        let page = |s: &Shell, cx: &App| s.quick.as_ref().and_then(|q| q.read(cx).paper());
+        t.see("without its signs", &|s, cx| {
+            let words = page(s, cx).map(|p| p.read(cx).words().to_string()).unwrap_or_default();
+            words.contains("A small guide to the night sky") && !words.contains("**")
+        });
+        let paper = t.with(|s, _, cx| page(s, cx)).expect("a page");
+        let follow = |t: &mut Tour, link: &'static str| {
+            let paper = paper.clone();
+            t.with(move |_, window, cx| {
+                window.defer(cx, move |window, cx| paper.update(cx, |p, cx| p.follow(link, window, cx)));
+            });
+        };
+        follow(t, "#how-to-find-them");
+        t.see("a link leads to its heading", &|s, cx| page(s, cx).is_some_and(|p| p.read(cx).top() > 3));
+        t.picture("look-markdown-below");
+        let at = t.at("as-text").expect("the button").center();
+        t.click(at);
+        t.see("and it can be read as text", &shows("lines"));
+        t.click(at);
+        t.see("and as a page again", &shows("page"));
+        follow(t, "stars.svg");
+        t.see("a link to a file goes there", &|s, cx| chosen(s, cx) == ["stars.svg"]);
+        t.see("a vector drawing is shown", &shows("svg"));
+        t.keys("space");
+    });
+    #[cfg(target_os = "macos")]
+    t.part("web pages", |t| {
+        // Whoever is asked for anything is counted.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listens");
+        listener.set_nonblocking(true).expect("doesn't wait");
+        let far = format!("http://{}", listener.local_addr().expect("an address"));
+        let page = include_str!("../../samples/Tides.html").replace("http://example.org", &far);
+        fs::write(desk.join("Tides.html"), page).expect("writes");
+        fs::write(desk.join("stars.svg"), include_str!("../../samples/stars.svg")).expect("writes");
+        fs::write(desk.join("tides.css"), include_str!("../../samples/tides.css")).expect("writes");
+        t.look_at(&desk, "Tides.html");
+        t.watch("a web page is drawn as a browser does", &shows("pages"));
+        t.watch("all of what is in sight", &|s, cx| {
+            s.quick.as_ref().and_then(|q| q.read(cx).pages()).is_some_and(|p| p.read(cx).drawn() > 1)
+        });
+        t.picture("look-web");
+        t.wait(800);
+        let mut heard = Vec::new();
+        while let Ok((mut stream, _)) = listener.accept() {
+            stream.set_read_timeout(Some(Duration::from_millis(200))).expect("a time");
+            let mut start = [0; 80];
+            let n = std::io::Read::read(&mut stream, &mut start).unwrap_or(0);
+            heard.push(String::from_utf8_lossy(&start[..n]).lines().next().unwrap_or("just a call").to_string());
+        }
+        if !heard.is_empty() {
+            println!("heard: {heard:?}");
+        }
+        t.check("and nobody on the network hears of it", heard.is_empty());
+        let at = t.at("as-text").expect("the button").center();
+        t.click(at);
+        t.see("it can be read as text too", &shows("lines"));
+        t.keys("space");
+    });
     t.part("films", |t| {
         t.look_at(&desk, "Aurora.mp4");
         t.watch("a film is shown", &shows("film"));
@@ -184,6 +248,107 @@ pub fn editing(t: &mut Tour, home: &Path) {
         t.see("and done again", &|s, cx| whole(s, cx).ends_with("\tfn on(&self) {}\n}"));
         t.keys("escape");
         t.see("a saved one closes at once", &|s, _| s.sheet.is_none() && s.dialogs.is_empty());
+    });
+    t.part("a table to work on", |t| {
+        let path = desk.join("Beds.csv");
+        let text = "bed,plant,height\r\nnorth,rose,120\r\nsouth,\"ivy, the old one\",900\r\neast,fern,\r\n";
+        fs::write(&path, text).expect("writes a table");
+        t.select(&desk, "Beds.csv");
+        t.keys("cmd-e");
+        let table = |s: &Shell, cx: &App| super::tool::<Editor>(s).and_then(|e| e.read(cx).table().cloned());
+        t.see("a table opens as one", &|s, cx| {
+            s.sheet.is_some() && table(s, cx).is_some_and(|g| g.read(cx).is_there())
+        });
+        t.keys("down right right");
+        t.see("the arrows go from cell to cell", &|s, cx| {
+            table(s, cx).and_then(|g| g.read(cx).cursor()) == Some((1, 2))
+        });
+        t.write("130");
+        t.keys("enter");
+        t.see("typing replaces what was there", &|s, cx| whole(s, cx).contains("north,rose,130"));
+        t.see("and goes on below", &|s, cx| table(s, cx).and_then(|g| g.read(cx).cursor()) == Some((2, 2)));
+        t.keys("left enter end");
+        t.write(", \"really\"");
+        t.picture("edit-table-cell");
+        t.keys("tab");
+        t.see("what is special gets quotes", &|s, cx| {
+            whole(s, cx).contains("south,\"ivy, the old one, \"\"really\"\"\",900")
+        });
+        t.keys("cmd-z");
+        t.see("and back", &|s, cx| whole(s, cx).contains("south,\"ivy, the old one\",900"));
+        t.keys("cmd-down");
+        t.write("west");
+        t.keys("tab");
+        t.write("moss");
+        t.keys("escape");
+        t.see("a new row can be typed below the last", &|s, cx| whole(s, cx).ends_with("\n,west,\n"));
+        t.see("and escape forgets", &|s, cx| !whole(s, cx).contains("moss"));
+        t.keys("cmd-z");
+        t.cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("oak\t2000\nelm\t1800".into())));
+        t.keys("cmd-up home right cmd-v");
+        t.see("what a spreadsheet copied can be pasted", &|s, cx| {
+            whole(s, cx).starts_with("bed,oak,2000\nnorth,elm,1800\n")
+        });
+        t.keys("cmd-z");
+        let grid = t.with(|s, _, cx| table(s, cx)).expect("a table");
+        t.cx.update(|cx| {
+            grid.update(cx, |_, cx| cx.emit(crate::cells::Change::Sort { column: 2, descending: true }));
+        });
+        t.see("rows can be sorted", &|s, cx| whole(s, cx).contains("height\nsouth,"));
+        t.keys("cmd-z");
+        t.keys("cmd-f");
+        t.write("fern");
+        t.see("finding leads to the cell", &|s, cx| table(s, cx).and_then(|g| g.read(cx).cursor()) == Some((3, 1)));
+        t.keys("escape");
+        let at = t.at("as-text").expect("the button").center();
+        t.click(at);
+        t.see("it can be looked at as text", &|s, cx| table(s, cx).is_none());
+        let at = t.at("as-text").expect("the button").center();
+        t.click(at);
+        t.see("and as a table again", &|s, cx| table(s, cx).and_then(|g| g.read(cx).cursor()) == Some((3, 1)));
+        t.picture("edit-table");
+        t.keys("cmd-s");
+        t.wait(400);
+        let saved = fs::read_to_string(&path).expect("reads");
+        t.check("only the changed cell is different in the file", saved == text.replace("120", "130"));
+        t.keys("escape");
+        t.see("nothing is left to save", &|s, _| s.sheet.is_none() && s.dialogs.is_empty());
+        fs::remove_file(&path).expect("removes it");
+    });
+    t.part("text and what it looks like", |t| {
+        fs::write(desk.join("Star guide.md"), include_str!("../../samples/Star guide.md")).expect("writes");
+        fs::write(desk.join("stars.svg"), include_str!("../../samples/stars.svg")).expect("writes");
+        fs::write(desk.join("Hello.html"), "<h1>Hello</h1><p>there").expect("writes");
+        t.cx.update(|cx| crate::state::change_settings(|s| s.look.font_size = 11., cx));
+        t.select(&desk, "Star guide.md");
+        t.keys("cmd-e");
+        let page = |s: &Shell, cx: &App| {
+            let beside = super::tool::<Editor>(s)?.read(cx).beside()?.clone();
+            Some(beside.read(cx).paper()?.read(cx).words().to_string())
+        };
+        t.see("the page stands beside the text", &|s, cx| page(s, cx).is_some_and(|p| p.contains("no telescope")));
+        t.keys("cmd-down");
+        t.write("Goodnight, **moon**.");
+        t.see("it follows what is typed", &|s, cx| page(s, cx).is_some_and(|p| p.ends_with("Goodnight, moon.\n")));
+        t.picture("edit-markdown");
+        t.keys("cmd-shift-v");
+        t.see("the page can have all of the room", &|s, cx| page(s, cx).is_some());
+        t.picture("edit-markdown-page");
+        t.keys("cmd-shift-v");
+        t.see("or the text", &|s, cx| s.sheet.is_some() && page(s, cx).is_none());
+        t.keys("cmd-z cmd-z cmd-z cmd-z escape");
+        t.see("nothing changed, so it closes", &|s, _| s.sheet.is_none() && s.dialogs.is_empty());
+        for name in ["Hello.html", "stars.svg"] {
+            t.select(&desk, name);
+            t.keys("cmd-e");
+            t.watch(&format!("{name} is shown beside its text"), &|s, cx| {
+                let beside = super::tool::<Editor>(s).and_then(|e| e.read(cx).beside().cloned());
+                beside.is_some_and(|b| b.read(cx).is_there(cx))
+            });
+            t.picture(&format!("edit-{}", name.split('.').next().unwrap().to_lowercase()));
+            t.keys("escape");
+        }
+        t.cx.update(|cx| crate::state::change_settings(|s| s.look.font_size = 13., cx));
     });
     t.part("find and replace", |t| {
         fs::write(desk.join("poem.txt"), "The sea is wide.\nThe sea is deep.\nNo sea without a shore\n")
@@ -357,6 +522,24 @@ pub fn making(t: &mut Tour, home: &Path) {
 /// For the documentation
 pub fn for_docs(t: &mut Tour, home: &Path) {
     let desk = desk(home);
+    fs::write(desk.join("Star guide.md"), include_str!("../../samples/Star guide.md")).expect("writes");
+    fs::write(desk.join("stars.svg"), include_str!("../../samples/stars.svg")).expect("writes");
+    t.select(&desk, "Star guide.md");
+    t.keys("cmd-e");
+    t.see("the page stands beside its text", &|s, cx| {
+        let beside = super::tool::<Editor>(s).and_then(|e| e.read(cx).beside().cloned());
+        beside.is_some_and(|b| b.read(cx).is_there(cx))
+    });
+    t.wait(300);
+    t.picture("docs-beside");
+    t.keys("escape");
+    t.select(&desk, "stars.csv");
+    t.keys("cmd-e");
+    t.see("the table is open", &|s, cx| super::tool::<Editor>(s).is_some_and(|e| e.read(cx).table().is_some()));
+    t.keys("down right right");
+    t.wait(300);
+    t.picture("docs-table");
+    t.keys("escape");
     t.select(&desk, "hills.jpg");
     t.keys("cmd-e");
     t.see("the photo editor is open", &|s, cx| super::tool::<Retouch>(s).is_some_and(|e| e.read(cx).is_drawn()));

@@ -12,6 +12,7 @@ use crate::state::{off, yonder};
 use crate::style::{Ui, ui};
 use crate::system;
 use crate::widgets::{Look, Seen, button, running, scrollbar, tip, tool};
+use crate::written::{self, Written, written};
 use gpui::{prelude::*, *};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -90,7 +91,7 @@ struct Asked {
     as_admin: bool,
     /// Read all of it, however large it is.
     whole: bool,
-    /// Show a table as the text that it is.
+    /// Show a table or a page as the text that it is.
     as_text: bool,
     password: Option<String>,
     /// A copy of a server's file
@@ -99,15 +100,27 @@ struct Asked {
 
 enum Made {
     Plain(Preview),
-    Photo { picture: Arc<RenderImage>, size: (u32, u32), finer: Option<Finer> },
+    Photo {
+        picture: Arc<RenderImage>,
+        size: (u32, u32),
+        finer: Option<Finer>,
+    },
     Svg(Vec<u8>),
     Pdf(Pdf),
     Grid(grid::Read),
     Paper(Document),
+    Page(Document, Location),
+    /// A web page, as text. The Mac draws it afterwards.
+    #[cfg(target_os = "macos")]
+    Web(String, Location),
     Deck(Slides),
     Film(Box<Opened>, Option<Arc<RenderImage>>),
-    Far { film: bool },
-    Locked { wrong: bool },
+    Far {
+        film: bool,
+    },
+    Locked {
+        wrong: bool,
+    },
 }
 
 /// How a file is shown that isn't text
@@ -121,15 +134,19 @@ pub enum Way {
     Slides,
     Film,
     Sound,
+    /// Written as text, but it looks like something
+    Written(Written),
 }
 
 pub fn way(place: &Location, entry: &Entry) -> Option<Way> {
     if entry.is_dir() {
         return None;
     }
+    if let Some(kind) = written(&place.path) {
+        return Some(Way::Written(kind));
+    }
     let ending = place.path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
     Some(match &ending[..] {
-        "svg" => return None,
         "csv" | "tsv" | "tab" => Way::Rows,
         "xlsx" | "xlsm" | "xltx" | "xlsb" | "xls" | "ods" => Way::Book,
         "docx" | "docm" | "dotx" => Way::Word,
@@ -190,6 +207,7 @@ impl Quick {
             Some(Shown::Pages(_)) => "blank pages",
             Some(Shown::Grid(g)) if g.read(cx).is_there() => "grid",
             Some(Shown::Grid(_)) => "empty grid",
+            Some(Shown::Paper(p)) if p.read(cx).is_page() => "page",
             Some(Shown::Paper(_)) => "paper",
             Some(Shown::Deck(_)) => "deck",
             Some(Shown::Film(f)) if f.read(cx).has_picture() || f.read(cx).info().size.is_none() => "film",
@@ -202,6 +220,16 @@ impl Quick {
             Some(Shown::Far { .. }) => "far",
             Some(Shown::Locked { .. }) => "locked",
         }
+    }
+
+    #[cfg(feature = "tour")]
+    pub fn paper(&self) -> Option<Entity<Paper>> {
+        if let Some(Shown::Paper(paper)) = &self.shown { Some(paper.clone()) } else { None }
+    }
+
+    #[cfg(feature = "tour")]
+    pub fn pages(&self) -> Option<Entity<Pages>> {
+        if let Some(Shown::Pages(pages)) = &self.shown { Some(pages.clone()) } else { None }
     }
 
     #[cfg(feature = "tour")]
@@ -302,12 +330,36 @@ impl Quick {
         let (hub, theme) = (yonder(cx).hub.clone(), ui(cx).theme.clone());
         self.theme = Some(theme.clone());
         let theme = (*theme).clone();
+        // Beside the files there is less room, and pages are made for that too.
+        #[cfg(target_os = "macos")]
+        let width = if self.plays { 1000. } else { 560. };
         self.task = cx.spawn(async move |this, cx| {
             if !again {
                 // Whoever runs through a list with the arrow keys doesn't want each file read.
                 cx.background_executor().timer(Duration::from_millis(45)).await;
             }
+            #[cfg(target_os = "macos")]
+            let (servers, colours) = (hub.clone(), theme.clone());
             let made = off(move || make(&hub, place, entry, &theme, &asked)).await;
+            #[cfg(target_os = "macos")]
+            let made = match made {
+                Ok(Made::Web(text, place)) => {
+                    match written::drawn(&text, &place, servers.clone(), Default::default(), width, cx).await {
+                        Some(pdf) => Ok(Made::Pdf(pdf)),
+                        // Then it is read like any other text with headings and lists.
+                        None => {
+                            let read = move || {
+                                let fs = servers.fs(&place.source, Lane::Browse)?;
+                                let page =
+                                    written::page(Written::Web, &text, &place, &*fs, &Default::default(), &colours)?;
+                                Ok(Made::Page(page, place))
+                            };
+                            off(read).await
+                        }
+                    }
+                }
+                made => made,
+            };
             let _ = this.update(cx, |this, cx| {
                 this.shown = Some(match made {
                     Ok(made) => this.shown(made, cx),
@@ -534,8 +586,14 @@ fn make(
     let fs = hub.fs(&place.source, Lane::Browse)?;
     let meta = fs.stat(&place.path, true).or_else(|_| fs.stat(&place.path, false))?;
     let way = way(&place, &entry).filter(|_| meta.kind == Kind::File && meta.size > 0);
-    if let Some(way) = way.filter(|w| *w != Way::Rows || !asked.as_text) {
-        match look(fs, &place, meta.size, way, asked) {
+    let as_text = |w: &Way| match w {
+        Way::Rows => asked.as_text,
+        Way::Written(Written::Drawing) => asked.as_text || meta.size > preview::PICTURE,
+        Way::Written(_) => asked.as_text || meta.size > written::LARGEST,
+        _ => false,
+    };
+    if let Some(way) = way.filter(|w| !as_text(w)) {
+        match look(fs, &place, meta.size, way, asked, theme) {
             // For anything it can't read itself, the Mac's own drawing of the first page is better than nothing.
             Err(e) => {
                 return match drawing(&place, 1600) {
@@ -562,7 +620,14 @@ fn make(
 }
 
 /// Opens a file with what can show it.
-fn look(fs: Arc<dyn yonder_core::Fs>, place: &Location, size: u64, way: Way, asked: &Asked) -> std::io::Result<Made> {
+fn look(
+    fs: Arc<dyn yonder_core::Fs>,
+    place: &Location,
+    size: u64,
+    way: Way,
+    asked: &Asked,
+    theme: &Theme,
+) -> std::io::Result<Made> {
     let here = place.source == Source::LOCAL;
     let film = matches!(way, Way::Film | Way::Sound);
     if film && !here {
@@ -600,6 +665,15 @@ fn look(fs: Arc<dyn yonder_core::Fs>, place: &Location, size: u64, way: Way, ask
         Way::Book => Made::Grid(grid::Read::Book(Box::new(table::Book::open(whole(&*fs)?)?))),
         Way::Word => Made::Paper(Document::open(whole(&*fs)?)?),
         Way::Slides => Made::Deck(Slides::open(whole(&*fs)?)?),
+        Way::Written(Written::Drawing) => Made::Svg(whole(&*fs)?),
+        Way::Written(kind) => {
+            let text = String::from_utf8_lossy(&whole(&*fs)?).into_owned();
+            match kind {
+                #[cfg(target_os = "macos")]
+                Written::Web => Made::Web(text, place.clone()),
+                _ => Made::Page(written::page(kind, &text, place, &*fs, &Default::default(), theme)?, place.clone()),
+            }
+        }
         _ => {
             let data = whole(&*fs)?;
             if let Some((frames, size)) = moving(&data) {
@@ -664,6 +738,9 @@ impl Quick {
                 (Shown::Grid(view), watch)
             }
             Made::Paper(document) => (Shown::Paper(cx.new(|cx| Paper::new(document, cx))), None),
+            Made::Page(document, place) => (Shown::Paper(cx.new(|cx| Paper::page(document, Some(place), cx))), None),
+            #[cfg(target_os = "macos")]
+            Made::Web(text, _) => (Shown::Text(text.into()), None),
             Made::Deck(slides) => (Shown::Deck(cx.new(|cx| Deck::new(slides, cx))), None),
             Made::Film(film, cover) => match FilmView::open(*film, cover, self.plays, cx) {
                 Ok(view) => (Shown::Film(view), None),
@@ -725,8 +802,9 @@ fn shown_plain(plain: Preview) -> Shown {
     }
 }
 
-fn code_line(line: &Line, number: usize, digits: usize, style: &TextStyle, ui: &Rc<Ui>) -> Div {
-    let spans = line.spans.iter().map(|s| {
+/// How the parts of a line of code look
+pub fn colours(line: &Line) -> impl Iterator<Item = (std::ops::Range<usize>, HighlightStyle)> + '_ {
+    line.spans.iter().map(|s| {
         let look = HighlightStyle {
             color: Some(crate::style::hue(s.color)),
             font_weight: s.bold.then_some(FontWeight::BOLD),
@@ -734,8 +812,11 @@ fn code_line(line: &Line, number: usize, digits: usize, style: &TextStyle, ui: &
             ..Default::default()
         };
         (s.range.clone(), look)
-    });
-    let text = StyledText::new(line.text.clone()).with_default_highlights(style, spans);
+    })
+}
+
+fn code_line(line: &Line, number: usize, digits: usize, style: &TextStyle, ui: &Rc<Ui>) -> Div {
+    let text = StyledText::new(line.text.clone()).with_default_highlights(style, colours(line));
     div()
         .flex()
         .whitespace_nowrap()
@@ -758,16 +839,21 @@ impl Render for Quick {
         if self.theme.as_ref().is_some_and(|t| !Rc::ptr_eq(t, &ui.theme) && **t != *ui.theme) {
             match self.shown {
                 Some(Shown::Lines { .. }) => self.load(true, cx),
+                Some(Shown::Paper(ref p)) if p.read(cx).is_page() => self.load(true, cx),
                 _ if self.busy => self.load(false, cx),
                 _ => self.theme = Some(ui.theme.clone()),
             }
         }
         let body = self.body(&ui, cx);
-        // A table of text can also be looked at as text, and back.
+        // Tables and pages can also be looked at as text, and back.
         let as_text = self.asked.as_text;
-        let rows = matches!(self.item.as_ref().map(|(p, e)| way(p, e)), Some(Some(Way::Rows))).then(|| {
-            let (which, name) =
-                if as_text { (Icon::grid, "Show it as a table") } else { (Icon::log, "Show it as text") };
+        let two = self.item.as_ref().and_then(|(p, e)| match way(p, e)? {
+            Way::Rows => Some((Icon::table, "Show it as a table")),
+            Way::Written(_) => Some((Icon::eye, "Show what it looks like")),
+            _ => None,
+        });
+        let rows = two.map(|made| {
+            let (which, name) = if as_text { made } else { (Icon::log, "Show it as text") };
             tool("as-text", which, false, &ui).seen("as-text").aria_label(name).tooltip(tip(name)).on_click(
                 cx.listener(|this, _, _, cx| {
                     this.asked.as_text = !this.asked.as_text;

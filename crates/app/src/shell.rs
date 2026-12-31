@@ -128,9 +128,10 @@ impl Shell {
                     this.lead = 0;
                     this.focus_files(window, cx);
                     this.moved(window, cx);
-                } else {
-                    state::save_all(cx);
-                    window.remove_window();
+                } else if !pane.update(cx, |pane, cx| pane.start_over(window, cx)) {
+                    let command = crate::commands::find("close_window").expect("a command");
+                    let keys = crate::widgets::keys_of(command, cx).map(|keys| format!(" {keys} closes the window."));
+                    toast(Tone::Plain, format!("This is the last tab.{}", keys.unwrap_or_default()), None, cx);
                 }
             }
         });
@@ -504,7 +505,7 @@ impl Shell {
             match way(&place, &entry) {
                 Some(Way::Picture) => return crate::retouch::open(place, entry, window, cx),
                 Some(Way::Film | Way::Sound) => return crate::trim::open(place, entry, window, cx),
-                None | Some(Way::Rows) => return crate::editor::open(place, entry, None, window, cx),
+                None | Some(Way::Rows | Way::Written(_)) => return crate::editor::open(place, entry, None, window, cx),
                 Some(_) => {}
             }
         }
@@ -713,15 +714,32 @@ impl Shell {
         self.moved(window, cx);
     }
 
+    /// Closes one thing: what lies above the files if there is something, and otherwise the tab. The window stays.
     fn close_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.prefs.take().is_some() {
-            self.focus_files(window, cx);
-            return cx.notify();
-        }
-        if self.sheet.is_some() {
-            return self.close_sheet(window, cx);
+        let covered = !self.dialogs.is_empty()
+            || self.palette.is_some()
+            || self.prefs.is_some()
+            || self.quick.is_some()
+            || self.sheet.is_some();
+        if covered {
+            return self.cancel(window, cx);
         }
         self.pane().clone().update(cx, |pane, cx| pane.close(pane.active, window, cx));
+    }
+
+    /// What a command does that shows the files in another way
+    fn shows<A: 'static>(layout: Layout, cx: &mut Context<Self>) -> impl Fn(&A, &mut Window, &mut App) + use<A> {
+        let shell = cx.weak_entity();
+        move |_, _, cx| {
+            let _ = shell.update(cx, |shell, cx| shell.act_on_folder(cx, |f, cx| f.set_layout(layout, cx)));
+        }
+    }
+
+    fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leaving(window, cx, |_, window, cx| {
+            state::save_all(cx);
+            window.remove_window();
+        });
     }
 
     fn reopen_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1334,12 +1352,15 @@ impl Render for Shell {
                 let id = go.0;
                 cx.defer(move |cx| jobs::go_on(id, cx));
             }))
-            .on_action(
-                cx.listener(|this, _: &AsList, _, cx| this.act_on_folder(cx, |f, cx| f.set_layout(Layout::List, cx))),
-            )
-            .on_action(
-                cx.listener(|this, _: &AsGrid, _, cx| this.act_on_folder(cx, |f, cx| f.set_layout(Layout::Grid, cx))),
-            )
+            .on_action(Self::shows::<AsList>(Layout::List, cx))
+            .on_action(Self::shows::<AsGrid>(Layout::Grid, cx))
+            .on_action(Self::shows::<AsCards>(Layout::Cards, cx))
+            .on_action(Self::shows::<AsCompact>(Layout::Compact, cx))
+            .on_action(Self::shows::<AsTree>(Layout::Tree, cx))
+            .on_action(Self::shows::<AsColumns>(Layout::Columns, cx))
+            .on_action(Self::shows::<AsGallery>(Layout::Gallery, cx))
+            .on_action(|_: &BiggerTiles, _, cx| change_settings(|s| s.look.tiles = s.look.tiles.step(1), cx))
+            .on_action(|_: &SmallerTiles, _, cx| change_settings(|s| s.look.tiles = s.look.tiles.step(-1), cx))
             .on_action(
                 cx.listener(|this, _: &SortByName, _, cx| this.act_on_folder(cx, |f, cx| f.sort_by(SortKey::Name, cx))),
             )
@@ -1409,6 +1430,7 @@ impl Render for Shell {
                 this.open_tab(place, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| this.close_window(window, cx)))
             .on_action(cx.listener(|this, _: &ReopenTab, window, cx| this.reopen_tab(window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                 this.pane().clone().update(cx, |p, cx| p.cycle(1, window, cx))

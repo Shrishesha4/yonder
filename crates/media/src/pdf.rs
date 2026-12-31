@@ -18,7 +18,13 @@ const WIDEST: u32 = 6000;
 
 pub struct Pdf {
     drawn: Drawn,
+    /// A web page is one endless page. It is shown in strips: which page, from where on, and how much of it.
+    strips: Option<Vec<(usize, f32, f32)>>,
 }
+
+/// How high a strip is, in points
+#[cfg(target_os = "macos")]
+const STRIP: f32 = 900.;
 
 /// Where it comes from, to read the text in it
 #[cfg(target_os = "macos")]
@@ -60,9 +66,38 @@ impl Pdf {
         #[cfg(target_os = "macos")]
         if let Some(pdf) = crate::apple::pdf::Pdf::open(&data, password)? {
             let from = Origin { data: Data::Here(data), password: password.map(Into::into) };
-            return Ok(Self { drawn: Drawn::Apple(pdf, from) });
+            return Ok(Self { drawn: Drawn::Apple(pdf, from), strips: None });
         }
         Self::with_hayro(data, password)
+    }
+
+    /// One that was made of something without pages. It is as if cut into parts that belong together.
+    pub fn open_long(data: Vec<u8>) -> Result<Self, Problem> {
+        let mut pdf = Self::open(data, None)?;
+        #[cfg(target_os = "macos")]
+        if matches!(pdf.drawn, Drawn::Apple(..)) {
+            let mut strips = Vec::new();
+            for page in 0..pdf.pages() {
+                let whole = pdf.size(page).1;
+                let count = (whole / STRIP).ceil().clamp(1., 2_000.) as usize;
+                strips.extend((0..count).map(|n| {
+                    let from = n as f32 * STRIP;
+                    (page, from, (whole - from).min(STRIP))
+                }));
+            }
+            pdf.strips = Some(strips);
+        }
+        pdf.strips.get_or_insert_default();
+        Ok(pdf)
+    }
+
+    /// Whether its pages follow each other without a gap
+    pub fn is_long(&self) -> bool {
+        self.strips.is_some()
+    }
+
+    fn strip(&self, page: usize) -> Option<(usize, f32, f32)> {
+        self.strips.as_ref()?.get(page).copied()
     }
 
     /// The same for a file on this computer. macOS only reads the parts that are looked at.
@@ -70,7 +105,7 @@ impl Pdf {
         #[cfg(target_os = "macos")]
         if let Some(pdf) = crate::apple::pdf::Pdf::open_file(path, password)? {
             let from = Origin { data: Data::File(path.into()), password: password.map(Into::into) };
-            return Ok(Self { drawn: Drawn::Apple(pdf, from) });
+            return Ok(Self { drawn: Drawn::Apple(pdf, from), strips: None });
         }
         Self::open(std::fs::read(path).map_err(Problem::Broken)?, password)
     }
@@ -80,10 +115,13 @@ impl Pdf {
         if pdf.pages().is_empty() {
             return Err(Problem::Broken(bad("This PDF has no pages")));
         }
-        Ok(Self { drawn: Drawn::Hayro(Box::new(pdf)) })
+        Ok(Self { drawn: Drawn::Hayro(Box::new(pdf)), strips: None })
     }
 
     pub fn pages(&self) -> usize {
+        if let Some(strips) = self.strips.as_ref().filter(|s| !s.is_empty()) {
+            return strips.len();
+        }
         match &self.drawn {
             #[cfg(target_os = "macos")]
             Drawn::Apple(pdf, _) => pdf.pages(),
@@ -93,11 +131,14 @@ impl Pdf {
 
     /// Width and height in points, as the page is shown
     pub fn size(&self, page: usize) -> (f32, f32) {
+        let strip = self.strip(page);
+        let page = strip.map_or(page, |s| s.0);
         let (w, h) = match &self.drawn {
             #[cfg(target_os = "macos")]
             Drawn::Apple(pdf, _) => pdf.size(page),
             Drawn::Hayro(pdf) => pdf.pages().get(page).map_or((0., 0.), |p| p.render_dimensions()),
         };
+        let h = strip.map_or(h, |s| s.2);
         if w >= 1. && h >= 1. { (w, h) } else { (612., 792.) }
     }
 
@@ -109,7 +150,10 @@ impl Pdf {
         let height = ((width as f32 * h / w).round() as u32).max(1);
         match &self.drawn {
             #[cfg(target_os = "macos")]
-            Drawn::Apple(pdf, _) => pdf.draw(page, width, height),
+            Drawn::Apple(pdf, _) => {
+                let (page, from, much) = self.strip(page).unwrap_or((page, 0., h));
+                pdf.draw(page, (from, much), width, height)
+            }
             Drawn::Hayro(pdf) => {
                 let page = pdf.pages().get(page)?;
                 let how = hayro::PixmapSettings {
@@ -128,6 +172,7 @@ impl Pdf {
 
     /// What is written on a page, line by line
     pub fn text(&self, page: usize) -> String {
+        let page = self.strip(page).map_or(page, |s| s.0);
         #[cfg(target_os = "macos")]
         let other;
         let pdf = match &self.drawn {

@@ -76,17 +76,18 @@ pub fn pick(filter: &Filter, listing: &Listing, from: &[u32], hidden: bool, abou
         (hidden || !listing.entries[i as usize].is_hidden())
             && (filter.is_empty() || filter.matches(listing, i as usize, about))
     };
-    if from.len() > 4096 {
+    let picked = if from.len() > 4096 {
         from.par_iter().copied().filter(wanted).collect()
     } else {
-        from.iter().copied().filter(wanted).collect()
-    }
+        from.iter().copied().filter(wanted).collect::<Vec<_>>()
+    };
+    crate::tree::with_folders(listing, from, picked)
 }
 
 impl Term {
     fn matches(&self, listing: &Listing, index: usize, about: &dyn About) -> bool {
         let entry = &listing.entries[index];
-        let name = listing.name_bytes(index);
+        let name = listing.leaf_bytes(index);
         match self {
             Term::Text(text) => contains(name, text),
             Term::Glob(pattern) => match std::str::from_utf8(name) {

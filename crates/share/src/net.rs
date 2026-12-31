@@ -40,10 +40,16 @@ const MOST_QUESTIONS: usize = 3;
 /// Someone who was turned away can't ask again for this long.
 const COOL_DOWN: Duration = Duration::from_secs(600);
 
+/// What the settings say instead of an address for the relay server that Yonder's author runs for everybody
+pub const FOR_ALL: &str = "yonder";
+/// Its address, and what it wants to hear. That is no secret: it only keeps programs away that aren't Yonder. What each
+/// person can send over it is limited there.
+const SHARED: (&str, &str) = ("https://relay.shesha.fyi", "yonder-for-all-1");
+
 pub struct Options {
     /// Where the key and the friends are kept
     pub book: PathBuf,
-    /// The person's own relay server
+    /// The person's own relay server, or [`FOR_ALL`]. Without one, nobody but friends is ever contacted.
     pub relay: Option<String>,
     /// A file with the certificate that vouches for that server, if it isn't one of those that everybody knows
     pub certificate: Option<PathBuf>,
@@ -197,7 +203,10 @@ fn is_beside(ip: IpAddr, own: &[SocketAddr]) -> bool {
 
 /// `relay.example.org` is as good as the whole address.
 pub(crate) fn relay_address(text: &str) -> io::Result<RelayUrl> {
-    let text = text.trim();
+    let text = match text.trim() {
+        FOR_ALL => SHARED.0,
+        text => text,
+    };
     let whole = if text.contains("://") { text.to_string() } else { format!("https://{text}") };
     let wrong = || io::Error::new(io::ErrorKind::InvalidInput, format!("“{text}” is not the address of a server"));
     let url: RelayUrl = whole.parse().map_err(|_| wrong())?;
@@ -205,6 +214,16 @@ pub(crate) fn relay_address(text: &str) -> io::Result<RelayUrl> {
         return Err(wrong());
     }
     Ok(url)
+}
+
+/// Whether this is the server that is there for everybody, however it is written
+pub(crate) fn is_for_all(relay: &RelayUrl) -> bool {
+    relay.host_str() == relay_address(FOR_ALL).ok().as_ref().and_then(|r| r.host_str())
+}
+
+/// What a server wants to hear
+fn pass_for(relay: &RelayUrl, book: &Book) -> String {
+    if is_for_all(relay) { SHARED.1.into() } else { book.pass().into() }
 }
 
 impl Share {
@@ -379,7 +398,7 @@ impl Share {
     pub fn invite(&self) -> io::Result<Invite> {
         let mut book = hold(&self.inner.book);
         let (token, until) = (random(), now() + INVITE_LASTS);
-        let relay = self.inner.relay.as_ref().map(|r| (r.to_string(), book.pass().to_string()));
+        let relay = self.inner.relay.as_ref().map(|r| (r.to_string(), pass_for(r, &book)));
         book.invite(token, until)?;
         let at = self.inner.own_addresses();
         Ok(Invite { id: self.id(), token, until, at, relay })
@@ -406,9 +425,12 @@ impl Share {
     /// the next start on.
     pub fn adopt_server(&self, invite: &Invite) -> io::Result<String> {
         let (url, pass) = invite.relay.clone().ok_or(io::ErrorKind::InvalidInput)?;
-        let url = relay_address(&url)?.to_string();
+        let url = relay_address(&url)?;
+        if is_for_all(&url) {
+            return Ok(FOR_ALL.into());
+        }
         self.set_pass(&pass)?;
-        Ok(url)
+        Ok(url.to_string())
     }
 
     /// Uses an invitation, and waits until the friend has agreed. The person must have agreed to the server in it.
@@ -461,8 +483,9 @@ async fn bind(book: &Book, relay: Option<&RelayUrl>, roots: Vec<CertificateDer<'
         None => RelayMode::Disabled,
         Some(url) => {
             let mut config = RelayConfig::new(url.clone(), Some(Default::default()));
-            if !book.pass().is_empty() {
-                config = config.with_auth_token(book.pass());
+            let pass = pass_for(url, book);
+            if !pass.is_empty() {
+                config = config.with_auth_token(pass);
             }
             RelayMode::Custom(RelayMap::from(config))
         }

@@ -21,7 +21,7 @@ pub struct Cell {
 }
 
 impl Cell {
-    fn of(text: String) -> Self {
+    pub fn of(text: String) -> Self {
         let number = is_number(&text);
         Self { text, number, ..Default::default() }
     }

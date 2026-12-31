@@ -81,7 +81,7 @@ impl Paragraph {
     }
 
     /// Adds letters, to the last ones if they look the same.
-    fn push(&mut self, run: Run) {
+    pub(crate) fn push(&mut self, run: Run) {
         if run.text.is_empty() {
             return;
         }
@@ -100,6 +100,16 @@ pub enum Block {
     Text(Paragraph),
     Table(Table),
     Picture(Picture),
+    /// Lines of code with their colours
+    Code(Vec<yonder_core::highlight::Line>),
+    /// Set in from the side, or apart like a quote, which has a line beside it
+    Part {
+        indent: f32,
+        line: Option<Rgb>,
+        blocks: Vec<Block>,
+    },
+    /// A line across
+    Rule,
     /// A new page
     Page,
 }

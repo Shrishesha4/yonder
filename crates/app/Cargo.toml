@@ -39,3 +39,24 @@ objc2-core-graphics = "0.3"
 objc2-core-video = "0.3"
 objc2-foundation = "0.3"
 objc2-quick-look-thumbnailing = "0.3"
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-app-kit",
+    "objc2-core-foundation",
+    "WKContentWorld",
+    "WKError",
+    "WKFrameInfo",
+    "WKNavigation",
+    "WKNavigationAction",
+    "WKNavigationDelegate",
+    "WKNavigationResponse",
+    "WKPDFConfiguration",
+    "WKPreferences",
+    "WKURLSchemeHandler",
+    "WKURLSchemeTask",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebpagePreferences",
+    "WKWebsiteDataStore",
+] }

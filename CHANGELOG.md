@@ -1,5 +1,24 @@
 # Changes
 
+## 0.4.0-alpha.1 (2026-12-31)
+
+More ways to look at a folder, pages as they are meant to look, an index, and a relay server for everybody or of your own.
+
+- Five more views besides the list and the grid: cards, names only, a tree, columns and a gallery. Pictures in the grid have four
+  sizes
+- `.csv` and `.tsv` open as a table, in quick look and in the editor. Cells, rows and columns can be changed, and everything you
+  didn't touch is written back as it was
+- Markdown, HTML, SVG and Jupyter notebooks are shown as pages in quick look, and next to their text while you edit. Nothing in
+  them is run or loaded from the internet
+- An index of your folders, if you switch it on: the sizes of all folders at once, and finding files by name without a wait.
+  Settings → Index shows how far it is, and what to leave out
+- Friends in other networks no longer need a server of their own: choose “Yonder's” in Settings → Sharing. No server is used
+  before you choose one
+- Or let Yonder set up a relay on a Linux server of yours. The program for it comes along
+- <kbd>Cmd+W</kbd> or <kbd>Ctrl+W</kbd> closes what is in front, then the tab, and never a window with other tabs in it.
+  <kbd>Cmd+Shift+W</kbd> or <kbd>Ctrl+Shift+W</kbd> closes the window
+- Measuring a folder no longer fetches files that are only in the cloud
+
 ## 0.3.0-alpha.1 (2026-12-31)
 
 Look into almost anything, change it in place, and send it to friends.

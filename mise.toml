@@ -32,6 +32,14 @@ run = "packaging/test-places.sh"
 description = "Sharing between made-up computers in a container without any network"
 run = "packaging/test-share.sh"
 
+[tasks.package-relay]
+description = "Build the relay server that comes with the packages, in a container"
+run = "packaging/relay/build.sh"
+
+[tasks.test-relay]
+description = "Set up a relay on a throwaway server with systemd in Docker"
+run = "packaging/test-relay.sh"
+
 [tasks.test-linux]
 description = "Build and test in a Linux container"
 run = "packaging/test-linux.sh"

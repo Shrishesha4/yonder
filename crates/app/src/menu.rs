@@ -310,6 +310,12 @@ pub fn for_files(folder: &Folder, at: Point<Pixels>, window: &mut Window, cx: &m
     if entry.is_dir() {
         items.push(Item::command("measure", Icon::gauge));
         items.push(Item::command("add_favourite", Icon::star));
+        if one && local && yonder(cx).index.as_ref().is_some_and(|i| i.covers(&place.path)) {
+            let text = crate::indexing::written(&place.path);
+            let out = yonder(cx).settings.index.leave_out.contains(&text);
+            let run = move |_: &mut Window, cx: &mut App| crate::indexing::except(&text, (!out).then_some(true), cx);
+            items.push(Item::run("Leave out of the index", Icon::gauge, run).ticked(out));
+        }
     }
     if local {
         items.push(Item::command("reveal", Icon::search));
@@ -368,9 +374,24 @@ pub fn colours(chosen: Vec<(Location, yonder_core::Entry)>, window: &mut Window,
     open(point(size.width / 2. - px(100.), size.height / 3.), items, window, cx);
 }
 
+/// The ways to look at a folder
+pub fn layouts(now: Layout, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let one = |layout: &Layout| {
+        let (name, sign) = crate::views::sign(*layout);
+        Item::command(name, sign).ticked(*layout == now)
+    };
+    let mut items: Vec<Item> = Layout::ALL.iter().map(one).collect();
+    if now == Layout::Grid {
+        items.push(Item::Line);
+        items.push(Item::command("bigger_tiles", Icon::plus));
+        items.push(Item::command("smaller_tiles", Icon::minus));
+    }
+    open(at, items, window, cx);
+}
+
 /// For the folder itself.
 pub fn for_folder(folder: &Folder, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Folder>) {
-    let (list, sort) = (folder.layout == Layout::List, folder.sort.key);
+    let (layout, sort) = (folder.layout, folder.sort.key);
     let place: Location = folder.place().clone();
     let mut items = vec![
         Item::command("new_folder", Icon::folder),
@@ -382,7 +403,9 @@ pub fn for_folder(folder: &Folder, at: Point<Pixels>, window: &mut Window, cx: &
         Item::command("sort_by_size", Icon::down).ticked(sort == SortKey::Size),
         Item::command("sort_by_kind", Icon::down).ticked(sort == SortKey::Kind),
         Item::Line,
-        if list { Item::command("as_grid", Icon::grid) } else { Item::command("as_list", Icon::list) },
+        Item::run("How the files are shown…", crate::views::sign(layout).1, move |window, cx| {
+            layouts(layout, at, window, cx)
+        }),
         Item::command("toggle_hidden", Icon::eye).ticked(folder.hidden),
         Item::command("toggle_split", Icon::split),
         Item::command("toggle_preview", Icon::panel),

@@ -42,6 +42,7 @@ pub struct Settings {
     pub theme: ThemeSettings,
     pub look: Look,
     pub files: Files,
+    pub index: Indexing,
     pub ssh: Ssh,
     pub docker: Docker,
     /// Accounts at Amazon S3, Cloudflare R2 and others that speak the same. Their secret keys are never in here.
@@ -67,7 +68,8 @@ pub struct Settings {
 pub struct Sharing {
     /// Before this is on, Yonder neither listens nor looks for anyone.
     pub enabled: bool,
-    /// The person's own relay server, for friends who aren't on the same network. No other server is ever used.
+    /// For friends who aren't on the same network: the person's own relay server, or `yonder` for the one that Yonder's
+    /// author runs. No other server is ever used, and none before it stands here.
     pub relay: Option<String>,
     /// A file with the certificate that vouches for that server, if it isn't from one of the usual companies
     pub certificate: Option<PathBuf>,
@@ -179,6 +181,7 @@ pub struct Look {
     pub colorful_icons: bool,
     /// The whole path below the files
     pub path_bar: bool,
+    pub tiles: Tiles,
 }
 
 impl Default for Look {
@@ -192,6 +195,7 @@ impl Default for Look {
             motion: Motion::Normal,
             colorful_icons: true,
             path_bar: true,
+            tiles: Tiles::Medium,
         }
     }
 }
@@ -222,6 +226,31 @@ impl Default for Files {
             thumbnails: true,
             reopen_tabs: true,
             git: true,
+        }
+    }
+}
+
+/// What Yonder keeps in mind about the folders of this computer, to know their sizes and find files at once
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Indexing {
+    pub enabled: bool,
+    pub folders: Vec<PathBuf>,
+    /// Not looked into at all: names such as `*.tmp`, or whole paths
+    pub leave_out: Vec<String>,
+    /// Only measured. What is in them isn't found by name.
+    pub only_sizes: Vec<String>,
+}
+
+impl Default for Indexing {
+    fn default() -> Self {
+        let quiet =
+            [".git", "node_modules", "target", ".venv", "__pycache__", ".cache", "Caches", "DerivedData", ".Trash"];
+        Self {
+            enabled: false,
+            folders: vec!["~".into()],
+            leave_out: Vec::new(),
+            only_sizes: quiet.map(String::from).to_vec(),
         }
     }
 }
@@ -283,6 +312,51 @@ pub enum Layout {
     #[default]
     List,
     Grid,
+    /// A small picture with two lines beside it
+    Cards,
+    /// Only names, in as many columns as it takes
+    Compact,
+    /// A list whose folders open where they are
+    Tree,
+    /// The folders above on the left, and what is under the cursor on the right
+    Columns,
+    /// One file large, and all of them in a row below it
+    Gallery,
+}
+
+impl Layout {
+    pub const ALL: [Self; 7] =
+        [Self::List, Self::Grid, Self::Cards, Self::Compact, Self::Tree, Self::Columns, Self::Gallery];
+}
+
+/// How large the pictures of a grid are
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tiles {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    Huge,
+}
+
+impl Tiles {
+    pub const ALL: [Self; 4] = [Self::Small, Self::Medium, Self::Large, Self::Huge];
+
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.78,
+            Self::Medium => 1.,
+            Self::Large => 1.5,
+            Self::Huge => 2.2,
+        }
+    }
+
+    /// The next larger or smaller one, if there is one
+    pub fn step(self, by: isize) -> Self {
+        let at = Self::ALL.iter().position(|t| *t == self).unwrap_or(1);
+        Self::ALL[at.saturating_add_signed(by).min(Self::ALL.len() - 1)]
+    }
 }
 
 /// A folder together with how to look at it.

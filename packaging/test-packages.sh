@@ -18,6 +18,14 @@ for system in ${*:-ubuntu:22.04 debian:12 debian:13}; do
             apt-get install -y -qq --no-install-recommends "/packages/$DEB" >/tmp/apt.txt 2>&1 || { cat /tmp/apt.txt; exit 1; }
             [ "$(yonder --version)" = "yonder $VERSION" ] && echo "ok      installed, and it is $VERSION"
             test -f /usr/share/applications/yonder.desktop -a -f /usr/share/icons/hicolor/scalable/apps/yonder.svg
+            # The relay for servers is there and is a program for them. On this kind of processor it also runs.
+            for processor in aarch64 x86_64; do
+                gzip -dc /usr/share/yonder/relay/iroh-relay-$processor.gz >/tmp/relay-$processor
+                [ "$(head -c 4 /tmp/relay-$processor | tail -c 3)" = ELF ] || { echo "NOT SO  relay for $processor"; exit 1; }
+            done
+            chmod 755 /tmp/relay-*
+            [ "$(/tmp/relay-$(uname -m) --version)" = "iroh-relay $(cat /usr/share/yonder/relay/VERSION)" ] \
+                && echo "ok      the relay server is there, and it runs"
             missing=$(ldd /usr/bin/yonder | grep "not found" || true)
             [ -z "$missing" ] || { echo "NOT SO  $missing"; exit 1; }
             if [ -n "$USE" ]; then

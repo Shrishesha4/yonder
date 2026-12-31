@@ -16,6 +16,7 @@ use std::time::Duration;
 use yonder_core::cache::Folders;
 use yonder_core::config::{self, PLACES, Places, SETTINGS, STATE, Settings, State, TAGS, View};
 use yonder_core::docker::Container;
+use yonder_core::index::Index;
 use yonder_core::ops::{Clash, ClashAnswer};
 use yonder_core::s3::Key;
 use yonder_core::ssh::{self, Host, Hub, Lane, Options, Question};
@@ -121,6 +122,10 @@ pub struct Yonder {
     pub shells: Vec<(AnyWindowHandle, WeakEntity<Shell>)>,
     pub open: Vec<WeakEntity<Folder>>,
     pub watch: Option<Watch>,
+    /// Knows the sizes of folders and the names of files, if the person wants that
+    pub index: Option<Arc<Index>>,
+    /// For those who show how far it is
+    pub index_news: Entity<()>,
     pub edits: crate::system::Edits,
     asking: UnboundedSender<Asking>,
     /// Files that couldn't be read. They may hold something the person can still save, so they aren't written over.
@@ -177,6 +182,7 @@ pub fn start(cx: &mut App) {
     let watch = Watch::new(move |dirs| _ = changes.unbounded_send(dirs)).ok();
     let jobs = cx.new(|_| Jobs::default());
     let sharing = cx.new(|_| Sharing::new());
+    let index_news = cx.new(|_| ());
     let folders = Folders::new(settings.cache.folders_mb as usize * 1_000_000);
     let hosts = if settings.ssh.enabled { ssh::hosts(&config::ssh_config(&settings)) } else { Vec::new() };
     let themes = Rc::new(theme::all());
@@ -203,6 +209,8 @@ pub fn start(cx: &mut App) {
         shells: Vec::new(),
         open: Vec::new(),
         watch,
+        index: None,
+        index_news,
         edits: Default::default(),
         asking,
         damaged,
@@ -239,6 +247,7 @@ pub fn start(cx: &mut App) {
     .detach();
     crate::jobs::recall(cx);
     crate::sharing::follow_settings(None, cx);
+    crate::indexing::follow_settings(None, cx);
     tidy_caches(cx);
 }
 
@@ -288,7 +297,7 @@ fn something_changed(dirs: HashSet<PathBuf>, cx: &mut App) {
         let place = folder.read(cx).place().clone();
         let y = yonder(cx);
         let Some(watch) = y.watch.as_ref().filter(|_| place.source == Source::LOCAL) else { continue };
-        if watch.concerns(&place.path, &dirs) {
+        if folder.read(cx).dirs().iter().any(|d| watch.concerns(&d.path, &dirs)) {
             folder.update(cx, |folder, cx| folder.refresh(cx));
         } else if folder.read(cx).git_dir().is_some_and(|dir| watch.concerns(&dir, &dirs)) {
             folder.update(cx, |folder, cx| folder.look_at_git(cx));
@@ -333,7 +342,7 @@ pub fn rewatch(cx: &mut App) {
     for folder in open {
         let place = folder.read(cx).place();
         if place.source == Source::LOCAL {
-            dirs.push(place.path.clone());
+            dirs.extend(folder.read(cx).dirs().into_iter().map(|d| d.path));
             dirs.extend(folder.read(cx).git_dir());
         }
     }
@@ -375,6 +384,7 @@ fn settings_changed(old: &Settings, cx: &mut App) {
         y.hosts = if settings.ssh.enabled { ssh::hosts(&config::ssh_config(&settings)) } else { Vec::new() };
     }
     crate::sharing::follow_settings(Some(old), cx);
+    crate::indexing::follow_settings(Some(old), cx);
     if settings.theme != old.theme || settings.look != old.look {
         restyle(cx);
     }

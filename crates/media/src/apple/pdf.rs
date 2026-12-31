@@ -55,7 +55,8 @@ impl Pdf {
         if turned { (h, w) } else { (w, h) }
     }
 
-    pub fn draw(&self, page: usize, width: u32, height: u32) -> Option<RgbaImage> {
+    /// `part` is what of the page is drawn: from where on, and how much, in points from its top.
+    pub fn draw(&self, page: usize, part: (f32, f32), width: u32, height: u32) -> Option<RgbaImage> {
         let page = CGPDFDocument::page(Some(&self.0), page + 1)?;
         let canvas = Canvas::new(width as usize, height as usize)?;
         let context = Some(&*canvas.context);
@@ -63,7 +64,9 @@ impl Pdf {
         CGContext::fill_rect(context, canvas.whole());
         // The ready-made transform never makes a page larger than it is, so the size is changed here.
         let (w, h) = self.size(page_number(&page));
-        CGContext::scale_ctm(context, width as f64 / w as f64, height as f64 / h as f64);
+        CGContext::scale_ctm(context, width as f64 / w as f64, height as f64 / part.1 as f64);
+        // Pages count from the bottom.
+        CGContext::translate_ctm(context, 0., (part.0 + part.1 - h) as f64);
         let mut whole = canvas.whole();
         (whole.size.width, whole.size.height) = (w as f64, h as f64);
         let place = CGPDFPage::drawing_transform(Some(&page), CGPDFBox::CropBox, whole, 0, true);

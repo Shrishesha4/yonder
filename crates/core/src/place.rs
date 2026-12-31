@@ -279,7 +279,7 @@ pub fn join(source: &Source, dir: &Path, name: &OsStr) -> PathBuf {
 }
 
 /// Removes `.` and `..` by their text, as a person who types them expects.
-fn clean(path: &Path) -> PathBuf {
+pub fn clean(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -318,7 +318,7 @@ fn clean_remote(path: &str) -> PathBuf {
     PathBuf::from(format!("{start}/{}", parts.join("/")))
 }
 
-pub(crate) fn percent_decode(text: &str) -> String {
+pub fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

@@ -9,13 +9,15 @@ use yonder_core::entry::Class;
 use yonder_core::ssh::{Hub, Lane};
 use yonder_core::{Entry, Location};
 
-const PIXELS: u32 = 192;
+/// For tiles of the usual size, and for large ones
+pub const USUAL: u32 = 192;
+pub const LARGE: u32 = 512;
 /// In memory, on top of what is on disk
 const LIMIT: usize = 96_000_000;
 /// Larger pictures aren't fetched from a server only to show them small.
 const FROM_SERVER: u64 = 6_000_000;
 
-type Key = (Location, i64, u64);
+type Key = (Location, i64, u64, u32);
 type Raw = Option<(u32, u32, Vec<u8>)>;
 
 struct Kept {
@@ -40,7 +42,7 @@ pub fn shelf() -> Shelf {
 }
 
 /// The picture if it is there. If not, it will be, soon, and then the window is drawn again.
-pub fn get(place: &Location, entry: &Entry, class: Class, cx: &mut App) -> Option<Arc<RenderImage>> {
+pub fn get(place: &Location, entry: &Entry, class: Class, pixels: u32, cx: &mut App) -> Option<Arc<RenderImage>> {
     let far = place.source.is_remote() || place.source.is_root();
     let possible = match class {
         Class::Image => !far || entry.size <= FROM_SERVER,
@@ -51,7 +53,7 @@ pub fn get(place: &Location, entry: &Entry, class: Class, cx: &mut App) -> Optio
     if !possible || (entry.is_dir() && class != Class::App) {
         return None;
     }
-    let key = (place.clone(), entry.modified, entry.size);
+    let key = (place.clone(), entry.modified, entry.size, pixels);
     let thumbs = cx.default_global::<Thumbs>();
     thumbs.turn += 1;
     if let Some(kept) = thumbs.kept.get_mut(&key) {
@@ -142,24 +144,25 @@ pub fn clear(cx: &mut App) {
     cx.refresh_windows();
 }
 
-fn make(hub: &Hub, (place, modified, size): &Key) -> Raw {
+fn make(hub: &Hub, (place, modified, size, pixels): &Key) -> Raw {
     // The Mac keeps its own, so a second copy on disk would only take room.
     #[cfg(target_os = "macos")]
     if !place.source.is_remote() && !place.source.is_root() {
-        return crate::mac::thumbnail(&place.path, PIXELS);
+        return crate::mac::thumbnail(&place.path, *pixels);
     }
     let shelf = shelf();
-    let kept = shelf.dir.join(format!("{}.png", Shelf::key(&[&place.to_string(), modified, size])));
+    let key = Shelf::key(&[&place.to_string(), modified, size]);
+    let kept = shelf.dir.join(if *pixels == USUAL { format!("{key}.png") } else { format!("{key}-{pixels}.png") });
     if let Ok(data) = std::fs::read(&kept) {
         // Reading it counts as using it.
         let _ = std::fs::File::options()
             .append(true)
             .open(&kept)
             .and_then(|f| f.set_modified(std::time::SystemTime::now()));
-        return small(&data).map(raw);
+        return small(&data, *pixels).map(raw);
     }
     let fs = hub.fs(&place.source, Lane::Transfer).ok()?;
-    let picture = small(&fs.read_range(&place.path, 0, *size as usize).ok()?)?;
+    let picture = small(&fs.read_range(&place.path, 0, *size as usize).ok()?, *pixels)?;
     let mut png = std::io::Cursor::new(Vec::new());
     if picture.write_to(&mut png, image::ImageFormat::Png).is_ok() && std::fs::create_dir_all(&shelf.dir).is_ok() {
         let _ = yonder_core::config::write_whole(&kept, png.get_ref());
@@ -183,10 +186,10 @@ pub fn decode(data: &[u8]) -> Option<image::DynamicImage> {
     Some(picture)
 }
 
-fn small(data: &[u8]) -> Option<image::DynamicImage> {
+fn small(data: &[u8], pixels: u32) -> Option<image::DynamicImage> {
     let picture = decode(data)?;
-    let large = picture.width() > PIXELS || picture.height() > PIXELS;
-    Some(if large { picture.thumbnail(PIXELS, PIXELS) } else { picture })
+    let large = picture.width() > pixels || picture.height() > pixels;
+    Some(if large { picture.thumbnail(pixels, pixels) } else { picture })
 }
 
 /// In the order of colours the window wants.

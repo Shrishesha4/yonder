@@ -73,8 +73,18 @@ fn colors(theme: &Theme) -> Colors {
 
 /// Splits a text into lines and colours them. Gives up on colours, not on text, if it takes too long.
 pub fn highlight(name: &str, text: &str, theme: &Theme, patience: Duration) -> Vec<Line> {
+    colour(syntax(name, text.lines().next().unwrap_or("")), text, theme, patience)
+}
+
+/// The same for code whose language is known by name, such as `rust` or `js`
+pub fn highlight_as(language: &str, text: &str, theme: &Theme, patience: Duration) -> Vec<Line> {
+    let found = || syntax(&format!("x.{language}"), "").or_else(|| syntaxes().find_syntax_by_token(language));
+    colour((!language.is_empty()).then(found).flatten(), text, theme, patience)
+}
+
+fn colour(syntax: Option<&SyntaxReference>, text: &str, theme: &Theme, patience: Duration) -> Vec<Line> {
     let start = Instant::now();
-    let Some(syntax) = syntax(name, text.lines().next().unwrap_or("")) else {
+    let Some(syntax) = syntax else {
         return text.lines().map(|l| Line { text: shorten(l, LONGEST), spans: Vec::new() }).collect();
     };
     let colors = colors(theme);

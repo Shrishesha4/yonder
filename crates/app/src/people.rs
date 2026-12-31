@@ -383,10 +383,10 @@ impl People {
                     .on_click(cx.listener(|this, _, _, cx| this.invite(cx))),
             );
         let server = match share.server() {
-            Server::Without => "Friends in other networks need a relay server of your own.".to_string(),
-            Server::Trying => "Your relay server isn't reached yet.".into(),
-            Server::Reached => "Your relay server is reached, so friends elsewhere can find you.".into(),
-            Server::Failed(why) => format!("Your relay server isn't reached: {why}."),
+            Server::Without => "For friends in other networks, choose a relay server in the settings.".to_string(),
+            Server::Trying => "The relay server isn't reached yet.".into(),
+            Server::Reached => "The relay server is reached, so friends elsewhere can find you.".into(),
+            Server::Failed(why) => format!("The relay server isn't reached: {why}."),
         };
         let invited = self.invited.map(|near| {
             let only = if near { " Without a server, it only works in this network." } else { "" };
@@ -394,8 +394,13 @@ impl People {
         });
         let ask = self.other_server.as_ref().map(|invite| {
             let host = invite.relay().unwrap_or_default().trim_start_matches("https://").trim_end_matches('/');
+            let whose = if invite.uses_shared_relay() {
+                format!("{host}, the relay server that Yonder's author runs for everybody")
+            } else {
+                format!("the server {host}")
+            };
             let text = format!(
-                "This friend is reached through the server {host}. It can see when you are there and from which address, but not what you send. Use it from now on?"
+                "This friend is reached through {whose}. It can see when you are there and from which address, but not what you send. Use it from now on?"
             );
             div()
                 .flex()

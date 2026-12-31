@@ -198,6 +198,11 @@ pub fn segments<T: Copy + PartialEq + 'static>(
                 .when(!on, |d| d.hover(|d| d.text_color(ui.text)))
                 .child(name)
                 .on_click(move |_, window, cx| pick(value, window, cx))
+                .map(|d| {
+                    #[cfg(feature = "tour")]
+                    let d = d.seen(&format!("{id}-{i}"));
+                    d
+                })
         }),
     )
 }
@@ -331,6 +336,51 @@ pub fn field(ui: &Rc<Ui>, focused: bool) -> Div {
         .bg(ui.field)
         .border_1()
         .border_color(if focused { ui.accent } else { ui.border })
+}
+
+/// The same at the bottom, for what scrolls sideways
+pub fn bar_sideways(id: &'static str, handle: &ScrollHandle, ui: &Rc<Ui>) -> impl IntoElement {
+    let (handle, color) = (handle.clone(), ui.muted);
+    let (bounds, hidden) = (handle.bounds(), handle.max_offset().x);
+    let width = bounds.size.width;
+    let needed = hidden > px(1.) && width > px(40.);
+    struct Held(Bounds<Pixels>);
+    let long = if needed { (width * (width / (width + hidden))).max(px(28.)) } else { px(0.) };
+    let left = if needed { (width - long) * (-handle.offset().x / hidden).clamp(0.0, 1.0) } else { px(0.) };
+    let go = Rc::new(move |x: Pixels, window: &mut Window| {
+        let part = ((x - bounds.left() - long / 2.) / (width - long)).clamp(0.0, 1.0);
+        handle.set_offset(point(-hidden * part, handle.offset().y));
+        window.refresh();
+    });
+    let drag = go.clone();
+    div().id(SharedString::from(format!("{id}-bar"))).absolute().bottom_0().left_0().w_full().h(px(11.)).when(
+        needed,
+        |d| {
+            d.occlude()
+                .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+                    cx.stop_propagation();
+                    go(e.position.x, window)
+                })
+                .on_drag(Held(bounds), |_, _, _, cx| cx.new(|_| Empty))
+                .on_drag_move::<Held>(move |e, window, cx| {
+                    if e.drag(cx).0 == bounds {
+                        drag(e.event.position.x, window)
+                    }
+                })
+                .group("sideways")
+                .child(
+                    div()
+                        .absolute()
+                        .left(left)
+                        .bottom(px(2.))
+                        .h(px(6.))
+                        .w(long)
+                        .rounded_full()
+                        .bg(color.opacity(0.35))
+                        .group_hover("sideways", move |d| d.bg(color.opacity(0.6))),
+                )
+        },
+    )
 }
 
 /// A bar that shows and sets how far a list is scrolled. Only there while the list doesn't fit.

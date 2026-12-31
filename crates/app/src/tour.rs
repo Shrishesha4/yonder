@@ -1,8 +1,10 @@
 //! A walk through the real window without showing it: presses keys, checks what happened, and saves pictures.
 //! `packaging/tour.sh` runs it on a made-up home folder, and nothing else should.
 
+mod index;
 mod media;
 mod sharing;
+mod views;
 
 use crate::compare_view::Compare;
 use crate::contents::Contents;
@@ -284,8 +286,9 @@ pub fn run(out: PathBuf) -> i32 {
     t.wait(300);
     // Each group can run by itself, so that several can at the same time.
     let group = std::env::var("GROUP").unwrap_or_default();
-    let all: [(&str, Part); 13] = [
+    let all: [(&str, Part); 15] = [
         ("looking", looking),
+        ("views", views::views),
         ("viewing", media::viewing),
         ("editing", media::editing),
         ("making", media::making),
@@ -293,6 +296,7 @@ pub fn run(out: PathBuf) -> i32 {
         ("moving", moving),
         ("working", working),
         ("settings", settings),
+        ("index", index::index),
         ("tools", tools),
         ("places", places),
         ("servers", servers),
@@ -1656,7 +1660,10 @@ fn pictures(t: &mut Tour, home: &Path) {
         t.keys("cmd-alt-2 cmd-alt-p down");
         t.wait(700);
         t.picture("docs-grid");
-        t.keys("cmd-alt-p");
+        t.keys("cmd-alt-p cmd-alt-7");
+        t.wait(700);
+        t.picture("docs-gallery");
+        t.keys("cmd-alt-1");
         look(t, "Yonder Day", "Yonder Night", Mode::Dark);
         t.with(|shell, window, cx| shell.open_prefs(Section::Look, window, cx));
         t.wait(400);
@@ -1666,6 +1673,7 @@ fn pictures(t: &mut Tour, home: &Path) {
         });
         t.picture("docs-themes");
         t.keys("escape");
+        index::for_docs(t);
         media::for_docs(t, home);
         sharing::for_docs(t, home);
     });

@@ -11,13 +11,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use yonder_media::pdf::Pdf;
 
-/// Between two pages
+/// Around pages, and between two of them
 const GAP: f32 = 12.;
 
 pub struct Pages {
     pdf: Arc<Mutex<Pdf>>,
     /// Width and height of each page, in points
     sizes: Vec<(f32, f32)>,
+    /// The parts of one long page
+    long: bool,
     /// 1 is as wide as there is room
     zoom: f32,
     room: Size<Pixels>,
@@ -38,6 +40,7 @@ impl Pages {
         .detach();
         Self {
             sizes: (0..pdf.pages()).map(|i| pdf.size(i)).collect(),
+            long: pdf.is_long(),
             pdf: Arc::new(Mutex::new(pdf)),
             zoom: 1.,
             room: Size::default(),
@@ -46,6 +49,28 @@ impl Pages {
             wanted: Vec::new(),
             busy: false,
         }
+    }
+
+    /// Shows a newer one at the same place. The old pictures stay until there are new ones.
+    #[cfg(target_os = "macos")]
+    pub fn replace(&mut self, pdf: Pdf, cx: &mut Context<Self>) {
+        self.sizes = (0..pdf.pages()).map(|i| pdf.size(i)).collect();
+        self.long = pdf.is_long();
+        self.pdf = Arc::new(Mutex::new(pdf));
+        self.kept.values_mut().for_each(|k| k.0 = 0);
+        let gone: Vec<usize> = self.kept.keys().copied().filter(|p| *p >= self.sizes.len()).collect();
+        for (_, picture) in gone.iter().filter_map(|p| self.kept.remove(p)) {
+            cx.drop_image(picture, None);
+        }
+        cx.notify();
+    }
+
+    /// Goes to a place, from 0 at the top to 1 at the end.
+    #[cfg(target_os = "macos")]
+    pub fn show_part(&mut self, part: f32, cx: &mut Context<Self>) {
+        let most = self.scroll.max_offset().y;
+        self.scroll.set_offset(point(self.scroll.offset().x, -most * part.clamp(0., 1.)));
+        cx.notify();
     }
 
     /// Pixels on the screen for a point of the page
@@ -58,12 +83,13 @@ impl Pages {
     /// Where a page starts
     fn tops(&self) -> Vec<f32> {
         let scale = self.scale();
+        let gap = if self.long { 0. } else { GAP };
         let mut top = GAP;
         self.sizes
             .iter()
             .map(|(_, h)| {
                 let at = top;
-                top += h * scale + GAP;
+                top += h * scale + gap;
                 at
             })
             .collect()
@@ -76,6 +102,7 @@ impl Pages {
 
     pub fn about(&self) -> String {
         match self.sizes.len() {
+            _ if self.long => "Web page".into(),
             1 => "1 page".into(),
             n => format!("Page {} of {n}", self.page()),
         }
@@ -118,6 +145,7 @@ impl Pages {
         let Some((page, width)) = self.wanted.pop() else { return };
         self.busy = true;
         let pdf = self.pdf.clone();
+        let from = pdf.clone();
         let work = off(move || {
             // A page that breaks the drawing must not keep all others from being drawn.
             let pdf = pdf.lock().unwrap_or_else(|e| e.into_inner());
@@ -127,6 +155,8 @@ impl Pages {
             let made = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
+                // It may belong to an older version by now.
+                let made = made.filter(|_| Arc::ptr_eq(&from, &this.pdf));
                 if let Some(picture) = made
                     && let Some((_, old)) = this.kept.insert(page, (width, picture))
                 {
@@ -179,7 +209,7 @@ impl Render for Pages {
             let picture = self.kept.get(&page).map(|(_, p)| p.clone());
             paper
                 .bg(white())
-                .shadow_md()
+                .when(!self.long, |d| d.shadow_md())
                 .children(picture.map(|p| img(ImageSource::Render(p)).size_full().object_fit(ObjectFit::Fill)))
         });
         let content = div()
@@ -193,7 +223,7 @@ impl Render for Pages {
             .tooltip(tip("Copy the text of this page"))
             .on_click(cx.listener(|this, _, _, cx| this.copy(cx)));
         let (view, count) = (cx.entity(), self.sizes.len());
-        let about = if count > 1 { format!("{} / {count}", self.page()) } else { String::new() };
+        let about = if count > 1 && !self.long { format!("{} / {count}", self.page()) } else { String::new() };
         div()
             .relative()
             .size_full()

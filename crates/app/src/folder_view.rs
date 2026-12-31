@@ -1,7 +1,7 @@
 //! How an open folder looks: a list or a grid, or why there is nothing to see.
 
 use crate::commands::*;
-use crate::folder::Folder;
+use crate::folder::{Folder, Which};
 use crate::icons::{self, Icon, icon};
 use crate::menu;
 use crate::shell::Shell;
@@ -89,7 +89,7 @@ pub fn drop_target<E: InteractiveElement + Styled>(element: E, into: Location, u
         .on_drop::<ExternalPaths>(move |paths, _, cx| drop_paths(paths, other.clone(), cx))
 }
 
-struct Widths {
+pub(crate) struct Widths {
     whole: Pixels,
     relative: bool,
     modified: Option<Pixels>,
@@ -98,6 +98,10 @@ struct Widths {
 }
 
 impl Widths {
+    pub(crate) fn name_only(width: Pixels) -> Self {
+        Self { whole: width, relative: true, modified: None, size: None, kind: None }
+    }
+
     fn fit(width: Pixels, ui: &Ui, relative: bool) -> Self {
         let em = ui.size / px(13.);
         Self {
@@ -111,7 +115,7 @@ impl Widths {
 }
 
 impl Folder {
-    fn header(&self, widths: &Widths, ui: &Rc<Ui>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(crate) fn header(&self, widths: &Widths, ui: &Rc<Ui>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let cell = |key: SortKey, name: &'static str, width: Option<Pixels>, right: bool| {
             let on = self.sort.key == key;
             let arrow = if self.sort.descending { Icon::open } else { Icon::up };
@@ -146,7 +150,11 @@ impl Folder {
             .gap_3()
             .h(ui.px(26.))
             // As in the rows: their margin, their padding, and the icon with its gap
-            .pl(ui.px(6.) + ui.px(8.) + px(17.) * (ui.size / px(13.)) + ui.px(9.))
+            .pl(ui.px(6.)
+                + ui.px(8.)
+                + px(17.) * (ui.size / px(13.))
+                + ui.px(9.)
+                + ui.px(if self.layout == Layout::Tree { 15. } else { 0. }))
             .pr(ui.px(6.) + ui.px(12.))
             .text_size(ui.small())
             .text_color(ui.muted)
@@ -159,7 +167,7 @@ impl Folder {
     }
 
     /// The parts of a row or tile that react to the pointer, which are the same for both.
-    fn reacting(
+    pub(crate) fn reacting(
         &self,
         base: Stateful<Div>,
         row: usize,
@@ -172,7 +180,7 @@ impl Folder {
         let this = cx.entity();
         let base = base
             .role(Role::ListItem)
-            .aria_label(text::show(self.listing.name(i)))
+            .aria_label(text::show(self.listing.leaf(i)))
             .aria_selected(self.is_selected(i))
             .aria_position_in_set(row + 1)
             .aria_size_of_set(self.order.len())
@@ -240,7 +248,7 @@ impl Folder {
         drop_target(base, place, ui).when(cx.has_active_drag(), |d| d.block_mouse_except_scroll())
     }
 
-    fn picture(&self, i: usize, entry: Entry, size: Pixels, selected: bool, ui: &Rc<Ui>) -> Svg {
+    pub(crate) fn picture(&self, i: usize, entry: Entry, size: Pixels, selected: bool, ui: &Rc<Ui>) -> Svg {
         let class = self.listing.class(i);
         let which = if entry.flags & BROKEN != 0 { Icon::link } else { icons::of_class(class) };
         let color = if entry.flags & BROKEN != 0 {
@@ -253,7 +261,7 @@ impl Folder {
         icon(which, size, color)
     }
 
-    fn name(&self, i: usize, ui: &Rc<Ui>) -> AnyElement {
+    pub(crate) fn name(&self, i: usize, ui: &Rc<Ui>) -> AnyElement {
         match &self.renaming {
             Some(r) if r.name == self.listing.name(i) => div()
                 .flex_1()
@@ -274,12 +282,60 @@ impl Folder {
                 .min_w_0()
                 .truncate()
                 .text_ellipsis_middle()
-                .child(text::show(self.listing.name(i)))
+                .child(text::show(self.listing.leaf(i)))
                 .into_any_element(),
         }
     }
 
-    fn row(
+    /// What rows and tiles of all kinds have in common: how the selection, the cursor and faint files look
+    pub(crate) fn spot(
+        &self,
+        row: usize,
+        i: usize,
+        entry: Entry,
+        active: bool,
+        ui: &Rc<Ui>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let selected = self.is_selected(i);
+        let cut = is_cut(self, i, cx);
+        let faint = entry.is_hidden() || self.mark_of(i) == Some(Mark::Ignored);
+        let line = ui.accent.opacity(if self.cursor == Some(row) && !selected && active { 0.7 } else { 0. });
+        div()
+            .id(row)
+            .border_1()
+            .border_color(line)
+            .text_color(if selected && active { ui.on_selection } else { ui.text })
+            .when(selected, |d| d.bg(if active { ui.selection } else { ui.selection_idle }))
+            .when(!selected, |d| d.hover(|d| d.bg(ui.hover)))
+            .when(cut || faint, |d| d.opacity(if cut { 0.45 } else { 0.62 }))
+    }
+
+    /// Its small picture if there is one, within `room`, and otherwise the icon of its kind
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn art(
+        &self,
+        i: usize,
+        entry: Entry,
+        room: Size<Pixels>,
+        sign: Pixels,
+        pixels: u32,
+        ui: &Rc<Ui>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let picture = if yonder(cx).settings.files.thumbnails {
+            thumbs::get(&self.location(i), &entry, self.listing.class(i), pixels, cx)
+        } else {
+            None
+        };
+        let Some(picture) = picture else { return self.picture(i, entry, sign, false, ui).into_any_element() };
+        let size = picture.size(0);
+        let (w, h) = (size.width.0 as f32, size.height.0 as f32);
+        let scale = (room.width / px(w.max(1.))).min(room.height / px(h.max(1.))).min(1.0);
+        img(ImageSource::Render(picture)).w(px(w * scale)).h(px(h * scale)).rounded(px(3.)).into_any_element()
+    }
+
+    pub(crate) fn row(
         &self,
         row: usize,
         widths: &Widths,
@@ -292,27 +348,18 @@ impl Folder {
         let selected = self.is_selected(i);
         let bright = selected && active;
         let quiet = if bright { ui.on_selection.opacity(0.75) } else { ui.muted };
-        let cut = is_cut(self, i, cx);
         let mark = self.mark_of(i);
-        let faint = entry.is_hidden() || mark == Some(Mark::Ignored);
-        let base = div()
-            .id(row)
+        let base = self
+            .spot(row, i, entry, active, ui, cx)
             .flex()
             .items_center()
             .w(widths.whole - ui.px(6.) * 2.)
             .h(ui.row)
             .mx(ui.px(6.))
-            .pl(ui.px(8.))
-            .pr(ui.px(12.))
+            .pl(ui.px(7.))
+            .pr(ui.px(11.))
             .gap_3()
-            .rounded(ui.inner())
-            .text_color(if bright { ui.on_selection } else { ui.text })
-            .when(selected, |d| d.bg(if active { ui.selection } else { ui.selection_idle }))
-            .when(!selected, |d| d.hover(|d| d.bg(ui.hover)))
-            .when(self.cursor == Some(row) && !selected && active, |d| {
-                d.border_1().border_color(ui.accent.opacity(0.7)).pl(ui.px(7.)).pr(ui.px(11.))
-            })
-            .when(cut || faint, |d| d.opacity(if cut { 0.45 } else { 0.62 }));
+            .rounded(ui.inner());
         let size = if entry.is_dir() {
             match self.sizes.get(i).copied().flatten() {
                 Some(size) => text::size(size),
@@ -323,12 +370,39 @@ impl Folder {
             text::size(entry.size)
         };
         let date = if widths.relative { clock.relative(entry.modified) } else { clock.date(entry.modified) };
+        let branch = (self.layout == Layout::Tree).then(|| {
+            let turn = if self.is_unfolded(i) { Icon::open } else { Icon::right };
+            let arrow = div()
+                .id(("branch", row))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(ui.px(18.))
+                .ml(ui.px(16.) * self.listing.depth(i) as f32 - ui.px(5.))
+                .mr(ui.px(-7.));
+            if !entry.is_dir() {
+                return arrow;
+            }
+            arrow
+                .rounded(ui.inner())
+                .role(Role::Button)
+                .aria_label(if self.is_unfolded(i) { "Close this folder" } else { "Open this folder here" })
+                .hover(|d| d.bg(ui.hover))
+                .child(icon(turn, ui.px(11.), quiet))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    if this.is_unfolded(i) { this.fold(row, cx) } else { this.unfold(row, cx) }
+                }))
+        });
         let name = div()
             .flex()
             .flex_1()
             .min_w_0()
             .items_center()
             .gap(ui.px(9.))
+            .children(branch)
             .child(self.picture(i, entry, px(17.) * (ui.size / px(13.)), bright, ui))
             .child(self.name(i, ui))
             .when(entry.is_link(), |d| d.child(icon(Icon::link, ui.px(11.), quiet)))
@@ -344,73 +418,63 @@ impl Folder {
             .into_any_element()
     }
 
-    fn tile(&self, row: usize, width: Pixels, active: bool, ui: &Rc<Ui>, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn tile(
+        &self,
+        row: usize,
+        width: Pixels,
+        scale: f32,
+        active: bool,
+        ui: &Rc<Ui>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some((i, entry)) = self.entry(row) else { return div().w(width).into_any_element() };
-        let selected = self.is_selected(i);
-        let bright = selected && active;
-        let cut = is_cut(self, i, cx);
+        let bright = self.is_selected(i) && active;
         let mark = self.mark_of(i);
-        let faint = entry.is_hidden() || mark == Some(Mark::Ignored);
-        let place = self.location(i);
-        let picture = if yonder(cx).settings.files.thumbnails {
-            thumbs::get(&place, &entry, self.listing.class(i), cx)
-        } else {
-            None
-        };
-        let art = match picture {
-            Some(picture) => {
-                let size = picture.size(0);
-                let (w, h) = (size.width.0 as f32, size.height.0 as f32);
-                let scale = (ui.px(88.) / px(w.max(1.))).min(ui.px(66.) / px(h.max(1.))).min(1.0);
-                img(ImageSource::Render(picture)).w(px(w * scale)).h(px(h * scale)).rounded(px(3.)).into_any_element()
-            }
-            None => self.picture(i, entry, ui.px(50.), false, ui).into_any_element(),
-        };
-        let base = div()
-            .id(row)
+        // The text keeps its size, and the picture gets what is left.
+        let lines = if scale < 0.9 { 1 } else { 2 };
+        let high = ui.px(TILE * scale) - ui.px(8.);
+        let below = ui.small() * 1.3 * lines as f32 + ui.px(17.);
+        let room = size(width - ui.px(24.), high - below);
+        let pixels = if scale > 1.2 { thumbs::LARGE } else { thumbs::USUAL };
+        let art = self.art(i, entry, size(room.width, room.height - ui.px(3.)), room.height * 0.72, pixels, ui, cx);
+        let base = self
+            .spot(row, i, entry, active, ui, cx)
             .relative()
             .flex()
             .flex_col()
             .items_center()
             .w(width - ui.px(8.))
-            .h(ui.px(TILE) - ui.px(8.))
+            .h(high)
             .m(px(4.))
-            .p(ui.px(6.))
+            .p(ui.px(5.))
             .gap_1()
-            .rounded(ui.radius)
-            .when(selected, |d| d.bg(if active { ui.selection } else { ui.selection_idle }))
-            .when(!selected, |d| d.hover(|d| d.bg(ui.hover)))
-            .when(self.cursor == Some(row) && !selected && active, |d| {
-                d.border_1().border_color(ui.accent.opacity(0.7)).p(ui.px(5.))
-            })
-            .when(cut || faint, |d| d.opacity(if cut { 0.45 } else { 0.62 }))
-            .text_color(if bright { ui.on_selection } else { ui.text });
+            .rounded(ui.radius);
         let renaming = self.renaming.as_ref().is_some_and(|r| r.name == self.listing.name(i));
         let name = if renaming {
             div().w_full().px_1().flex().child(self.name(i, ui)).into_any_element()
         } else {
-            let name = text::show(self.listing.name(i));
             div()
                 .w_full()
                 .text_center()
                 .text_size(ui.small())
                 .line_height(ui.small() * 1.3)
-                .line_clamp(2)
-                .child(name)
+                .line_clamp(lines)
+                .child(text::show(self.listing.leaf(i)))
                 .into_any_element()
         };
         self.reacting(base, row, i, entry, ui, cx)
-            .child(div().h(ui.px(70.)).flex().flex_none().items_center().justify_center().child(art))
+            .child(div().h(room.height).flex().flex_none().items_center().justify_center().child(art))
             .child(name)
             .children(
                 self.signs(i, mark, false, ui, cx)
                     .map(|signs| div().absolute().top(px(4.)).right(ui.px(6.)).child(signs)),
             )
+            .when(bright, |d| d.text_color(ui.on_selection))
             .into_any_element()
     }
 
     /// Its colour, whether there is a note, and what Git says
-    fn signs(
+    pub(crate) fn signs(
         &self,
         i: usize,
         mark: Option<Mark>,
@@ -490,15 +554,29 @@ impl Folder {
     }
 
     fn grid(&mut self, size: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let scale = yonder(cx).settings.look.tiles.scale();
+        let ui = ui(cx);
+        let columns = (((size.width - px(20.)) / ui.px(116. * scale.powf(0.9))) as usize).max(1);
+        self.tiled(size, columns, ui.px(TILE * scale), window, cx, move |this, row, width, active, ui, cx| {
+            this.tile(row, width, scale, active, ui, cx)
+        })
+    }
+
+    /// Rows of tiles of one size, whatever is on them
+    pub(crate) fn tiled(
+        &mut self,
+        size: Size<Pixels>,
+        columns: usize,
+        high: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        tile: impl Fn(&Self, usize, Pixels, bool, &Rc<Ui>, &mut Context<Self>) -> AnyElement + 'static,
+    ) -> AnyElement {
         let ui = ui(cx);
         let active = self.focus.contains_focused(window, cx);
-        let room = size.width - px(20.);
-        let columns = ((room / ui.px(116.)) as usize).max(1);
-        let width = px((room / columns as f32 / px(1.)).floor());
-        if self.columns != columns {
-            self.columns = columns;
-        }
-        self.rows_in_sight = ((size.height / ui.px(TILE)) as usize).max(1);
+        let width = px(((size.width - px(20.)) / columns as f32 / px(1.)).floor());
+        self.columns = columns;
+        self.rows_in_sight = ((size.height / high) as usize).max(1);
         let rows = {
             let ui = ui.clone();
             uniform_list(
@@ -506,11 +584,8 @@ impl Folder {
                 self.order.len().div_ceil(columns),
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
                     let line = |r: usize, cx: &mut Context<Self>| {
-                        div().flex().h(ui.px(TILE)).px(ui.px(8.)).children(
-                            (0..columns)
-                                .map(|c| this.tile(r * columns + c, width, active, &ui, cx))
-                                .collect::<Vec<_>>(),
-                        )
+                        let tiles = (0..columns).map(|c| tile(this, r * columns + c, width, active, &ui, cx));
+                        div().flex().h(high).px(ui.px(8.)).children(tiles.collect::<Vec<_>>())
                     };
                     range.map(|r| line(r, cx)).collect::<Vec<_>>()
                 }),
@@ -655,9 +730,11 @@ impl Folder {
 
     fn sideways(&mut self, by: isize, extend: bool, cx: &mut Context<Self>) {
         match (self.layout, by) {
-            (Layout::Grid, _) => self.step(by, extend, cx),
-            (Layout::List, -1) => self.go_up(cx),
-            (Layout::List, _) => {
+            (Layout::Grid | Layout::Cards | Layout::Gallery, _) => self.step(by, extend, cx),
+            (Layout::Compact, _) => self.step(by * self.in_column as isize, extend, cx),
+            (Layout::Tree, _) => self.fold_sideways(by, cx),
+            (Layout::List | Layout::Columns, -1) => self.go_up(cx),
+            (Layout::List | Layout::Columns, _) => {
                 if let Some((place, entry)) = self.at_cursor()
                     && entry.is_dir()
                 {
@@ -668,7 +745,7 @@ impl Folder {
     }
 }
 
-const TILE: f32 = 124.;
+pub(crate) const TILE: f32 = 124.;
 
 fn is_cut(folder: &Folder, i: usize, cx: &App) -> bool {
     match &yonder(cx).clip {
@@ -680,7 +757,7 @@ fn is_cut(folder: &Folder, i: usize, cx: &App) -> bool {
     }
 }
 
-fn kind_of(folder: &Folder, i: usize, entry: Entry) -> String {
+pub(crate) fn kind_of(folder: &Folder, i: usize, entry: Entry) -> String {
     let class = folder.listing.class(i);
     let ending = yonder_core::entry::extension(folder.listing.name_bytes(i));
     match class {
@@ -701,8 +778,12 @@ impl Render for Folder {
             Some(nothing) => nothing,
             None => container_query(move |size, window, cx| {
                 this.update(cx, |this, cx| match this.layout {
-                    Layout::List => this.list(size, window, cx),
+                    Layout::List | Layout::Tree => this.list(size, window, cx),
                     Layout::Grid => this.grid(size, window, cx),
+                    Layout::Cards => this.cards(size, window, cx),
+                    Layout::Compact => this.compact(size, window, cx),
+                    Layout::Columns => this.beside(size, window, cx),
+                    Layout::Gallery => this.gallery(size, window, cx),
                 })
             })
             .into_any_element(),
@@ -769,11 +850,9 @@ impl Render for Folder {
                     this.start_renaming(window, cx)
                 }
             }))
-            .on_action(cx.listener(
-                |this, _: &Measure, _, cx| {
-                    if this.is_measuring() { this.stop_measuring() } else { this.measure(true, cx) }
-                },
-            ))
+            .on_action(cx.listener(|this, _: &Measure, _, cx| {
+                if this.is_measuring() { this.stop_measuring() } else { this.measure(Which::Chosen, cx) }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

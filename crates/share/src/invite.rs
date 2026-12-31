@@ -25,6 +25,11 @@ impl Invite {
         self.relay.as_ref().map(|r| &r.0[..])
     }
 
+    /// Whether that is the one that Yonder's author runs for everybody
+    pub fn uses_shared_relay(&self) -> bool {
+        self.relay().and_then(|r| crate::net::relay_address(r).ok()).is_some_and(|r| crate::net::is_for_all(&r))
+    }
+
     pub fn is_over(&self) -> bool {
         self.until <= crate::book::now()
     }
@@ -83,5 +88,21 @@ mod tests {
         assert_eq!(format!("Here it is:\n{a}\n{b} see you").parse(), Ok(invite));
         assert!(text[..text.len() - 1].parse::<Invite>().is_err());
         assert!("hello".parse::<Invite>().is_err());
+    }
+
+    #[test]
+    fn it_says_whose_server_it_uses() {
+        let with = |relay: Option<&str>| Invite {
+            id: iroh::SecretKey::generate().public(),
+            token: [7; 16],
+            until: 2_000_000_000,
+            at: vec![],
+            relay: relay.map(|r| (r.into(), "word".into())),
+        };
+        let shared = crate::net::relay_address(crate::net::FOR_ALL).unwrap().to_string();
+        assert!(with(Some(&shared)).uses_shared_relay());
+        for other in [None, Some("https://relay.example.org"), Some("https://relay.shesha.fyi.example.org")] {
+            assert!(!with(other).uses_shared_relay(), "{other:?}");
+        }
     }
 }

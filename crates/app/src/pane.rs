@@ -11,7 +11,7 @@ use crate::widgets::{Seen, command_tool, field, tip, tip_for, tool};
 use gpui::{prelude::*, *};
 use std::cell::RefCell;
 use std::rc::Rc;
-use yonder_core::config::{Layout, View};
+use yonder_core::config::{self, View};
 use yonder_core::{Location, Source, text};
 
 pub struct Tab {
@@ -88,6 +88,16 @@ impl End {
             }
         };
         canvas(|_, _, _| {}, paint).absolute().top_0().left_0().h_full().w(px(22.))
+    }
+}
+
+/// Keeps a closed tab for those who want it back.
+fn remember(folder: &Entity<Folder>, cx: &mut App) {
+    let view = folder.read(cx).view(String::new(), cx);
+    let closed = &mut cx.global_mut::<Yonder>().closed;
+    closed.push(view);
+    if closed.len() > 30 {
+        closed.remove(0);
     }
 }
 
@@ -169,18 +179,27 @@ impl Pane {
             return cx.emit(PaneEvent::Empty);
         }
         let folder = self.tabs.remove(at).folder;
-        let view = folder.read(cx).view(String::new(), cx);
-        let closed = &mut cx.global_mut::<Yonder>().closed;
-        closed.push(view);
-        if closed.len() > 30 {
-            closed.remove(0);
-        }
+        remember(&folder, cx);
         if self.active > at || self.active == self.tabs.len() {
             self.active -= 1;
         }
         self.focus(window, cx);
         cx.emit(PaneEvent::Moved);
         cx.notify();
+    }
+
+    /// Puts the home folder in the place of the last tab, so that the window stays. False if it was there already.
+    pub fn start_over(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let folder = self.folder().clone();
+        let (home, old) = (Location::local(config::home()), folder.read(cx));
+        if old.heading().is_same_place(&home) && !old.is_filtered() {
+            return false;
+        }
+        let view = View { place: home, filter: String::new(), ..old.view(String::new(), cx) };
+        remember(&folder, cx);
+        self.tabs.clear();
+        self.add(&view, true, window, cx);
+        true
     }
 
     fn tab_row(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -553,9 +572,9 @@ impl Pane {
         let input = folder.filter.clone();
         let focused = input.focus_handle(cx).is_focused(window);
         let filtered = folder.is_filtered();
-        let (list, hidden) = (folder.layout == Layout::List, folder.hidden);
+        let hidden = folder.hidden;
         let (back, forward) = (folder.can_go_back(), folder.can_go_forward());
-        let layout = if list { ("as_grid", Icon::grid) } else { ("as_list", Icon::list) };
+        let layout = folder.layout;
         let room = match width {
             w if w >= 660. => Room::Wide,
             w if w >= 480. => Room::Middle,
@@ -611,8 +630,15 @@ impl Pane {
             .child(self.path(room, ui, cx))
             .child(filter)
             .when(roomy, |d| {
-                d.child(command_tool("toggle_hidden", Icon::eye, hidden, true, ui))
-                    .child(command_tool(layout.0, layout.1, false, true, ui))
+                d.child(command_tool("toggle_hidden", Icon::eye, hidden, true, ui)).child(
+                    tool("layout", crate::views::sign(layout).1, false, ui)
+                        .seen("layout")
+                        .aria_label("How the files are shown")
+                        .tooltip(tip("How the files are shown"))
+                        .on_click(cx.listener(move |_, e: &ClickEvent, window, cx| {
+                            menu::layouts(layout, e.position(), window, cx)
+                        })),
+                )
             })
             .child(tool("more", Icon::more, false, ui).seen("more").aria_label("More").tooltip(tip("More")).on_click(
                 cx.listener(|this, e: &ClickEvent, window, cx| {

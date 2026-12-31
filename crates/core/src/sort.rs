@@ -48,7 +48,7 @@ pub fn sort(listing: &Listing, order: &mut [u32], by: Sort, sizes: &(dyn Fn(u32)
                 return groups;
             }
         }
-        let (na, nb) = (listing.name_bytes(a as usize), listing.name_bytes(b as usize));
+        let (na, nb) = (listing.leaf_bytes(a as usize), listing.leaf_bytes(b as usize));
         let main = match by.key {
             SortKey::Name => Ordering::Equal,
             SortKey::Modified => ea.modified.cmp(&eb.modified),

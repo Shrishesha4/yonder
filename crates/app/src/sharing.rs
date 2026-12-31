@@ -4,7 +4,7 @@
 use crate::icons::{Icon, icon};
 use crate::jobs;
 use crate::shell::Shell;
-use crate::state::{Tone, off, toast, toast_with, yonder};
+use crate::state::{Tone, change_settings, off, toast, toast_with, yonder};
 use crate::style::Ui;
 use crate::widgets::{Look, Seen, button};
 use futures::StreamExt;
@@ -133,7 +133,8 @@ pub fn restart(cx: &mut App) {
         }
         let options = Options {
             book: config::config_dir().join("sharing.json"),
-            relay: wish.relay,
+            // A walk through the window may choose the one for everybody, but must not talk to it.
+            relay: wish.relay.filter(|r| !cfg!(feature = "tour") || r != yonder_share::FOR_ALL),
             certificate: wish.certificate,
             // Tests keep to themselves.
             nearby: !crate::sheet::is_apart(),
@@ -188,6 +189,23 @@ pub fn set_password(word: &str, cx: &mut App) {
         Ok(()) => restart(cx),
         Err(e) => toast(Tone::Bad, crate::folder::plain(&e), None, cx),
     }
+}
+
+/// Uses another relay server from now on. None is no server at all.
+pub fn use_server(server: Option<String>, cx: &mut App) {
+    change_settings(|s| s.sharing.relay = server, cx);
+}
+
+/// Uses a relay server of the person's own, which wants to hear this.
+pub fn use_own_server(address: String, word: &str, cx: &mut App) {
+    if let Some(Err(e)) = sharing(cx).read(cx).share().map(|s| s.set_pass(word)) {
+        return toast(Tone::Bad, crate::folder::plain(&e), None, cx);
+    }
+    if yonder(cx).settings.sharing.relay.as_ref() == Some(&address) {
+        // The same server with another password changes no settings.
+        return restart(cx);
+    }
+    use_server(Some(address), cx);
 }
 
 /// Tells the friends that this computer goes away, before Yonder ends.

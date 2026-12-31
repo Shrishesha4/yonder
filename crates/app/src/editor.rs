@@ -1,6 +1,10 @@
-//! A text or some code to work on. Only the lines in sight are drawn, so large files are as quick as small ones.
+//! A text or some code to work on. Only the lines in sight are drawn, so large files are as quick as small ones. A text
+//! with separators is shown as a table, and stays the same text underneath.
 
+use crate::beside::Beside;
+use crate::cells::Change;
 use crate::commands::Cancel;
+use crate::grid::{Grid, Read};
 use crate::icons::{Icon, icon};
 use crate::input::{Input, InputEvent};
 use crate::jobs::JobEvent;
@@ -15,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 use yonder_core::cache::Shelf;
+use yonder_core::cells::Cells;
 use yonder_core::edit::{self, Buffer, Letters, Place, breaks, columns};
 use yonder_core::fs::Meta;
 use yonder_core::highlight::Painter;
@@ -71,6 +76,7 @@ actions!(
         LastFound,
         Comment,
         Wrap,
+        NextParts,
         Leave,
         ShowCharacterPalette,
     ]
@@ -140,6 +146,7 @@ pub fn keys(cx: &App) -> Vec<KeyBinding> {
         key("f3", Box::new(NextFound), all),
         key("shift-f3", Box::new(LastFound), all),
         key("alt-z", Box::new(Wrap), all),
+        key(&format!("{main}-shift-v"), Box::new(NextParts), all),
         key(&format!("{main}-w"), Box::new(Leave), all),
     ]);
     if mac {
@@ -344,11 +351,18 @@ pub struct Editor {
     pointer: Point<Pixels>,
     search: Option<Search>,
     saving: bool,
+    /// What the text looks like, for those that look like something
+    beside: Option<Entity<Beside>>,
+    parts: Parts,
+    /// Where the text was when the page beside it last went there
+    led: f64,
+    /// The text as rows and cells, while it is shown as a table
+    table: Option<(Entity<Grid>, Cells, Subscription)>,
 }
 
 impl Focusable for Editor {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.table.as_ref().map_or(&self.focus, |(grid, ..)| &grid.read(cx).focus).clone()
     }
 }
 
@@ -381,6 +395,15 @@ pub fn open(place: Location, entry: Entry, line: Option<u32>, window: &mut Windo
             Ok((Ok(buffer), seen, locked)) => {
                 let place = Location { source: by, ..place };
                 let view = cx.new(|cx| Editor::new(place.clone(), buffer, seen, locked, cx));
+                if crate::written::written(&place.path).is_some() {
+                    // Beside each other they need some room.
+                    let wide = window.viewport_size().width > ui(cx).px(1000.);
+                    let parts = if wide { Parts::Both } else { Parts::Text };
+                    view.update(cx, |this, cx| this.show_parts(parts, window, cx));
+                }
+                if is_table(&place.path) {
+                    view.update(cx, |this, cx| this.show_table(cx));
+                }
                 if let Some(line) = line {
                     view.update(cx, |this, cx| this.go_to_line(line as usize, cx));
                 }
@@ -397,6 +420,20 @@ pub fn open(place: Location, entry: Entry, line: Option<u32>, window: &mut Windo
         });
     })
     .detach();
+}
+
+/// What is in sight of a text that looks like something
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Parts {
+    Text,
+    Both,
+    Page,
+}
+
+/// Whether a file's name says that it has cells
+fn is_table(path: &Path) -> bool {
+    let ending = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    ["csv", "tsv", "tab"].contains(&&ending[..])
 }
 
 /// Texts that weren't saved yet are kept here while they are on their way.
@@ -462,7 +499,138 @@ impl Editor {
             pointer: Point::default(),
             search: None,
             saving: false,
+            table: None,
+            beside: None,
+            parts: Parts::Text,
+            led: 0.,
         }
+    }
+
+    // ---- What it looks like
+
+    fn show_parts(&mut self, parts: Parts, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(kind) = crate::written::written(&self.place.path) else { return };
+        self.parts = parts;
+        if parts == Parts::Text {
+            self.beside = None;
+        } else if self.beside.is_none() {
+            let (place, this) = (self.place.clone(), cx.weak_entity());
+            // The text is only put together when it is drawn, not with every letter.
+            let text = move |cx: &App| this.upgrade().map(|t| t.read(cx).buffer.lines().join("\n"));
+            self.beside = Some(cx.new(|cx| Beside::new(kind, place, Rc::new(text), cx)));
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Lets the page beside the text know what was typed.
+    fn tell_beside(&mut self, cx: &mut Context<Self>) {
+        if let Some(beside) = &self.beside {
+            beside.update(cx, |b, cx| b.changed(cx));
+        }
+    }
+
+    /// Takes the page to where the text is.
+    fn lead_beside(&mut self, cx: &mut Context<Self>) {
+        if let Some(beside) = &self.beside {
+            let most = (self.rows.count() as f64 - self.seen_rows()).max(1.);
+            let line = self.rows.line_at(self.top as usize).0;
+            let part = (self.top / most) as f32;
+            beside.clone().update(cx, |b, cx| b.go_to(line, part, cx));
+        }
+    }
+
+    #[cfg(feature = "tour")]
+    pub fn beside(&self) -> Option<&Entity<Beside>> {
+        self.beside.as_ref()
+    }
+
+    // ---- As a table
+
+    fn show_table(&mut self, cx: &mut Context<Self>) {
+        let ending = self.place.path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        let cells = Cells::new(self.buffer.lines(), ending != "csv");
+        let this = cx.weak_entity();
+        let read = move |rows: Range<usize>, cx: &App| {
+            let Some(this) = this.upgrade() else { return Default::default() };
+            let this = this.read(cx);
+            let Some((_, cells, _)) = &this.table else { return Default::default() };
+            let lines = this.buffer.lines();
+            let all = cells.rows();
+            ((all, cells.columns), rows.take_while(|r| *r < all).map(|r| cells.row(lines, r)).collect())
+        };
+        let grid = cx.new(|cx| Grid::new(Read::Live(std::sync::Arc::new(read)), cx));
+        let events = cx.subscribe(&grid, |this, _, change, cx| this.change_table(change, cx));
+        let at = cells.at(self.buffer.lines(), self.cursor);
+        grid.update(cx, |grid, cx| grid.select_cell(at, false, cx));
+        self.table = Some((grid, cells, events));
+        cx.notify();
+    }
+
+    /// Shows a table as its text, and back.
+    fn toggle_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((grid, ..)) = &self.table {
+            grid.clone().update(cx, |grid, cx| grid.finish(window, cx));
+            // What was typed last arrives before the table goes.
+            cx.defer_in(window, |this, window, cx| {
+                let Some((grid, cells, _)) = this.table.take() else { return };
+                if let Some((row, column)) = grid.read(cx).cursor() {
+                    let place = cells.place(this.buffer.lines(), row.min(cells.rows().saturating_sub(1)), column);
+                    this.select(place, true, cx);
+                }
+                window.focus(&this.focus, cx);
+                cx.notify();
+            });
+        } else {
+            self.show_table(cx);
+            window.focus(&self.focus_handle(cx), cx);
+        }
+    }
+
+    fn change_table(&mut self, change: &Change, cx: &mut Context<Self>) {
+        match change {
+            Change::Undo => return self.step(true, cx),
+            Change::Redo => return self.step(false, cx),
+            _ => {}
+        }
+        if !self.may_change(cx) {
+            return;
+        }
+        let Some((_, cells, _)) = &self.table else { return };
+        let lines = self.buffer.lines();
+        let changes = match change {
+            Change::Set(new) => cells.set(lines, new.clone()),
+            Change::AddRows { before, count } => cells.add_rows(lines, *before, *count),
+            Change::RemoveRows(rows) => cells.remove_rows(lines, rows.clone()),
+            Change::AddColumn { before } => cells.add_column(lines, *before),
+            Change::RemoveColumns(columns) => cells.remove_columns(lines, columns.clone()),
+            Change::Sort { column, descending } => cells.sorted(lines, *column, *descending),
+            Change::Undo | Change::Redo => return,
+        };
+        let Some(first) = changes.first().map(|c| c.0.start) else { return };
+        self.buffer.replace_all(changes, first..first);
+        self.changed_widely(cx);
+    }
+
+    /// Looks for the rows and cells again, after something changed from this line on.
+    fn follow_table(&mut self, from: usize, cx: &mut Context<Self>) {
+        if let Some((grid, cells, _)) = &mut self.table {
+            cells.redo(self.buffer.lines(), from);
+            grid.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// Puts the table's cursor where the text's is.
+    fn mark_in_table(&mut self, cx: &mut Context<Self>) {
+        if let Some((grid, cells, _)) = &self.table {
+            let at = cells.at(self.buffer.lines(), self.selected().start);
+            grid.clone().update(cx, |grid, cx| grid.select_cell(at, false, cx));
+        }
+    }
+
+    #[cfg(feature = "tour")]
+    pub fn table(&self) -> Option<&Entity<Grid>> {
+        self.table.as_ref().map(|t| &t.0)
     }
 
     #[cfg(feature = "tour")]
@@ -496,6 +664,7 @@ impl Editor {
         self.goal = None;
         self.reveal = Some(middle);
         self.buffer.pause();
+        self.mark_in_table(cx);
         cx.notify();
     }
 
@@ -527,6 +696,8 @@ impl Editor {
             self.rows.redo(self.buffer.lines(), from);
         }
         self.painter.changed(from);
+        self.follow_table(from, cx);
+        self.tell_beside(cx);
         (self.anchor, self.cursor) = (end, end);
         self.marked = None;
         self.settle(cx);
@@ -545,6 +716,8 @@ impl Editor {
         let from = self.buffer.touched();
         self.rows.redo(self.buffer.lines(), from);
         self.painter.changed(from);
+        self.follow_table(from, cx);
+        self.tell_beside(cx);
         self.marked = None;
         self.settle(cx);
     }
@@ -654,6 +827,7 @@ impl Editor {
             self.anchor = self.buffer.valid(selected.start);
             self.cursor = self.buffer.valid(selected.end);
             self.changed_widely(cx);
+            self.mark_in_table(cx);
         }
     }
 
@@ -848,7 +1022,7 @@ impl Editor {
 
     fn end_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search = None;
-        window.focus(&self.focus, cx);
+        window.focus(&self.focus_handle(cx), cx);
         cx.notify();
     }
 
@@ -1474,6 +1648,11 @@ impl Render for Editor {
         let ui = ui(cx);
         let view = cx.entity();
         let (prepare, focus, base) = (view.clone(), self.focus.clone(), ui.clone());
+        if self.beside.is_some() && self.top as usize != self.led as usize {
+            self.led = self.top;
+            let this = view.clone();
+            window.defer(cx, move |_, cx| this.update(cx, |this, cx| this.lead_beside(cx)));
+        }
         let changed = self.buffer.is_changed();
         let canvas = canvas(
             move |bounds, window, cx| prepare.update(cx, |this, cx| this.prepare(bounds, window, cx)),
@@ -1580,7 +1759,9 @@ impl Render for Editor {
         let selected = self.selected();
         let column = self.buffer.line(self.cursor.line)[..self.cursor.at].chars().count() + 1;
         let mut about = format!("Line {}, column {column}", text::count(self.cursor.line + 1));
-        if !selected.is_empty() {
+        if let Some((grid, ..)) = &self.table {
+            about = grid.read(cx).about();
+        } else if !selected.is_empty() {
             let count = self.buffer.text(selected).chars().count();
             about += &format!("  ({} selected)", text::count(count));
         }
@@ -1596,7 +1777,7 @@ impl Render for Editor {
             ("replace", Icon::replace, "Find and replace", Box::new(Replace)),
         ]
         .map(|(id, which, name, action)| {
-            let focus = self.focus.clone();
+            let focus = self.focus_handle(cx);
             tool(id, which, false, &ui).aria_label(name).tooltip(tip(name)).on_click(move |_, window, cx| {
                 window.focus(&focus, cx);
                 window.dispatch_action(action.boxed_clone(), cx);
@@ -1629,7 +1810,36 @@ impl Render for Editor {
                     .child(detail),
             )
             .children(tools)
-            .child(
+            .children(is_table(&self.place.path).then(|| {
+                let (which, name) = match self.table.is_some() {
+                    true => (Icon::log, "Show it as text"),
+                    false => (Icon::table, "Show it as a table"),
+                };
+                tool("as-text", which, false, &ui)
+                    .seen("as-text")
+                    .aria_label(name)
+                    .tooltip(tip(name))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_table(window, cx)))
+            }))
+            .children(crate::written::written(&self.place.path).map(|_| {
+                let one = |id: &'static str, which: Icon, name: &'static str, parts: Parts| {
+                    tool(id, which, self.parts == parts, &ui)
+                        .seen(id)
+                        .aria_label(name)
+                        .tooltip(tip(name))
+                        .on_click(cx.listener(move |this, _, window, cx| this.show_parts(parts, window, cx)))
+                };
+                div()
+                    .flex()
+                    .flex_none()
+                    .rounded(ui.radius)
+                    .border_1()
+                    .border_color(ui.border)
+                    .child(one("only-text", Icon::log, "Only the text", Parts::Text))
+                    .child(one("both", Icon::columns, "The text and what it looks like", Parts::Both))
+                    .child(one("only-page", Icon::eye, "Only what it looks like", Parts::Page))
+            }))
+            .children(self.table.is_none().then(|| {
                 tool("wrap", Icon::wrap, self.wrap, &ui)
                     .aria_label("Break long lines")
                     .tooltip(tip("Break long lines"))
@@ -1637,8 +1847,8 @@ impl Render for Editor {
                         this.wrap = !this.wrap;
                         this.left = 0.;
                         cx.notify();
-                    })),
-            )
+                    }))
+            }))
             .child(
                 button("save-text", if self.saving { "Saving…" } else { "Save" }, Look::Main, &ui)
                     .when(!changed, |d| d.opacity(0.5))
@@ -1673,6 +1883,14 @@ impl Render for Editor {
                 this.left = 0.;
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &NextParts, window, cx| {
+                let next = match this.parts {
+                    Parts::Text => Parts::Both,
+                    Parts::Both => Parts::Page,
+                    Parts::Page => Parts::Text,
+                };
+                this.show_parts(next, window, cx);
+            }))
             .on_action(|_: &Leave, window, cx| sheet::close(window, cx))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 if let Some(search) = this.search.as_ref().filter(|s| s.replaces) {
@@ -1684,14 +1902,35 @@ impl Render for Editor {
             }))
             .child(head)
             .children(self.search_bar(&ui, cx))
-            .child(area)
+            .map(|d| match &self.table {
+                Some((grid, ..)) => d.child(div().flex_1().min_h_0().child(grid.clone())),
+                None => match self.beside.clone().filter(|_| self.parts != Parts::Text) {
+                    None => d.child(area),
+                    Some(page) if self.parts == Parts::Page => {
+                        d.child(div().track_focus(&self.focus).flex_1().min_h_0().child(page))
+                    }
+                    Some(page) => {
+                        let half = || div().flex().flex_col().flex_1().min_w_0().h_full();
+                        let page = half().border_l_1().border_color(ui.border).child(page);
+                        d.child(div().flex().flex_1().min_h_0().child(half().child(area)).child(page))
+                    }
+                },
+            })
             .child(
                 foot(&ui)
                     .min_h(ui.px(30.))
                     .py_1()
                     .child(small(about))
                     .child(div().flex_1())
-                    .child(small(self.painter.language().unwrap_or("Plain text").to_string()))
+                    .child(small(match &self.table {
+                        Some((_, cells, _)) => match cells.separator {
+                            ',' => "Commas between cells".into(),
+                            ';' => "Semicolons between cells".into(),
+                            '\t' => "Tabs between cells".into(),
+                            other => format!("{other} between cells"),
+                        },
+                        None => self.painter.language().unwrap_or("Plain text").to_string(),
+                    }))
                     .child(small(letters.into()))
                     .when(self.buffer.returns, |d| d.child(small("Windows line ends".into()))),
             )

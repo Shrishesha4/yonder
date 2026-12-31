@@ -2,6 +2,7 @@
 
 use crate::entry::Listing;
 use crate::fs::Fs;
+use crate::index::Index;
 use nucleo::pattern::{CaseMatching, Normalization};
 use nucleo::{Config, Nucleo, Utf32String};
 use std::path::{Path, PathBuf};
@@ -29,8 +30,15 @@ pub struct Finder {
 }
 
 impl Finder {
-    /// Starts reading. `wake` is called from other threads whenever there is something new to show.
-    pub fn start(fs: Arc<dyn Fs>, root: PathBuf, hidden: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+    /// Starts reading, or takes the names from the index if they are in there. `wake` is called from other threads
+    /// whenever there is something new to show.
+    pub fn start(
+        fs: Arc<dyn Fs>,
+        root: PathBuf,
+        hidden: bool,
+        index: Option<Arc<Index>>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get().div_ceil(2));
         let matcher = Nucleo::new(Config::DEFAULT.match_paths(), wake.clone(), Some(threads), 1);
         let injector = matcher.injector();
@@ -45,7 +53,13 @@ impl Finder {
                 }
                 injector.push(Found { path: path.into(), dir }, |f, columns| columns[0] = Utf32String::from(&*f.path));
             };
-            if fs.source() == &crate::place::Source::LOCAL {
+            let local = fs.source() == &crate::place::Source::LOCAL;
+            if let Some(index) = index.filter(|i| local && i.can_find(&root_)) {
+                index.each(&root_, hidden, &mut |path, dir| {
+                    add(path, dir);
+                    !stop_.load(Relaxed)
+                });
+            } else if local {
                 read_local(&root_, hidden, &stop_, &add);
             } else {
                 read_any(&*fs, &root_, hidden, &stop_, &add);
@@ -189,7 +203,7 @@ mod tests {
             std::fs::write(path, "").unwrap();
         }
         std::fs::write(dir.path().join(".gitignore"), "out/\n").unwrap();
-        let start = |hidden| Finder::start(Arc::new(Local), dir.path().into(), hidden, Arc::new(|| {}));
+        let start = |hidden| Finder::start(Arc::new(Local), dir.path().into(), hidden, None, Arc::new(|| {}));
         assert_eq!(all(start(false), "setrs"), ["src/settings.rs"]);
         assert_eq!(all(start(true), "setrs").len(), 2);
 

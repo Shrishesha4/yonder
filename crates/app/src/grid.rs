@@ -1,6 +1,7 @@
 //! A table: a spreadsheet, or text with separators. Only the cells in sight are read and drawn, so its size doesn't
-//! matter.
+//! matter. How one that can be changed takes keys and typing is in `cells`.
 
+use crate::cells::{Live, Typing};
 use crate::state::off;
 use crate::style::{Ui, ui};
 use crate::widgets::Seen;
@@ -36,6 +37,15 @@ enum Rows {
         sheet: Option<Rc<Sheet>>,
         problem: Option<String>,
     },
+    /// A text that is being worked on
+    Live {
+        read: Live,
+        size: (usize, usize),
+        from: usize,
+        rows: Vec<Vec<Cell>>,
+        /// The first ones, which say how wide the columns are
+        first: Vec<Vec<Cell>>,
+    },
 }
 
 /// Start and length of a bar for scrolling, as parts of the whole
@@ -45,17 +55,22 @@ type Bar = (f32, f32);
 pub enum Read {
     Text { text: Text, far: bool },
     Book(Box<Book>),
+    Live(Live),
 }
 
 pub struct Grid {
     rows: Rows,
-    widths: Vec<f32>,
+    pub(crate) widths: Vec<f32>,
     /// Pixels from the left and rows from the top
-    left: f32,
-    top: f64,
-    room: Size<Pixels>,
+    pub(crate) left: f32,
+    pub(crate) top: f64,
+    pub(crate) room: Size<Pixels>,
     /// Two corners: where the selection began, and where it is now
-    selected: Option<[(usize, usize); 2]>,
+    pub(crate) selected: Option<[(usize, usize); 2]>,
+    /// The cursor has to come into sight.
+    pub(crate) reveal: bool,
+    pub(crate) typing: Option<Typing>,
+    pub(crate) focus: FocusHandle,
     pull: Option<Pull>,
     at: Rc<Slot<Bounds<Pixels>>>,
     ticker: Arc<Ticker>,
@@ -101,6 +116,7 @@ impl Grid {
                 let names = book.sheets.iter().map(SharedString::from).collect();
                 Rows::Book { book: Arc::new(Mutex::new(*book)), names, on: 0, sheet: None, problem: None }
             }
+            Read::Live(read) => Rows::Live { read, size: (0, 0), from: 0, rows: Vec::new(), first: Vec::new() },
         };
         let mut this = Self {
             rows,
@@ -109,6 +125,9 @@ impl Grid {
             top: 0.,
             room: Size::default(),
             selected: None,
+            reveal: false,
+            typing: None,
+            focus: cx.focus_handle(),
             pull: None,
             at: Rc::default(),
             ticker,
@@ -145,7 +164,7 @@ impl Grid {
     }
 
     /// How many rows and columns there are
-    fn size(&self) -> (usize, usize) {
+    pub(crate) fn size(&self) -> (usize, usize) {
         match &self.rows {
             Rows::Text { text, blocks, .. } => {
                 let known = text.rows().0;
@@ -153,7 +172,13 @@ impl Grid {
                 (known.max(blocks.get(&0).map_or(0, |b| b.len())), self.widths.len().max(text.columns))
             }
             Rows::Book { sheet, .. } => sheet.as_ref().map_or((0, 0), |s| (s.rows.len(), s.columns)),
+            // One more, to type a new row into
+            Rows::Live { size, .. } => (size.0 + 1, size.1.max(1)),
         }
+    }
+
+    pub(crate) fn live(&self) -> Option<&Live> {
+        if let Rows::Live { read, .. } = &self.rows { Some(read) } else { None }
     }
 
     #[cfg(feature = "tour")]
@@ -168,7 +193,7 @@ impl Grid {
     }
 
     pub fn about(&self) -> String {
-        let (rows, columns) = self.size();
+        let (rows, columns) = if let Rows::Live { size, .. } = self.rows { size } else { self.size() };
         let size = format!("{} × {}", text::count(rows), text::count(columns));
         match &self.rows {
             Rows::Text { text, most, .. } => match text.rows() {
@@ -185,11 +210,30 @@ impl Grid {
         match &self.rows {
             Rows::Text { blocks, .. } => blocks.get(&(at / BLOCK))?.get(at % BLOCK).map(|r| &r[..]),
             Rows::Book { sheet, .. } => sheet.as_ref()?.rows.get(at).map(|r| &r[..]),
+            Rows::Live { from, rows, first, .. } => {
+                at.checked_sub(*from).and_then(|at| rows.get(at)).or(first.get(at)).map(|r| &r[..])
+            }
         }
     }
 
     /// Has the rows read that are looked at.
     fn want(&mut self, seen: Range<usize>, cx: &mut Context<Self>) {
+        if let Rows::Live { read, size, from, rows, first } = &mut self.rows {
+            let cells = |rows: Vec<Vec<String>>| -> Vec<Vec<Cell>> {
+                rows.into_iter().map(|r| r.into_iter().map(Cell::of).collect()).collect()
+            };
+            if first.is_empty() {
+                *first = cells(read(0..200, cx).1);
+            }
+            let (now, seen_rows) = read(seen.clone(), cx);
+            if now.1 != size.1 {
+                // A column came or went, so the widths belong to others now.
+                *first = cells(read(0..200, cx).1);
+                self.widths.clear();
+            }
+            (*size, *from, *rows) = (now, seen.start, cells(seen_rows));
+            return;
+        }
         let Rows::Text { text, blocks, asked, .. } = &mut self.rows else { return };
         let (from, to) = (seen.start / BLOCK, seen.end.div_ceil(BLOCK).max(1));
         // The first one also says how wide the columns are.
@@ -234,11 +278,11 @@ impl Grid {
         }
     }
 
-    fn row_height(ui: &Ui) -> f32 {
+    pub(crate) fn row_height(ui: &Ui) -> f32 {
         f32::from(ui.px(23.))
     }
 
-    fn numbers(&self, ui: &Ui) -> f32 {
+    pub(crate) fn numbers(&self, ui: &Ui) -> f32 {
         let digits = self.size().0.max(1).ilog10() as f32 + 1.;
         f32::from(ui.small()) * 0.62 * digits + 16.
     }
@@ -280,7 +324,7 @@ impl Grid {
         })
     }
 
-    fn range(&self) -> Option<(Range<usize>, Range<usize>)> {
+    pub(crate) fn range(&self) -> Option<(Range<usize>, Range<usize>)> {
         let [a, b] = self.selected?;
         Some((a.0.min(b.0)..a.0.max(b.0) + 1, a.1.min(b.1)..a.1.max(b.1) + 1))
     }
@@ -297,6 +341,7 @@ impl Grid {
                 let all: Vec<Vec<Cell>> = rows.map(|r| cut(self.row(r).unwrap_or(&[]))).collect();
                 cx.write_to_clipboard(ClipboardItem::new_string(copied(&all)));
             }
+            Rows::Live { .. } => {}
             Rows::Text { text, .. } => {
                 let text = text.clone();
                 let work = off(move || text.read(rows.start, rows.len()));
@@ -313,6 +358,10 @@ impl Grid {
 
     fn pressed(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ui = ui(cx);
+        if self.live().is_some() {
+            self.finish(window, cx);
+            window.focus(&self.focus, cx);
+        }
         let bounds = self.at.get();
         let (right, below) = (bounds.right() - e.position.x, bounds.bottom() - e.position.y);
         if let Some(column) = self.edge_at(e.position, &ui) {
@@ -335,6 +384,10 @@ impl Grid {
                 _ => Some([at, at]),
             };
             self.pull = Some(Pull::Select);
+            if e.click_count == 2 && self.live().is_some() {
+                self.pull = None;
+                self.begin(None, window, cx);
+            }
         }
         window.prevent_default();
         cx.stop_propagation();
@@ -405,6 +458,8 @@ impl Grid {
             .collect();
         Drawing {
             named: matches!(self.rows, Rows::Book { .. }),
+            last: if let Rows::Live { size, .. } = self.rows { size.0 } else { usize::MAX },
+            cursor: self.cursor().filter(|_| self.live().is_some()),
             columns,
             rows,
             lefts: self
@@ -431,6 +486,9 @@ impl Grid {
 struct Drawing {
     /// Columns have letters, as in every spreadsheet. The first row of a text is their names.
     named: bool,
+    /// The row at the end that isn't there yet
+    last: usize,
+    cursor: Option<(usize, usize)>,
     columns: usize,
     rows: Vec<(usize, Vec<(usize, Cell)>)>,
     lefts: Vec<f32>,
@@ -499,6 +557,10 @@ impl Drawing {
                         window.paint_quad(fill(place(a, wide), ui.accent.opacity(0.18)));
                     }
                 }
+                if let Some((_, c)) = self.cursor.filter(|(r, c)| r == row && self.seen.contains(c)) {
+                    let at = place(c, self.widths[c]);
+                    window.paint_quad(outline(at, ui.accent, BorderStyle::Solid));
+                }
                 for (n, (c, cell)) in cells.iter().enumerate().filter(|(_, (_, c))| !c.text.is_empty()) {
                     let mut wide = self.widths[*c];
                     if !cell.number && !cell.centred {
@@ -563,7 +625,8 @@ impl Drawing {
             |window| {
                 for (i, (row, _)) in self.rows.iter().enumerate() {
                     let at = Bounds::new(point(b.left(), top_of(i)), size(px(self.numbers), px(self.height)));
-                    write(&(row + 1).to_string(), at, 1., small, window, cx);
+                    let number = if *row == self.last { "+".into() } else { (row + 1).to_string() };
+                    write(&number, at, 1., small, window, cx);
                 }
             },
         );
@@ -604,6 +667,10 @@ impl Render for Grid {
         let seen = (f32::from(self.room.height) / Self::row_height(&ui)) as usize + 2;
         self.want(self.top as usize..self.top as usize + seen, cx);
         self.fit(&ui);
+        if self.reveal && self.room.height > px(0.) {
+            self.bring_into_sight(&ui);
+            self.want(self.top as usize..self.top as usize + seen, cx);
+        }
         let (drawing, at) = (self.picture(&ui), self.at.clone());
         let problem = match &self.rows {
             Rows::Book { problem: Some(problem), .. } => Some(problem.clone()),
@@ -653,7 +720,26 @@ impl Render for Grid {
                 }),
             )
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.pull = None))
-            .when(self.selected.is_some(), |d| {
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    if this.live().is_none() {
+                        return;
+                    }
+                    let at = this.cell_at(e.position, &crate::style::ui(cx));
+                    let inside = this.range().is_some_and(|(r, c)| r.contains(&at.0) && c.contains(&at.1));
+                    if !inside {
+                        this.finish(window, cx);
+                        this.selected = Some([at, at]);
+                    }
+                    window.focus(&this.focus, cx);
+                    cx.stop_propagation();
+                    this.menu(e.position, window, cx);
+                    cx.notify();
+                }),
+            )
+            .children(self.field(&ui))
+            .when(self.selected.is_some() && self.live().is_none(), |d| {
                 d.child(
                     div().absolute().bottom_3().right_4().child(
                         crate::widgets::button("copy-cells", "Copy the cells", crate::widgets::Look::Plain, &ui)
@@ -669,6 +755,7 @@ impl Render for Grid {
             .children(problem.map(|p| {
                 div().absolute().size_full().flex().items_center().justify_center().text_color(ui.muted).child(p)
             }));
+        let table = self.listening(table, cx);
         div().flex().flex_col().size_full().child(table).children(tabs.map(|(names, on)| {
             div()
                 .id("sheets")

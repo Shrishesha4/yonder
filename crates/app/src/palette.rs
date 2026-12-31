@@ -87,7 +87,8 @@ impl Palette {
                 yonder(cx).hub.fs(&Source::LOCAL, Lane::Browse).ok().filter(|_| base.source == Source::LOCAL)
             });
             let wake = Arc::new(move || _ = tx.clone().try_send(()));
-            fs.map(|fs| Finder::start(fs, base.path.clone(), hidden, wake))
+            let index = yonder(cx).index.clone();
+            fs.map(|fs| Finder::start(fs, base.path.clone(), hidden, index, wake))
         });
         let waking = cx.spawn(async move |this, cx| {
             while wakes.next().await.is_some() {

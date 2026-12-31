@@ -1,13 +1,21 @@
 //! Word documents and slides, drawn on paper: white, whatever the theme is, because their colours are made for that.
+//! Markdown and the like have no colours of their own, so they are drawn in those of the theme.
 
+use crate::shell::Shell;
 use crate::shots::Shots;
 use crate::style::{Ui, ui};
 use crate::widgets::Seen;
 use crate::zoom;
 use gpui::{prelude::*, *};
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::rc::Rc;
+use yonder_core::Location;
+use yonder_core::highlight::Line;
+use yonder_core::place::{clean, percent_decode};
 use yonder_media::office::{Align, Block, Document, Fill, Outline, Paragraph, Rgb, Run, Shape, Slides, Step, Table};
+use yonder_media::page::MONO;
 
 /// The fonts that this computer has, by their names in small letters
 struct Fonts(HashSet<String>);
@@ -57,126 +65,293 @@ fn raised(text: &str) -> String {
     text.chars().map(small).collect()
 }
 
-/// `scale` is how many pixels a point has.
-fn paragraph(p: &Paragraph, usual: Hsla, scale: f32, ui: &Ui, cx: &mut App) -> Div {
-    // A paragraph has one size here. The one that most of its letters have.
-    let size = |r: &Run| r.size;
-    let most = p.runs.iter().max_by_key(|r| (r.text.chars().count(), r.size as i32)).map_or(11., size);
-    let mut text = String::new();
-    let mut runs = Vec::new();
-    for run in &p.runs {
-        let letters = if run.raised > 0 { raised(&run.text) } else { run.text.replace('\t', "    ") };
-        let color = run.colour.map_or(usual, paint);
-        let color = if run.link.is_some() && run.colour.is_none() { rgb(0x0b57d0).into() } else { color };
-        let mut font = gpui::font(font(run.font.as_deref(), ui, cx));
-        font.weight = if run.bold { FontWeight::BOLD } else { FontWeight::NORMAL };
-        font.style = if run.italic { FontStyle::Italic } else { FontStyle::Normal };
-        text.push_str(&letters);
-        runs.push(TextRun {
-            len: letters.len(),
-            font,
-            color,
-            background_color: run.back.map(paint),
-            underline: (run.underlined || run.link.is_some()).then_some(UnderlineStyle {
-                color: Some(color),
-                thickness: px(1.),
-                wavy: false,
-            }),
-            strikethrough: run.struck.then_some(StrikethroughStyle { color: Some(color), thickness: px(1.) }),
-        });
+/// What a page is drawn with
+struct Pen<'a> {
+    /// How many pixels a point has
+    scale: f32,
+    inks: &'a Inks,
+    shots: &'a Entity<Shots>,
+    ui: &'a Ui,
+    /// The page that hears of links that are clicked, and the number of the block that is drawn
+    links: Option<(WeakEntity<Paper>, usize)>,
+    /// Texts with links need names of their own.
+    count: Cell<usize>,
+}
+
+#[derive(Clone)]
+struct Inks {
+    text: Hsla,
+    link: Hsla,
+    line: Hsla,
+    /// Behind code, and where a picture will be
+    dim: Hsla,
+    code: Hsla,
+}
+
+impl Inks {
+    fn paper() -> Self {
+        let ink = |n: u32| -> Hsla { rgb(n).into() };
+        Self { text: ink(0x1b1d21), link: ink(0x0b57d0), line: ink(0xb9bec6), dim: ink(0xeceef1), code: ink(0x1b1d21) }
     }
-    runs.retain(|r| r.len > 0);
-    let first = p.runs.first();
-    let mark = p.mark.as_ref().map(|m| {
-        let color = first.and_then(|r| r.colour).map_or(usual, paint);
-        let room = (most * 1.6).max(m.chars().count() as f32 * most * 0.62 + 4.);
-        // Marks hang in front of the text, if there is room for them.
-        div().flex_none().w(px(room * scale)).ml(px(-(room.min(p.indent)) * scale)).text_color(color).child(m.clone())
-    });
-    let words = div().flex_1().min_w_0().map(|d| match p.align {
-        Align::Left => d,
-        Align::Centre => d.text_center(),
-        Align::Right => d.text_right(),
-    });
-    let words = if text.is_empty() { words.child(" ") } else { words.child(StyledText::new(text).with_runs(runs)) };
-    div()
-        .flex()
-        .w_full()
-        .pl(px(p.indent.clamp(0., 300.) * scale))
-        .pt(px(p.before.clamp(0., 80.) * scale))
-        .pb(px(p.after.clamp(0., 80.) * scale))
-        .text_size(px(most * scale))
-        .line_height(px(most * scale * 1.22 * p.lines.max(0.7)))
-        .children(mark)
-        .child(words)
+
+    /// Those of the theme
+    fn screen(ui: &Ui) -> Self {
+        let code = crate::style::hue(ui.theme.code_text);
+        Self { text: ui.text, link: ui.accent, line: ui.border, dim: ui.muted.opacity(0.13), code }
+    }
 }
 
-fn table(t: &Table, scale: f32, shots: &Entity<Shots>, width: f32, ui: &Ui, cx: &mut App) -> Div {
-    let line: Hsla = rgb(0xb9bec6).into();
-    let rows = t.rows.iter().map(|row| {
-        let mut at = 0;
-        let cells: Vec<Div> = row
-            .iter()
-            .map(|cell| {
-                let part: f32 = t.columns.iter().skip(at).take(cell.span).sum();
-                at += cell.span;
-                let inner = width * part - 11.;
-                let blocks: Vec<AnyElement> = match cell.joined {
-                    true => Vec::new(),
-                    false => cell.blocks.iter().map(|b| block(b, scale, inner, shots, ui, cx)).collect(),
-                };
-                div()
-                    .flex_none()
-                    .w(relative(part))
-                    .px(px(5. * scale))
-                    .py(px(3. * scale))
-                    .border_r_1()
-                    .border_color(line)
-                    .when(!cell.joined, |d| d.border_t_1())
-                    .when_some(cell.back, |d, back| d.bg(paint(back)))
-                    .children(blocks)
-            })
-            .collect();
-        div().flex().w_full().children(cells)
-    });
-    div().w_full().border_l_1().border_b_1().border_color(line).children(rows.collect::<Vec<_>>())
-}
+impl Pen<'_> {
+    fn px(&self, points: f32) -> Pixels {
+        px(points * self.scale)
+    }
 
-/// `width` is how much room there is, in points.
-fn block(b: &Block, scale: f32, width: f32, shots: &Entity<Shots>, ui: &Ui, cx: &mut App) -> AnyElement {
-    match b {
-        Block::Text(p) => paragraph(p, rgb(0x1b1d21).into(), scale, ui, cx).into_any_element(),
-        Block::Table(t) => div().py(px(4. * scale)).child(table(t, scale, shots, width, ui, cx)).into_any_element(),
-        Block::Picture(p) => {
-            let shot = shots.update(cx, |s, cx| s.get(&p.name, cx));
-            let natural = shot.as_ref().map_or((200., 120.), |s| {
-                let size = s.size(0);
-                (i32::from(size.width) as f32 * 0.75, i32::from(size.height) as f32 * 0.75)
-            });
-            let (w, h) = if p.w > 1. && p.h > 1. { (p.w, p.h) } else { natural };
-            let part = (width / w).min(1.);
-            let room = div().my(px(4. * scale)).w(px(w * part * scale)).h(px(h * part * scale));
-            match shot {
-                Some(shot) => room
-                    .child(img(ImageSource::Render(shot)).size_full().object_fit(ObjectFit::Fill))
-                    .into_any_element(),
-                None => room.bg(rgb(0xeceef1)).into_any_element(),
+    fn paragraph(&self, p: &Paragraph, usual: Hsla, cx: &mut App) -> Div {
+        // A paragraph has one size here. The one that most of its letters have.
+        let size = |r: &Run| r.size;
+        let most = p.runs.iter().max_by_key(|r| (r.text.chars().count(), r.size as i32)).map_or(11., size);
+        let mut text = String::new();
+        let (mut runs, mut links) = (Vec::new(), Vec::new());
+        for run in &p.runs {
+            let letters = if run.raised > 0 { raised(&run.text) } else { run.text.replace('\t', "    ") };
+            let color = run.colour.map_or(usual, paint);
+            let color = if run.link.is_some() && run.colour.is_none() { self.inks.link } else { color };
+            let mut font = gpui::font(font(run.font.as_deref(), self.ui, cx));
+            if run.font.is_none() && self.links.is_some() {
+                font.family = self.ui.font.clone();
             }
+            font.weight = if run.bold { FontWeight::BOLD } else { FontWeight::NORMAL };
+            font.style = if run.italic { FontStyle::Italic } else { FontStyle::Normal };
+            let code = run.font.as_deref() == Some(MONO);
+            if let Some(link) = &run.link {
+                links.push((text.len()..text.len() + letters.len(), SharedString::from(link.clone())));
+            }
+            text.push_str(&letters);
+            runs.push(TextRun {
+                len: letters.len(),
+                font,
+                color,
+                background_color: run.back.map(paint).or(code.then_some(self.inks.dim)),
+                underline: (run.underlined || run.link.is_some()).then_some(UnderlineStyle {
+                    color: Some(color.opacity(if run.underlined { 1. } else { 0.5 })),
+                    thickness: px(1.),
+                    wavy: false,
+                }),
+                strikethrough: run.struck.then_some(StrikethroughStyle { color: Some(color), thickness: px(1.) }),
+            });
         }
-        Block::Page => div()
+        runs.retain(|r| r.len > 0);
+        let first = p.runs.first();
+        let mark = p.mark.as_ref().map(|m| {
+            let color = first.and_then(|r| r.colour).map_or(usual, paint);
+            let room = (most * 1.6).max(m.chars().count() as f32 * most * 0.62 + 4.);
+            // Marks hang in front of the text, if there is room for them.
+            let back = self.px(-(room.min(p.indent)));
+            div().flex_none().w(self.px(room)).ml(back).text_color(color).child(m.clone())
+        });
+        let words = div().flex_1().min_w_0().map(|d| match p.align {
+            Align::Left => d,
+            Align::Centre => d.text_center(),
+            Align::Right => d.text_right(),
+        });
+        let words = if text.is_empty() { words.child(" ") } else { words.child(self.words(text, runs, links)) };
+        div()
+            .flex()
             .w_full()
-            .my(px(18. * scale))
-            .border_t_1()
-            .border_dashed()
-            .border_color(rgb(0xc3c8d0))
-            .into_any_element(),
+            .pl(self.px(p.indent.clamp(0., 300.)))
+            .pt(self.px(p.before.clamp(0., 80.)))
+            .pb(self.px(p.after.clamp(0., 80.)))
+            .text_size(self.px(most))
+            .line_height(self.px(most * 1.22 * p.lines.max(0.7)))
+            .children(mark)
+            .child(words)
     }
+
+    /// Text in which links can be clicked
+    fn words(&self, text: String, runs: Vec<TextRun>, links: Vec<(Range<usize>, SharedString)>) -> AnyElement {
+        let text = StyledText::new(text).with_runs(runs);
+        let Some((page, block)) = self.links.clone().filter(|_| !links.is_empty()) else {
+            return text.into_any_element();
+        };
+        self.count.set(self.count.get() + 1);
+        let id = ElementId::NamedInteger("words".into(), (block * 10_000 + self.count.get()) as u64);
+        let (places, to): (Vec<_>, Vec<_>) = links.into_iter().unzip();
+        let (under, names) = (places.clone(), to.clone());
+        InteractiveText::new(id, text)
+            .on_click(places, move |at, window, cx| {
+                let link = to[at].clone();
+                let _ = page.update(cx, |page, cx| page.follow(&link, window, cx));
+            })
+            // It says where the link leads before anyone clicks it.
+            .tooltip(move |at, window, cx| {
+                let link = under.iter().position(|r| r.contains(&at))?;
+                Some(crate::widgets::tip(names[link].clone())(window, cx))
+            })
+            .into_any_element()
+    }
+
+    fn table(&self, t: &Table, width: f32, cx: &mut App) -> Div {
+        let line = self.inks.line;
+        let rows = t.rows.iter().map(|row| {
+            let mut at = 0;
+            let cells: Vec<Div> = row
+                .iter()
+                .map(|cell| {
+                    let part: f32 = t.columns.iter().skip(at).take(cell.span).sum();
+                    at += cell.span;
+                    let inner = width * part - 11.;
+                    let blocks: Vec<AnyElement> = match cell.joined {
+                        true => Vec::new(),
+                        false => cell.blocks.iter().map(|b| self.block(b, inner, cx)).collect(),
+                    };
+                    div()
+                        .flex_none()
+                        .w(relative(part))
+                        .px(self.px(5.))
+                        .py(self.px(3.))
+                        .border_r_1()
+                        .border_color(line)
+                        .when(!cell.joined, |d| d.border_t_1())
+                        .when_some(cell.back, |d, back| d.bg(paint(back)))
+                        .children(blocks)
+                })
+                .collect();
+            div().flex().w_full().children(cells)
+        });
+        div().w_full().border_l_1().border_b_1().border_color(line).children(rows.collect::<Vec<_>>())
+    }
+
+    fn code(&self, lines: &[Line], first: bool, last: bool) -> AnyElement {
+        let mut look = TextStyle { color: self.inks.code, ..Default::default() };
+        look.font_family = self.ui.mono.clone();
+        let lines = lines.iter().map(|l| {
+            let words = if l.text.is_empty() { SharedString::from(" ") } else { l.text.clone().into() };
+            StyledText::new(words).with_default_highlights(&look, crate::look::colours(l))
+        });
+        self.count.set(self.count.get() + 1);
+        let block = self.links.as_ref().map_or(0, |l| l.1);
+        let round = px(5.);
+        div()
+            .id(ElementId::NamedInteger("code".into(), (block * 10_000 + self.count.get()) as u64))
+            .w_full()
+            .overflow_x_scroll()
+            .whitespace_nowrap()
+            .px(self.px(9.))
+            .when(first, |d| d.mt(self.px(2.)).pt(self.px(6.)).rounded_t(round))
+            .when(last, |d| d.mb(self.px(8.)).pb(self.px(6.)).rounded_b(round))
+            .bg(self.inks.dim)
+            .font_family(self.ui.mono.clone())
+            .text_color(self.inks.code)
+            .text_size(self.px(9.6))
+            .line_height(self.px(14.))
+            .children(lines)
+            .into_any_element()
+    }
+
+    /// `width` is how much room there is, in points.
+    fn block(&self, b: &Block, width: f32, cx: &mut App) -> AnyElement {
+        match b {
+            Block::Text(p) => self.paragraph(p, self.inks.text, cx).into_any_element(),
+            Block::Table(t) => div().py(self.px(4.)).child(self.table(t, width, cx)).into_any_element(),
+            Block::Code(lines) => self.code(lines, true, true),
+            Block::Part { indent, line, blocks } => {
+                let inner = width - indent - if line.is_some() { 12. } else { 0. };
+                let blocks: Vec<AnyElement> = blocks.iter().map(|b| self.block(b, inner, cx)).collect();
+                let inside = div().flex_1().min_w_0().children(blocks);
+                div()
+                    .flex()
+                    .w_full()
+                    .pl(self.px(*indent))
+                    .when_some(*line, |d, line| {
+                        d.pb(self.px(8.))
+                            .child(div().flex_none().w(self.px(2.5)).mr(self.px(9.5)).rounded_full().bg(paint(line)))
+                    })
+                    .child(inside)
+                    .into_any_element()
+            }
+            Block::Rule => div()
+                .w_full()
+                .mt(self.px(8.))
+                .mb(self.px(14.))
+                .border_t_1()
+                .border_color(self.inks.line)
+                .into_any_element(),
+            Block::Picture(p) => {
+                let shot = self.shots.update(cx, |s, cx| s.get(&p.name, cx));
+                let natural = shot.as_ref().map_or((200., 120.), |s| (s.size.0 * 0.75, s.size.1 * 0.75));
+                let (w, h) = match (p.w > 1., p.h > 1.) {
+                    (true, true) => (p.w, p.h),
+                    (true, false) => (p.w, p.w * natural.1 / natural.0.max(1.)),
+                    (false, true) => (p.h * natural.0 / natural.1.max(1.), p.h),
+                    _ => natural,
+                };
+                let part = (width / w).min(1.);
+                let room = div().my(self.px(4.)).w(self.px(w * part)).h(self.px(h * part));
+                match shot {
+                    Some(shot) => room
+                        .child(img(ImageSource::Render(shot.picture)).size_full().object_fit(ObjectFit::Fill))
+                        .into_any_element(),
+                    None => room.bg(self.inks.dim).into_any_element(),
+                }
+            }
+            Block::Page => div()
+                .w_full()
+                .my(self.px(18.))
+                .border_t_1()
+                .border_dashed()
+                .border_color(self.inks.line)
+                .into_any_element(),
+        }
+    }
+}
+
+/// Only what is in sight is drawn, block by block. Very long ones are cut, so that they aren't drawn as a whole.
+struct Piece {
+    block: Block,
+    first: bool,
+    last: bool,
+}
+
+const LINES: usize = 60;
+const ROWS: usize = 30;
+
+/// The pieces, and which one each block starts with
+fn pieces(blocks: Vec<Block>) -> (Vec<Piece>, Vec<usize>) {
+    let (mut out, mut starts) = (Vec::new(), Vec::new());
+    for block in blocks {
+        starts.push(out.len());
+        match block {
+            Block::Code(lines) if lines.len() > LINES => {
+                let parts = lines.len().div_ceil(LINES);
+                for (n, part) in lines.chunks(LINES).enumerate() {
+                    out.push(Piece { block: Block::Code(part.to_vec()), first: n == 0, last: n + 1 == parts });
+                }
+            }
+            Block::Table(Table { columns, mut rows }) if rows.len() > ROWS => {
+                let mut first = true;
+                while !rows.is_empty() {
+                    let rest = rows.split_off(rows.len().min(ROWS));
+                    let block = Block::Table(Table { columns: columns.clone(), rows });
+                    out.push(Piece { block, first, last: rest.is_empty() });
+                    (rows, first) = (rest, false);
+                }
+            }
+            block => out.push(Piece { block, first: true, last: true }),
+        }
+    }
+    (out, starts)
 }
 
 // ── Word documents ──────────────────────────────────────────────────────────────────────────────────────────────────
 
 pub struct Paper {
-    blocks: Rc<Vec<Block>>,
+    pieces: Rc<Vec<Piece>>,
+    /// Which piece a link inside of the page leads to
+    anchors: HashMap<String, usize>,
+    /// The same for the lines that it was made of
+    lines: Vec<(usize, usize)>,
+    /// Pages of text are drawn in the theme's colours and not on white paper. What they lead to lies beside this file.
+    page: Option<Option<Location>>,
     text: SharedString,
     shots: Entity<Shots>,
     list: ListState,
@@ -186,16 +361,108 @@ pub struct Paper {
 
 impl Paper {
     pub fn new(document: Document, cx: &mut Context<Self>) -> Self {
-        let text = document.text().into();
-        let shots = cx.new(|cx| Shots::new(document.pictures, cx));
-        let list = ListState::new(document.blocks.len(), ListAlignment::Top, px(800.));
+        let shots = cx.new(|cx| Shots::new(document.pictures.clone(), cx));
+        let list = ListState::new(0, ListAlignment::Top, px(800.));
         cx.observe(&shots, |this: &mut Self, _, cx| {
             // A picture without a size of its own changes how high its place is.
             this.list.remeasure();
             cx.notify();
         })
         .detach();
-        Self { blocks: Rc::new(document.blocks), text, shots, list, zoom: 1., room: Size::default() }
+        let mut this = Self {
+            pieces: Rc::default(),
+            anchors: HashMap::new(),
+            lines: Vec::new(),
+            page: None,
+            text: SharedString::default(),
+            shots,
+            list,
+            zoom: 1.,
+            room: Size::default(),
+        };
+        this.replace(document, cx);
+        this
+    }
+
+    /// Markdown and the like. `beside` is the file, if its links to other files can be followed.
+    pub fn page(document: Document, beside: Option<Location>, cx: &mut Context<Self>) -> Self {
+        Self { page: Some(beside), ..Self::new(document, cx) }
+    }
+
+    pub fn is_page(&self) -> bool {
+        self.page.is_some()
+    }
+
+    /// Shows a newer text at the same place.
+    pub fn replace(&mut self, document: Document, cx: &mut Context<Self>) {
+        self.text = document.text().into();
+        self.shots.update(cx, |shots, cx| shots.replace(document.pictures, cx));
+        let (pieces, starts) = pieces(document.blocks);
+        let place = |(name, at): (String, usize)| (name, starts.get(at).copied().unwrap_or(pieces.len()));
+        self.anchors = document.anchors.into_iter().map(place).collect();
+        self.lines =
+            document.lines.iter().map(|(l, at)| (*l, starts.get(*at).copied().unwrap_or(pieces.len()))).collect();
+        let at = self.list.logical_scroll_top();
+        self.list.reset(pieces.len());
+        if at.item_ix < pieces.len() {
+            self.list.scroll_to(at);
+        }
+        self.pieces = Rc::new(pieces);
+        cx.notify();
+    }
+
+    /// Goes to what was made of a line, or as far down as that line is if nobody knows.
+    pub fn show_line(&mut self, line: usize, part: f32, cx: &mut Context<Self>) {
+        if part >= 1. && line > 0 {
+            self.list.scroll_to_end();
+            return cx.notify();
+        }
+        let at = match self.lines.partition_point(|(l, _)| *l <= line).checked_sub(1) {
+            _ if self.lines.is_empty() => (part * self.pieces.len() as f32) as usize,
+            Some(at) => self.lines[at].1,
+            None => 0,
+        };
+        self.list.scroll_to(ListOffset { item_ix: at, offset_in_item: px(0.) });
+        cx.notify();
+    }
+
+    /// Goes where a link leads: to a heading, a file beside this one, or the web.
+    pub fn follow(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let say = |text: &str, cx: &mut Context<Self>| {
+            crate::state::toast(crate::state::Tone::Plain, text.to_string(), None, cx);
+        };
+        let link = link.trim();
+        if let Some(name) = link.strip_prefix('#') {
+            let name = percent_decode(name);
+            let at = self.anchors.get(&name).or(self.anchors.get(&name.to_lowercase())).copied();
+            if let Some(at) = at.or((name.is_empty() || name == "top").then_some(0)) {
+                self.list.scroll_to(ListOffset { item_ix: at, offset_in_item: px(0.) });
+                cx.notify();
+            }
+            return;
+        }
+        let scheme = link.split_once(':').map(|(s, _)| s.to_lowercase()).filter(|s| s.len() > 1 && !s.contains('/'));
+        match (scheme.as_deref(), &self.page) {
+            (Some("http" | "https" | "mailto"), _) => cx.open_url(link),
+            (Some(_), _) => say("Yonder only opens links to the web", cx),
+            (None, Some(Some(place))) if !link.starts_with("//") => {
+                let path = percent_decode(link.split(['#', '?']).next().unwrap_or_default());
+                if let Some(parent) = place.parent() {
+                    Shell::go_to_file(Location::new(parent.source, clean(&parent.path.join(path))), window, cx);
+                }
+            }
+            _ => say("Close this first to follow a link to another file", cx),
+        }
+    }
+
+    #[cfg(feature = "tour")]
+    pub fn words(&self) -> &str {
+        &self.text
+    }
+
+    #[cfg(feature = "tour")]
+    pub fn top(&self) -> usize {
+        self.list.logical_scroll_top().item_ix
     }
 
     pub fn about(&self) -> String {
@@ -221,18 +488,29 @@ impl Render for Paper {
         // Narrow places have narrow margins.
         let room = f32::from(self.room.width).max(120.);
         let margin = (room * 0.09).min(MARGIN * 1.33 * self.zoom);
-        let paper = (room - 24.).min((TEXT * 1.33 + 2. * MARGIN * 1.33) * self.zoom.max(1.));
+        let page = self.page.is_some();
+        let edge = if page { 0. } else { 24. };
+        let paper = (room - edge).min((TEXT * 1.33 + 2. * MARGIN * 1.33) * self.zoom.max(1.));
         // A point is a third larger than a pixel, and a bit less where there is little room.
         let scale = (1.33 * (paper / (TEXT * 1.33)).clamp(0.72, 1.)) * self.zoom;
         let width = (paper - 2. * margin) / scale;
-        let (blocks, shots, base, last) = (self.blocks.clone(), self.shots.clone(), ui.clone(), self.blocks.len());
+        let (pieces, shots, base, last) = (self.pieces.clone(), self.shots.clone(), ui.clone(), self.pieces.len());
+        let inks = if page { Inks::screen(&ui) } else { Inks::paper() };
+        let this = cx.weak_entity();
         let list = list(self.list.clone(), move |at, _, cx| {
-            let made = block(&blocks[at], scale, width, &shots, &base, cx);
+            let links = page.then(|| (this.clone(), at));
+            let pen = Pen { scale, inks: &inks, shots: &shots, ui: &base, links, count: Cell::new(0) };
+            let piece = &pieces[at];
+            let made = match &piece.block {
+                Block::Code(lines) => pen.code(lines, piece.first, piece.last),
+                Block::Table(t) if !(piece.first && piece.last) => pen.table(t, width, cx).into_any_element(),
+                block => pen.block(block, width, cx),
+            };
             let page = div()
                 .w(px(paper))
                 .px(px(margin))
-                .bg(white())
-                .when(at == 0, |d| d.mt(px(12.)).pt(px(margin)))
+                .when(!page, |d| d.bg(white()))
+                .when(at == 0, |d| if page { d.pt(px(margin * 0.45)) } else { d.mt(px(12.)).pt(px(margin)) })
                 .when(at + 1 == last, |d| d.mb(px(12.)).pb(px(margin)))
                 .child(made);
             div().w_full().flex().justify_center().child(page).into_any_element()
@@ -247,8 +525,8 @@ impl Render for Paper {
         div()
             .relative()
             .size_full()
-            .bg(ui.muted.opacity(0.1))
-            .seen("paper")
+            .when(!page, |d| d.bg(ui.muted.opacity(0.1)))
+            .seen(if page { "page" } else { "paper" })
             .child(zoom::measure(&view, self.room, |this, size, _| {
                 this.room = size;
                 this.list.remeasure();
@@ -353,7 +631,8 @@ fn drawing(steps: Vec<Step>, shape: &Shape, scale: f32) -> impl IntoElement + us
     canvas(|_, _, _| {}, draw).absolute().size_full()
 }
 
-fn shape(s: &Shape, scale: f32, shots: &Entity<Shots>, ui: &Ui, cx: &mut App) -> Div {
+fn shape(s: &Shape, pen: &Pen, cx: &mut App) -> Div {
+    let (scale, shots) = (pen.scale, pen.shots);
     // A quarter turn swaps the sides. Other turns are only drawn for outlines.
     let quarter =
         (s.turn.rem_euclid(180.) - 90.).abs() < 45. && !matches!(s.outline, Outline::Steps(_) | Outline::Oval);
@@ -372,7 +651,7 @@ fn shape(s: &Shape, scale: f32, shots: &Entity<Shots>, ui: &Ui, cx: &mut App) ->
         let [l, t, r, b] = s.crop.unwrap_or([0., 0., 1., 1.]);
         let (pw, ph) = ((r - l).max(0.01), (b - t).max(0.01));
         let inside = shot.map(|shot| {
-            img(ImageSource::Render(shot))
+            img(ImageSource::Render(shot.picture))
                 .absolute()
                 .left(relative(-l / pw))
                 .top(relative(-t / ph))
@@ -393,12 +672,12 @@ fn shape(s: &Shape, scale: f32, shots: &Entity<Shots>, ui: &Ui, cx: &mut App) ->
         }
     }
     if let Some(t) = &s.table {
-        return out.child(table(t, scale, shots, w, ui, cx));
+        return out.child(pen.table(t, w, cx));
     }
     if s.text.is_empty() {
         return out;
     }
-    let lines: Vec<Div> = s.text.iter().map(|p| paragraph(p, black(), scale, ui, cx)).collect();
+    let lines: Vec<Div> = s.text.iter().map(|p| pen.paragraph(p, black(), cx)).collect();
     let [l, t, r, b] = s.inset.map(|i| px(i * scale));
     out.child(
         div()
@@ -428,13 +707,15 @@ impl Render for Deck {
         let (slides, shots, base) = (self.slides.clone(), self.shots.clone(), ui.clone());
         let notes = self.notes;
         let under = f32::from(ui.px(if notes { 58. } else { 14. }));
+        let inks = Inks::paper();
         let list = uniform_list("slides", slides.slides.len(), move |range, _, cx| {
+            let pen = Pen { scale, inks: &inks, shots: &shots, ui: &base, links: None, count: Cell::new(0) };
             range
                 .map(|n| {
                     let slide = &slides.slides[n];
                     let whole = Shape { w, h, fill: slide.back.clone(), ..Default::default() };
-                    let back = shape(&whole, scale, &shots, &base, cx);
-                    let shapes: Vec<Div> = slide.shapes.iter().map(|s| shape(s, scale, &shots, &base, cx)).collect();
+                    let back = shape(&whole, &pen, cx);
+                    let shapes: Vec<Div> = slide.shapes.iter().map(|s| shape(s, &pen, cx)).collect();
                     let page = div()
                         .relative()
                         .flex_none()

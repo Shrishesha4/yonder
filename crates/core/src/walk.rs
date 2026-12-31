@@ -106,8 +106,10 @@ pub fn measure(fs: &dyn Fs, root: &Path, stop: &AtomicBool, sum: &Counting) -> S
         false => &["/System/Volumes", "/Volumes", "/dev"],
     };
     let enter = |dir: &Path, listing: &Listing, i: usize| {
-        dir.parent().is_some_and(|p| p.parent().is_some())
-            || !skip.iter().any(|s| crate::place::join(fs.source(), dir, listing.name(i)) == Path::new(s))
+        // One that is only in the cloud would be fetched.
+        listing.entries[i].flags & crate::entry::CLOUD == 0
+            && (dir.parent().is_some_and(|p| p.parent().is_some())
+                || !skip.iter().any(|s| crate::place::join(fs.source(), dir, listing.name(i)) == Path::new(s)))
     };
     let visit = |_: &Path, listing: &Listing| {
         let (mut bytes, mut files, mut dirs) = (0, 0, 0);

@@ -4,12 +4,13 @@ use crate::commands::{COMMANDS, Cancel, is_shortcut};
 use crate::dialogs::Dialog;
 use crate::folder::plain;
 use crate::icons::{Icon, icon};
+use crate::indexing;
 use crate::input::{Input, InputEvent};
 use crate::shell::{Shell, moves_window};
 use crate::state::{self, Tone, Yonder, change_settings, off, toast, yonder};
 use crate::style::{self, Ui, hue, ui};
 use crate::thumbs;
-use crate::widgets::{Look, button, field, pretty_keys, running, scrollbar, segments, slider, switch, tip, tool};
+use crate::widgets::{Look, Seen, button, field, pretty_keys, running, scrollbar, segments, slider, switch, tip, tool};
 use gpui::{prelude::*, *};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -18,14 +19,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use yonder_core::cache::{self, Known, Shelf};
 use yonder_core::config::{Density, Mode, Motion, OwnCommand, SETTINGS, Settings, config_dir, ssh_config};
+use yonder_core::index::Doing;
 use yonder_core::theme::{Choice, Color, Colors, Online, Theme};
 use yonder_core::{find, text, walk};
-use yonder_share::Server;
+use yonder_share::{FOR_ALL, Server};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     Look,
     Files,
+    Index,
     Servers,
     Sharing,
     Keys,
@@ -34,12 +37,19 @@ pub enum Section {
     About,
 }
 
-/// How to run a relay server
-const GUIDE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/docs/sharing.md#a-relay-server-of-your-own");
+/// Who introduces friends in different networks to each other
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Relay {
+    None,
+    /// The one that is there for everybody
+    Shared,
+    Own,
+}
 
-const SECTIONS: [(Section, &str, Icon); 8] = [
+const SECTIONS: [(Section, &str, Icon); 9] = [
     (Section::Look, "Look", Icon::palette),
     (Section::Files, "Files", Icon::folder),
+    (Section::Index, "Index", Icon::search),
     (Section::Servers, "Servers", Icon::server),
     (Section::Sharing, "Sharing", Icon::people),
     (Section::Keys, "Shortcuts", Icon::keyboard),
@@ -83,10 +93,14 @@ pub struct Prefs {
     ssh_config: Entity<Input>,
     /// The relay server, its password, its certificate, and the folder for received files
     relay: Entity<Input>,
+    /// The person said that they have one, and hasn't said yet where it is.
+    own_relay: bool,
     relay_word: Entity<Input>,
     certificate: Entity<Input>,
     received: Entity<Input>,
     find_key: Entity<Input>,
+    /// A name or a path that the index is to treat in another way
+    exception: Entity<Input>,
     /// The size of the text while its slider is held
     text_size: Option<f32>,
     /// The command that waits for its new keys
@@ -120,7 +134,8 @@ impl Prefs {
         let ssh_config = field("SSH configuration", "~/.ssh/config", config, window, cx);
         let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         let sharing = &settings.sharing;
-        let relay = field("Relay server", "relay.example.org", sharing.relay.clone().unwrap_or_default(), window, cx);
+        let own_relay = sharing.relay.clone().filter(|r| r != FOR_ALL);
+        let relay = field("Relay server", "relay.example.org", own_relay.unwrap_or_default(), window, cx);
         let certificate = field("Certificate", "A file, if it needs one", path(&sharing.certificate), window, cx);
         let received = field("Received files", "Downloads", path(&sharing.folder), window, cx);
         let relay_word = cx.new(|cx| Input::new("Password of the server", "Unchanged", window, cx).secret());
@@ -132,6 +147,27 @@ impl Prefs {
         }));
         let find_key = field("Find a shortcut", "Find a command or its keys", String::new(), window, cx);
 
+        let exception = field("Add an exception", "*.tmp or ~/Machines", String::new(), window, cx);
+        events.push(cx.subscribe(&exception, |_, input, event, cx| {
+            let text = input.read(cx).text().trim().to_string();
+            if *event == InputEvent::Submitted && !text.is_empty() {
+                input.update(cx, |i, cx| i.set_text("", cx));
+                indexing::except(&text, Some(true), cx);
+            }
+        }));
+        // A server that was just set up isn't in the field yet.
+        events.push(cx.observe(&yonder(cx).sharing.clone(), |this, _, cx| {
+            let own = yonder(cx).settings.sharing.relay.clone().filter(|r| r != FOR_ALL);
+            if let Some(own) = own.filter(|o| this.relay.read(cx).text().trim() != o) {
+                this.relay.update(cx, |i, cx| i.set_text(own, cx));
+            }
+            cx.notify();
+        }));
+        events.push(cx.observe(&yonder(cx).index_news.clone(), |this, _, cx| {
+            if this.section == Section::Index {
+                cx.notify();
+            }
+        }));
         for input in [&find_theme, &find_key] {
             events.push(cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()));
         }
@@ -185,10 +221,12 @@ impl Prefs {
             terminal,
             ssh_config,
             relay,
+            own_relay: false,
             relay_word,
             certificate,
             received,
             find_key,
+            exception,
             text_size: None,
             recording: None,
             own: None,
@@ -706,12 +744,6 @@ impl Prefs {
                 ui,
             ),
             line(
-                "Work out folder sizes",
-                "Reads everything below each folder you open on this computer, so it costs some work.",
-                on_off("sizes", f.folder_sizes, |s, v| s.files.folder_sizes = v, ui),
-                ui,
-            ),
-            line(
                 "Show what Git says",
                 "In projects, what is new and changed, and which branch it is. Needs Git, here or on the server.",
                 on_off("git", f.git, |s, v| s.files.git = v, ui),
@@ -760,6 +792,196 @@ impl Prefs {
                     ui,
                 ),
             ]);
+        }
+        rows
+    }
+
+    // ---- Index
+
+    fn add_folder(&self, take: fn(String, &mut App), cx: &mut Context<Self>) {
+        let options =
+            PathPromptOptions { files: false, directories: true, multiple: true, prompt: Some("Choose".into()) };
+        let chosen = cx.prompt_for_paths(options);
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else { return };
+            cx.update(|cx| paths.iter().for_each(|p| take(indexing::written(p), cx)));
+        })
+        .detach();
+    }
+
+    /// How far the index is, and what is in it
+    fn progress(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let y = yonder(cx);
+        let status = y.index.as_ref()?.status();
+        let first = status.full == 0;
+        let clock = text::Clock::default();
+        let state = match status.doing {
+            Doing::Starting => "Starting…".into(),
+            Doing::Reading if first => format!("Reading for the first time, {:.0} %", status.part * 100.),
+            Doing::Reading => format!("Reading everything again, {:.0} %", status.part * 100.),
+            Doing::Resting => "Up to date".into(),
+            Doing::Paused => "Paused".into(),
+        };
+        let when = match status.doing {
+            Doing::Reading => y.short(&yonder_core::Location::local(&status.now)),
+            Doing::Paused => "Changes are taken in once it goes on.".into(),
+            _ if first => String::new(),
+            _ => {
+                let took = match status.took.as_secs() {
+                    0 => "less than a second".into(),
+                    s @ 1..60 => format!("{s} s"),
+                    s => format!("{} min {} s", s / 60, s % 60),
+                };
+                format!("Everything was read {}, in {took}.", clock.relative(status.full).to_lowercase())
+            }
+        };
+        let paused = status.doing == Doing::Paused;
+        let pause = button("index-pause", if paused { "Go on" } else { "Pause" }, Look::Plain, ui)
+            .seen("index-pause")
+            .on_click(move |_, _, cx| {
+                if let Some(index) = &yonder(cx).index {
+                    index.pause(!paused);
+                }
+            });
+        let again = button("index-again", "Read again", Look::Plain, ui).on_click(|_, _, cx| {
+            if let Some(index) = &yonder(cx).index {
+                index.again();
+            }
+        });
+        let sum = status.sum;
+        let what = format!(
+            "{} in {}, {}",
+            text::files(sum.files as usize),
+            text::folders(sum.dirs as usize),
+            text::size(sum.bytes)
+        );
+        let cost =
+            format!("Takes {} of memory, {} on the disk", text::size(status.memory as u64), text::size(status.on_disk));
+        let small = |text: String| div().min_w_0().truncate().text_size(ui.small()).text_color(ui.muted).child(text);
+        let block = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .my_3()
+            .p_3()
+            .rounded(ui.radius)
+            .bg(ui.muted.opacity(0.08))
+            .seen("index-progress")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(state).child(small(when)))
+                    .when(status.doing != Doing::Starting, |d| d.child(pause))
+                    .when(status.doing == Doing::Resting, |d| d.child(again)),
+            )
+            .when(status.doing == Doing::Reading || paused && status.part < 1. && first, |d| {
+                d.child(crate::widgets::bar(Some(status.part), ui.accent, ui, "index-bar"))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_x_4()
+                    .child(small(what))
+                    .when(!first, |d| d.child(small(cost))),
+            );
+        Some(block.into_any_element())
+    }
+
+    fn index(&self, ui: &Rc<Ui>, cx: &mut Context<Self>, s: &Settings) -> Vec<AnyElement> {
+        let i = &s.index;
+        let mut rows = vec![line(
+            "Keep an index of my folders",
+            "Yonder reads the folders below once, after everything else that wants the disk, and then only what changes. So folder sizes are there at once, and files are found without searching the disk. All of it stays on this computer.",
+            on_off("index", i.enabled, |s, v| s.index.enabled = v, ui).seen("index-switch"),
+            ui,
+        )];
+        rows.extend(self.progress(ui, cx));
+        let (name, about) = if i.enabled {
+            (
+                "Work out all other folder sizes",
+                "For folders that aren't in the index, whenever you open what they are in. This costs some work each time.",
+            )
+        } else {
+            (
+                "Work out folder sizes",
+                "Reads everything below each folder you open on this computer, so it costs some work each time.",
+            )
+        };
+        rows.push(line(name, about, on_off("sizes", s.files.folder_sizes, |s, v| s.files.folder_sizes = v, ui), ui));
+        if !i.enabled {
+            return rows;
+        }
+        if crate::welcome::has_access() == Some(false) {
+            rows.push(line(
+                "Some folders are left out",
+                "macOS keeps Desktop, Documents, Library and a few others from Yonder, or asks about each. Allow access to all files to have them in the index too.",
+                button("index-access", "Allow…", Look::Plain, ui)
+                    .on_click(|_, window, cx| crate::welcome::open(window, cx)),
+                ui,
+            ));
+        }
+
+        rows.push(title("Folders in the index", ui));
+        for (at, folder) in i.folders.iter().enumerate() {
+            let path = yonder_core::index::whole_path(&folder.to_string_lossy());
+            let sum = yonder(cx).index.as_ref().and_then(|x| x.sum(&path));
+            let about =
+                sum.map_or(String::new(), |s| format!("{}, {}", text::files(s.files as usize), text::size(s.bytes)));
+            let folder = folder.clone();
+            let end = button(("index-folder", at), "Remove", Look::Plain, ui)
+                .on_click(move |_, _, cx| change_settings(|s| s.index.folders.retain(|f| *f != folder), cx));
+            rows.push(line(&i.folders[at].display().to_string(), &about, end, ui));
+        }
+        let add = |text: String, cx: &mut App| {
+            change_settings(
+                |s| {
+                    if !s.index.folders.contains(&PathBuf::from(&text)) {
+                        s.index.folders.push(text.into());
+                    }
+                },
+                cx,
+            )
+        };
+        let none = if i.folders.is_empty() { "None yet." } else { "" };
+        let more = button("index-add", "Add a folder…", Look::Plain, ui)
+            .on_click(cx.listener(move |this, _, _, cx| this.add_folder(add, cx)));
+        rows.push(line(none, "", more, ui));
+
+        rows.push(title("Exceptions", ui));
+        rows.push(note(
+            "A name counts wherever it occurs, and can have * and ? in it. A path counts for that one folder. “Only its size”: what is in it isn't found by name. “Not at all”: it isn't read, so the folders around it have no size either.",
+            ui,
+        ));
+        let all = i.leave_out.iter().map(|t| (t, true)).chain(i.only_sizes.iter().map(|t| (t, false)));
+        for (at, (text, out)) in all.enumerate() {
+            let (picked, gone) = (text.clone(), text.clone());
+            let choice = segments("index-how", out, &[(false, "Only its size"), (true, "Not at all")], ui, {
+                move |out, _, cx| indexing::except(&picked, Some(out), cx)
+            });
+            let remove = tool(("index-back", at), Icon::close, false, ui)
+                .aria_label(format!("Remove {gone}"))
+                .on_click(move |_, _, cx| indexing::except(&gone, None, cx));
+            let end = div().id(("exception", at)).flex().items_center().gap_2().child(choice).child(remove);
+            rows.push(line(text, "", end, ui));
+        }
+        let choose = button("index-except", "Choose a folder…", Look::Plain, ui).on_click(
+            cx.listener(|this, _, _, cx| this.add_folder(|text, cx| indexing::except(&text, Some(true), cx), cx)),
+        );
+        let write = field(ui, false).w(ui.px(200.)).seen("index-exception").child(self.exception.clone());
+        rows.push(line("Add another", "", div().flex().items_center().gap_2().child(write).child(choose), ui));
+
+        let refused = yonder(cx).index.as_ref().map_or(Vec::new(), |x| x.status().refused);
+        if !refused.is_empty() {
+            let y = yonder(cx);
+            let some: Vec<_> = refused.iter().take(6).map(|r| y.short(&yonder_core::Location::local(r))).collect();
+            let more = refused.len().saturating_sub(some.len());
+            let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+            rows.push(title("Yonder may not read", ui));
+            rows.push(note(&format!("{}{more}. They are missing in the sizes.", some.join(", ")), ui));
         }
         rows
     }
@@ -871,24 +1093,71 @@ impl Prefs {
             (Some(Server::Reached), _) => "It is reached.".into(),
             (Some(Server::Failed(why)), _) => format!("It isn't reached: {why}"),
         };
+        let kind = match s.sharing.relay.as_deref() {
+            Some(FOR_ALL) => Relay::Shared,
+            Some(_) => Relay::Own,
+            None if self.own_relay => Relay::Own,
+            None => Relay::None,
+        };
+        let state = if kind == Relay::Own && s.sharing.relay.is_none() { "It needs an address.".into() } else { state };
+        let this = cx.entity();
+        let which = segments(
+            "relay-kind",
+            kind,
+            &[(Relay::None, "None"), (Relay::Shared, "Yonder's"), (Relay::Own, "My own")],
+            ui,
+            move |kind, _, cx| {
+                let typed = this.update(cx, |this, cx| {
+                    this.own_relay = kind == Relay::Own;
+                    cx.notify();
+                    this.relay.read(cx).text().trim().to_string()
+                });
+                let server = match kind {
+                    Relay::None => None,
+                    Relay::Shared => Some(FOR_ALL.to_string()),
+                    Relay::Own => Some(typed).filter(|t| !t.is_empty()),
+                };
+                crate::sharing::use_server(server, cx);
+            },
+        );
         let friends = button("show-friends", "Show friends", Look::Plain, ui)
             .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::commands::Friends), cx));
         rows.extend([
             line("Friends and people nearby", "", friends, ui),
             line("Received files go to", "Nothing that is there is ever replaced.", wide(&self.received), ui),
             title("Friends in other networks", ui),
-            note("Two computers behind routers need someone who introduces them. Yonder doesn't use the servers of any company for that, so it takes a small relay server of your own. Your friends use the same one, and learn of it through your invitation.", ui),
-            line("Relay server", &state, wide(&self.relay), ui),
-            line("Its password", "Kept in a file that only you can read. Your invitations hold it as well.", wide(&self.relay_word), ui),
-            line("Its certificate", "Only if it isn't from one of the companies that everybody trusts.", wide(&self.certificate), ui),
-            line(
-                "How to set one up",
-                "",
-                button("relay-guide", "Read how", Look::Plain, ui).on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(crate::commands::OpenPage(GUIDE.into())), cx)
-                }),
+            note("Two computers behind routers need someone who introduces them: a relay server. Yonder uses none before you choose one. Your friends use the same one, and learn of it through your invitation.", ui),
+            line("Relay server", &state, which, ui),
+        ]);
+        match kind {
+            Relay::None => {}
+            Relay::Shared => rows.push(note(
+                "Yonder's author runs it for everybody, on a small machine and without any promise. It sees your network address, the random number you are known by, when you are there, and to whom you send how much. It can't see names of files or what is in them. Most files go directly from you to your friend. What has to go over the server is limited to 2 MB/s for each person.",
                 ui,
-            ),
+            )),
+            Relay::Own => rows.extend([
+                line("Its address", "", wide(&self.relay), ui),
+                line("Its password", "Kept in a file that only you can read. Your invitations hold it as well.", wide(&self.relay_word), ui),
+                line("Its certificate", "Only if it isn't from one of the companies that everybody trusts.", wide(&self.certificate), ui),
+                line(
+                    "Don't have one yet?",
+                    "Yonder brings the program along, and can set it up on a server of yours with Linux.",
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(button("relay-guide", "By hand", Look::Plain, ui).on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::commands::OpenPage(crate::relay::GUIDE.into())), cx)
+                        }))
+                        .child(
+                            button("relay-set-up", "Set one up…", Look::Plain, ui)
+                                .seen("relay-set-up")
+                                .on_click(|_, window, cx| crate::relay::SetUp::open(window, cx)),
+                        ),
+                    ui,
+                ),
+            ]),
+        }
+        rows.extend([
             title("How it works", ui),
             note("Whoever knows an address and a key can see that this Yonder is there. Only friends can offer files, and only what you accept is written. A relay server sees who is there and how much is sent, but not what.", ui),
         ]);
@@ -1601,7 +1870,7 @@ fn valued(control: impl IntoElement, value: String, ui: &Rc<Ui>) -> Div {
     div().flex().items_center().gap_3().child(div().text_color(ui.muted).child(value)).child(control)
 }
 
-fn on_off(id: &'static str, on: bool, set: fn(&mut Settings, bool), ui: &Rc<Ui>) -> impl IntoElement + use<> {
+fn on_off(id: &'static str, on: bool, set: fn(&mut Settings, bool), ui: &Rc<Ui>) -> Stateful<Div> {
     switch(id, on, id.replace('-', " "), ui).on_click(move |_, _, cx| change_settings(|s| set(s, !on), cx))
 }
 
@@ -1612,6 +1881,7 @@ impl Render for Prefs {
         let rows = match self.section {
             Section::Look => self.look(&ui, cx),
             Section::Files => self.files(&ui, cx, &settings),
+            Section::Index => self.index(&ui, cx, &settings),
             Section::Servers => self.servers(&ui, cx, &settings),
             Section::Sharing => self.sharing(&ui, cx, &settings),
             Section::Keys => self.keys(&ui, cx, &settings),
