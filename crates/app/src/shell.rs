@@ -7,7 +7,7 @@ use crate::folder::Folder;
 use crate::folder_view::Dragged;
 use crate::icons::{Icon, icon};
 use crate::jobs::{self, Jobs};
-use crate::look::{self, Quick};
+use crate::look::{self, Quick, Way, way};
 use crate::menu::Menu;
 use crate::palette::{self, Mode, Palette};
 use crate::pane::{Pane, PaneEvent};
@@ -100,7 +100,12 @@ impl Shell {
             _subscriptions: subscriptions,
         };
         this.adopt(pane, window, cx);
-        window.on_window_should_close(cx, |_, cx| {
+        window.on_window_should_close(cx, |window, cx| {
+            let shell = Shell::of(window).filter(|s| s.read(cx).has_work(cx));
+            if let Some(shell) = shell {
+                shell.update(cx, |shell, cx| shell.leaving(window, cx, |_, window, _| window.remove_window()));
+                return false;
+            }
             state::save_all(cx);
             true
         });
@@ -241,7 +246,7 @@ impl Shell {
         let (Some(line), Some(shell)) = (line, Shell::of(window)) else { return };
         let look = move |place: Location, entry: Entry, cx: &mut App| {
             shell.update(cx, |shell, cx| {
-                let quick = cx.new(Quick::new);
+                let quick = cx.new(|cx| Quick::new(true, cx));
                 quick.update(cx, |q, cx| {
                     q.at_line(place.clone(), line);
                     q.show(Some((place, entry)), cx);
@@ -260,17 +265,60 @@ impl Shell {
     }
 
     pub fn show_sheet(&mut self, sheet: Sheet, window: &mut Window, cx: &mut Context<Self>) {
-        (self.palette, self.prefs, self.quick) = (None, None, None);
-        window.focus(&sheet.focus.clone(), cx);
-        self.sheet = Some(sheet);
-        cx.notify();
+        self.leaving(window, cx, move |shell, window, cx| {
+            (shell.palette, shell.prefs, shell.quick) = (None, None, None);
+            window.focus(&sheet.focus.clone(), cx);
+            shell.sheet = Some(sheet);
+            cx.notify();
+        });
     }
 
     pub fn close_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sheet.take().is_some() {
-            self.refocus(window, cx);
-            cx.notify();
-        }
+        self.leaving(window, cx, |shell, window, cx| {
+            if shell.sheet.take().is_some() {
+                shell.refocus(window, cx);
+                cx.notify();
+            }
+        });
+    }
+
+    /// Whether something in the open sheet isn't saved yet
+    pub fn has_work(&self, cx: &App) -> bool {
+        self.sheet.as_ref().and_then(|s| s.unsaved.as_ref()).is_some_and(|u| (u.is_there)(cx))
+    }
+
+    /// Goes on with what makes the open sheet go away. If something in it isn't saved, asks what to do with that first.
+    pub fn leaving(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        type Then = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)>;
+        let work = self.sheet.as_ref().and_then(|s| s.unsaved.clone()).filter(|u| (u.is_there)(cx));
+        let Some(work) = work else { return then(self, window, cx) };
+        // Only one of the two answers is given.
+        let then: Rc<std::cell::Cell<Option<Then>>> = Rc::new(std::cell::Cell::new(Some(Box::new(then))));
+        let go_on = {
+            let shell = cx.weak_entity();
+            move |then: Rc<std::cell::Cell<Option<Then>>>| {
+                let shell = shell.clone();
+                move |window: &mut Window, cx: &mut App| {
+                    let Some(then) = then.take() else { return };
+                    let _ = shell.update(cx, |shell: &mut Self, cx| {
+                        shell.sheet = None;
+                        then(shell, window, cx);
+                        shell.refocus(window, cx);
+                        cx.notify();
+                    });
+                }
+            }
+        };
+        let (saved, dropped) = (go_on.clone()(then.clone()), go_on(then));
+        let title = format!("Save the changes to “{}”?", work.name);
+        let save: crate::sheet::Act = Box::new(move |window, cx| (work.save)(Box::new(saved), window, cx));
+        let text = "They get lost if you don't.";
+        crate::sheet::ask(title, text, ("Save", save), ("Don't save", Box::new(dropped)), window, cx);
     }
 
     /// Gives the keyboard to whatever is in front.
@@ -380,6 +428,10 @@ impl Shell {
     }
 
     pub fn open_prefs(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
+        self.leaving(window, cx, move |shell, window, cx| shell.open_prefs_now(section, window, cx));
+    }
+
+    fn open_prefs_now(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         match &self.prefs {
             Some(prefs) if prefs.read(cx).section == section => self.prefs = None,
             Some(prefs) => prefs.update(cx, |p, cx| p.show(section, window, cx)),
@@ -432,10 +484,33 @@ impl Shell {
         if look::is_for_system(&place, &entry) {
             return self.full_quick_look(window, cx);
         }
-        let quick = cx.new(Quick::new);
+        let quick = cx.new(|cx| Quick::new(true, cx));
         quick.update(cx, |q, cx| q.show(Some((place, entry)), cx));
         self.quick = Some(quick);
         cx.notify();
+    }
+
+    fn chosen_files(&self, cx: &App) -> Vec<(Location, Entry)> {
+        self.folder(cx).read(cx).chosen().into_iter().filter(|(_, e)| !e.is_dir()).collect()
+    }
+
+    /// Opens what can change this kind of file.
+    fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = self.chosen_files(cx);
+        if let [(place, entry)] = &chosen[..]
+            && yonder(cx).settings.apps.edit_here
+        {
+            let (place, entry) = (place.clone(), *entry);
+            match way(&place, &entry) {
+                Some(Way::Picture) => return crate::retouch::open(place, entry, window, cx),
+                Some(Way::Film | Way::Sound) => return crate::trim::open(place, entry, window, cx),
+                None | Some(Way::Rows) => return crate::editor::open(place, entry, None, window, cx),
+                Some(_) => {}
+            }
+        }
+        for (place, entry) in chosen.into_iter().take(10) {
+            system::open(place, entry, true, cx);
+        }
     }
 
     /// The system's own viewer. A server's file is fetched for it.
@@ -744,7 +819,17 @@ impl Shell {
                 .collect();
         // Over the lines below the files, so that the last files stay in sight
         let up = if self.sheet.as_ref().is_some_and(|s| !s.small) { px(10.) } else { px(5.) };
-        div().absolute().bottom(up).left_0().w_full().flex().flex_col().items_center().gap_2().children(toasts)
+        div()
+            .absolute()
+            .bottom(up)
+            .left_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .children(crate::sharing::cards(ui, cx))
+            .children(toasts)
     }
 
     fn transfers(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1103,10 +1188,12 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Cancel, window, cx| this.cancel(window, cx)))
             .on_action(cx.listener(|this, _: &QuickLook, window, cx| this.quick_look(window, cx)))
             .on_action(cx.listener(|this, _: &FullQuickLook, window, cx| this.full_quick_look(window, cx)))
-            .on_action(cx.listener(|this, _: &Edit, _, cx| {
-                for (place, entry) in
-                    this.folder(cx).read(cx).chosen().into_iter().filter(|(_, e)| !e.is_dir()).take(10)
-                {
+            .on_action(cx.listener(|this, _: &Edit, window, cx| this.edit(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &Convert, window, cx| crate::convert::open(this.chosen_files(cx), window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &EditOutside, _, cx| {
+                for (place, entry) in this.chosen_files(cx).into_iter().take(10) {
                     system::open(place, entry, true, cx);
                 }
             }))
@@ -1231,6 +1318,18 @@ impl Render for Shell {
                 let (at, shell) = (own.0, cx.entity());
                 window.defer(cx, move |window, cx| crate::own::run(at, &shell, window, cx));
             }))
+            .on_action(cx.listener(|this, _: &SendTo, window, cx| {
+                let items = this.folder(cx).read(cx).chosen().into_iter().map(|(place, _)| place).collect();
+                crate::people::open(items, window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &Friends, window, cx| crate::people::open(Vec::new(), window, cx)))
+            .on_action(
+                cx.listener(|this, _: &SharingSettings, window, cx| this.open_prefs(Section::Sharing, window, cx)),
+            )
+            .on_action(cx.listener(|_, there: &crate::sharing::ShowThere, window, cx| {
+                let path = there.0.clone();
+                window.defer(cx, move |window, cx| crate::sharing::show_there(&path, window, cx));
+            }))
             .on_action(cx.listener(|_, go: &jobs::GoOn, _, cx| {
                 let id = go.0;
                 cx.defer(move |cx| jobs::go_on(id, cx));
@@ -1268,7 +1367,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &TogglePreview, _, cx| {
                 this.dock = match this.dock.take() {
                     Some(_) => None,
-                    None => Some(cx.new(Quick::new)),
+                    None => Some(cx.new(|cx| Quick::new(false, cx))),
                 };
                 this.follow(cx);
                 cx.notify();

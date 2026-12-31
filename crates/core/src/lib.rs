@@ -6,6 +6,7 @@ pub mod compare;
 pub mod config;
 pub mod docker;
 pub mod dupes;
+pub mod edit;
 pub mod entry;
 pub mod filter;
 pub mod find;

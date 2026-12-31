@@ -117,6 +117,11 @@ pub fn mode(mode: u32) -> String {
     out
 }
 
+/// Whether a character only changes the one before it, such as an accent
+pub fn is_mark(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}' | '\u{20d0}'..='\u{20ff}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -24,6 +24,7 @@
   <key>NSDesktopFolderUsageDescription</key><string>To show the files on your desktop.</string>
   <key>NSDocumentsFolderUsageDescription</key><string>To show the files in your Documents folder.</string>
   <key>NSDownloadsFolderUsageDescription</key><string>To show the files in your Downloads folder.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>To find friends on this network and to exchange files with them, once you turn on sharing. Also to reach your servers here.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>To show the files on this disk.</string>
   <key>NSNetworkVolumesUsageDescription</key><string>To show the files on this network disk.</string>
 </dict></plist>

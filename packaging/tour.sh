@@ -1,7 +1,7 @@
 #!/bin/bash
 # Walks through the real window off screen, checks what each key does, and saves pictures to build/tour.
-# It uses made-up home folders, and can't write anywhere else. Names of groups (looking, moving, working,
-# settings, tools, large) run only those, and ONLY=name only the parts with that in their name.
+# It uses made-up home folders, and can't write anywhere else. Names of groups (looking, viewing, editing,
+# making, moving, working, settings, tools, large) run only those, and ONLY=name only the parts with that in their name.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ "$(uname)" = Darwin ] || { echo "Only on macOS, for now" >&2; exit 1; }
@@ -35,7 +35,7 @@ if [ $# -gt 0 ]; then
     cat "$room"/*.txt
     exit $failed
 fi
-for group in looking moving working settings tools; do
+for group in looking viewing editing making sharing moving working settings tools; do
     walk "$group" & jobs+=($!)
 done
 for job in "${jobs[@]}"; do wait "$job" || failed=1; done

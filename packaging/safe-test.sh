@@ -8,7 +8,9 @@ if [ "$(uname)" != Darwin ]; then
     echo "Only macOS has this kind of sandbox. Run the tests in a container instead: packaging/test-linux.sh" >&2
     exit 1
 fi
-programs=$(cargo test --workspace --no-run --message-format=json "$@" |
+which=--workspace
+case " $* " in *" -p "*) which= ;; esac
+programs=$(cargo test $which --no-run --message-format=json "$@" |
     python3 -I -c 'import json, sys
 for line in sys.stdin:
     m = json.loads(line)

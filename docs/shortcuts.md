@@ -12,6 +12,7 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Quick look | <kbd>Space</kbd> | <kbd>Space</kbd> | `quick_look` |
 | Quick look with the system's viewer | <kbd>Option+Space</kbd> |  | `full_quick_look` |
 | Edit | <kbd>Cmd+E</kbd> <kbd>F4</kbd> | <kbd>Ctrl+E</kbd> <kbd>F4</kbd> | `edit` |
+| Edit in another program | <kbd>Cmd+Shift+E</kbd> | <kbd>Ctrl+Shift+E</kbd> | `edit_outside` |
 | Rename | <kbd>F2</kbd> <kbd>Shift+Enter</kbd> | <kbd>F2</kbd> | `rename` |
 | Rename several at once | <kbd>Cmd+Shift+R</kbd> | <kbd>Ctrl+Shift+R</kbd> | `rename_many` |
 | New folder | <kbd>Cmd+Shift+N</kbd> | <kbd>Ctrl+Shift+N</kbd> | `new_folder` |
@@ -26,6 +27,8 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Copy path | <kbd>Cmd+Option+C</kbd> | <kbd>Ctrl+Alt+C</kbd> | `copy_path` |
 | Unpack | <kbd>Cmd+Option+E</kbd> | <kbd>Ctrl+Alt+E</kbd> | `extract` |
 | Pack into an archive | <kbd>Cmd+Option+A</kbd> | <kbd>Ctrl+Alt+A</kbd> | `compress` |
+| Convert or compress | <kbd>Cmd+Option+K</kbd> | <kbd>Ctrl+Alt+K</kbd> | `convert` |
+| Send to a friend | <kbd>Cmd+Shift+S</kbd> | <kbd>Ctrl+Shift+S</kbd> | `send_to` |
 | Give a colour | <kbd>Cmd+Option+L</kbd> | <kbd>Ctrl+Alt+L</kbd> | `colour` |
 | Write a note | <kbd>Cmd+Option+O</kbd> | <kbd>Ctrl+Alt+O</kbd> | `note` |
 | Move to the trash | <kbd>Cmd+Backspace</kbd> | <kbd>Delete</kbd> | `trash` |
@@ -86,6 +89,7 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Compare two folders | <kbd>Cmd+Shift+C</kbd> | <kbd>Ctrl+Shift+C</kbd> | `compare` |
 | See what fills this folder | <kbd>Cmd+Shift+M</kbd> | <kbd>Ctrl+Shift+M</kbd> | `disk_map` |
 | Find duplicates below this folder | <kbd>Cmd+Shift+U</kbd> | <kbd>Ctrl+Shift+U</kbd> | `duplicates` |
+| Friends and sharing | <kbd>Cmd+Option+S</kbd> | <kbd>Ctrl+Alt+S</kbd> | `friends` |
 | Your own commands |  |  | `own_commands` |
 
 ## Places
@@ -109,6 +113,7 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | New window | <kbd>Cmd+N</kbd> | <kbd>Ctrl+N</kbd> | `new_window` |
 | All commands | <kbd>Cmd+Shift+P</kbd> <kbd>Cmd+K</kbd> | <kbd>Ctrl+Shift+P</kbd> <kbd>Ctrl+K</kbd> | `commands` |
 | Settings | <kbd>Cmd+,</kbd> | <kbd>Ctrl+,</kbd> | `settings` |
+| Sharing settings |  |  | `sharing_settings` |
 | Caches and storage |  |  | `storage` |
 | Keyboard shortcuts | <kbd>Cmd+/</kbd> | <kbd>Ctrl+/</kbd> | `shortcuts` |
 | Access and new versions |  |  | `welcome` |

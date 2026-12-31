@@ -1,10 +1,17 @@
 //! Quick look: what is in a file, without opening it. In the middle of the window, or beside the files.
 
+use crate::film_view::{FilmView, describe};
+use crate::grid::{self, Grid};
 use crate::icons::{self, Icon, icon};
+use crate::pages::Pages;
+use crate::paper::{Deck, Paper};
+use crate::photo_view::{Finer, PhotoView};
+use crate::shell::Shell;
+use crate::shots::drawn;
 use crate::state::{off, yonder};
 use crate::style::{Ui, ui};
-use crate::thumbs;
-use crate::widgets::{Look, button, running, scrollbar};
+use crate::system;
+use crate::widgets::{Look, Seen, button, running, scrollbar, tip, tool};
 use gpui::{prelude::*, *};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,7 +21,16 @@ use yonder_core::highlight::Line;
 use yonder_core::preview::{self, Preview};
 use yonder_core::ssh::Lane;
 use yonder_core::theme::Theme;
-use yonder_core::{Entry, Location, text};
+use yonder_core::{Entry, Kind, Location, Source, text};
+use yonder_media::office::{Document, Slides};
+use yonder_media::pdf::{Pdf, Problem};
+use yonder_media::player::{self, Opened};
+use yonder_media::{photo, table};
+
+/// Larger files of a server are only read when the person says so.
+const FROM_SERVER: u64 = 30 << 20;
+/// The window can't draw larger ones.
+const LARGEST: u32 = 16_000;
 
 enum Shown {
     Lines {
@@ -22,11 +38,12 @@ enum Shown {
         whole: bool,
         digits: usize,
     },
-    Picture {
-        picture: Arc<RenderImage>,
-        width: u32,
-        height: u32,
-    },
+    Photo(Entity<PhotoView>),
+    Pages(Entity<Pages>),
+    Grid(Entity<Grid>),
+    Paper(Entity<Paper>),
+    Deck(Entity<Deck>),
+    Film(Entity<FilmView>),
     Svg(Arc<Image>),
     /// `more` are the ones that aren't listed.
     Names {
@@ -38,6 +55,14 @@ enum Shown {
     Text(SharedString),
     /// Only an administrator may read it.
     Refused(SharedString),
+    /// It is on a server, and all of it has to come here first.
+    Far {
+        film: bool,
+    },
+    /// It has a password, and `wrong` was not it.
+    Locked {
+        wrong: bool,
+    },
 }
 
 pub struct Quick {
@@ -51,18 +76,82 @@ pub struct Quick {
     wanted: Option<(Location, u32)>,
     /// Code has the colours of this theme
     theme: Option<Rc<Theme>>,
-    /// Read with an administrator's rights, until something else is shown
+    asked: Asked,
+    /// Films start by themselves.
+    plays: bool,
+    /// What is shown now tells when it changes.
+    _watch: Option<Subscription>,
+}
+
+/// What the person said about this one file. It counts until something else is shown.
+#[derive(Clone, Default)]
+struct Asked {
+    /// Read it with an administrator's rights.
     as_admin: bool,
+    /// Read all of it, however large it is.
+    whole: bool,
+    /// Show a table as the text that it is.
+    as_text: bool,
+    password: Option<String>,
+    /// A copy of a server's file
+    copy: Option<std::path::PathBuf>,
 }
 
 enum Made {
     Plain(Preview),
-    Drawn { data: (u32, u32, Vec<u8>), width: u32, height: u32 },
+    Photo { picture: Arc<RenderImage>, size: (u32, u32), finer: Option<Finer> },
     Svg(Vec<u8>),
+    Pdf(Pdf),
+    Grid(grid::Read),
+    Paper(Document),
+    Deck(Slides),
+    Film(Box<Opened>, Option<Arc<RenderImage>>),
+    Far { film: bool },
+    Locked { wrong: bool },
+}
+
+/// How a file is shown that isn't text
+#[derive(Clone, Copy, PartialEq)]
+pub enum Way {
+    Picture,
+    Pdf,
+    Rows,
+    Book,
+    Word,
+    Slides,
+    Film,
+    Sound,
+}
+
+pub fn way(place: &Location, entry: &Entry) -> Option<Way> {
+    if entry.is_dir() {
+        return None;
+    }
+    let ending = place.path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    Some(match &ending[..] {
+        "svg" => return None,
+        "csv" | "tsv" | "tab" => Way::Rows,
+        "xlsx" | "xlsm" | "xltx" | "xlsb" | "xls" | "ods" => Way::Book,
+        "docx" | "docm" | "dotx" => Way::Word,
+        "pptx" | "pptm" | "ppsx" | "potx" => Way::Slides,
+        "cr3" | "arw" | "raf" | "orf" | "rw2" | "exr" | "hdr" | "tga" | "jp2" => Way::Picture,
+        "3gp" | "mts" | "m2ts" | "ogv" | "vob" => Way::Film,
+        "aif" | "amr" | "caf" | "oga" | "mka" => Way::Sound,
+        // Nothing here plays notes.
+        "mid" => return None,
+        _ => match class(place, entry) {
+            Class::Image => Way::Picture,
+            Class::Pdf => Way::Pdf,
+            Class::Video => Way::Film,
+            Class::Audio => Way::Sound,
+            _ => return None,
+        },
+    })
 }
 
 impl Quick {
-    pub fn new(_: &mut Context<Self>) -> Self {
+    /// `plays` is for the one in the middle, where films start by themselves.
+    pub fn new(plays: bool, _: &mut Context<Self>) -> Self {
         Self {
             item: None,
             shown: None,
@@ -72,7 +161,9 @@ impl Quick {
             at: ScrollHandle::new(),
             wanted: None,
             theme: None,
-            as_admin: false,
+            asked: Asked::default(),
+            plays,
+            _watch: None,
         }
     }
 
@@ -85,6 +176,48 @@ impl Quick {
     #[cfg(feature = "tour")]
     pub fn fits(&self, cx: &App) -> bool {
         !self.busy && self.theme.as_deref() == Some(&*ui(cx).theme)
+    }
+
+    /// What is shown, in one word. For the tour.
+    #[cfg(feature = "tour")]
+    pub fn shows(&self, cx: &App) -> &'static str {
+        match &self.shown {
+            _ if self.busy => "busy",
+            None => "nothing",
+            Some(Shown::Lines { .. }) => "lines",
+            Some(Shown::Photo(_)) => "photo",
+            Some(Shown::Pages(p)) if p.read(cx).drawn() > 0 => "pages",
+            Some(Shown::Pages(_)) => "blank pages",
+            Some(Shown::Grid(g)) if g.read(cx).is_there() => "grid",
+            Some(Shown::Grid(_)) => "empty grid",
+            Some(Shown::Paper(_)) => "paper",
+            Some(Shown::Deck(_)) => "deck",
+            Some(Shown::Film(f)) if f.read(cx).has_picture() || f.read(cx).info().size.is_none() => "film",
+            Some(Shown::Film(_)) => "dark film",
+            Some(Shown::Svg(_)) => "svg",
+            Some(Shown::Names { .. }) => "names",
+            Some(Shown::Bytes(_)) => "bytes",
+            Some(Shown::Text(_)) => "text",
+            Some(Shown::Refused(_)) => "refused",
+            Some(Shown::Far { .. }) => "far",
+            Some(Shown::Locked { .. }) => "locked",
+        }
+    }
+
+    #[cfg(feature = "tour")]
+    pub fn grid(&self) -> Option<Entity<Grid>> {
+        if let Some(Shown::Grid(grid)) = &self.shown { Some(grid.clone()) } else { None }
+    }
+
+    #[cfg(feature = "tour")]
+    pub fn film(&self) -> Option<Entity<FilmView>> {
+        if let Some(Shown::Film(film)) = &self.shown { Some(film.clone()) } else { None }
+    }
+
+    #[cfg(feature = "tour")]
+    pub fn unlock(&mut self, password: &str, cx: &mut Context<Self>) {
+        self.asked.password = Some(password.into());
+        self.load(false, cx);
     }
 
     fn line(&self) -> Option<usize> {
@@ -102,25 +235,66 @@ impl Quick {
             return;
         }
         self.item = item;
-        self.as_admin = false;
+        self.asked = Asked::default();
         self.load(false, cx);
     }
 
     fn show_as_admin(&mut self, cx: &mut Context<Self>) {
-        self.as_admin = true;
+        self.asked.as_admin = true;
         if let Some((place, _)) = &self.item {
             crate::jobs::end_rights_later(place.source.with_root(true), cx);
         }
         self.load(false, cx);
     }
 
+    /// Gets all of a server's file.
+    fn show_far(&mut self, film: bool, cx: &mut Context<Self>) {
+        let Some((place, entry)) = self.item.clone() else { return };
+        if !film {
+            self.asked.whole = true;
+            return self.load(false, cx);
+        }
+        let this = cx.weak_entity();
+        let then = {
+            let place = place.clone();
+            move |copy: &std::path::Path, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.item.as_ref().is_some_and(|i| i.0 == place) {
+                        this.asked.copy = Some(copy.into());
+                        this.load(false, cx);
+                    }
+                });
+            }
+        };
+        system::fetch(place, entry, then, cx);
+    }
+
+    fn ask_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some((place, _)), Some(shell)) = (self.item.clone(), Shell::of(window)) else { return };
+        let this = cx.weak_entity();
+        let title = format!("The password of “{}”", place.name());
+        let then = move |password: String, _: &mut Window, cx: &mut App| {
+            let _ = this.update(cx, |this, cx| {
+                this.asked.password = Some(password);
+                this.load(false, cx);
+            });
+        };
+        window.defer(cx, move |window, cx| {
+            let dialog = cx.new(|cx| crate::dialogs::Dialog::password(title, then, window, cx));
+            shell.update(cx, |shell, cx| shell.show(dialog, window, cx));
+        });
+    }
+
     /// `again` is for new colours of the same file. Then what is shown stays where it is until they are there.
     fn load(&mut self, again: bool, cx: &mut Context<Self>) {
         let Some((mut place, entry)) = self.item.clone() else {
-            self.clear(cx);
+            self.shown = None;
             return cx.notify();
         };
-        if self.as_admin {
+        let asked = self.asked.clone();
+        if let Some(copy) = &asked.copy {
+            place = Location::local(copy);
+        } else if asked.as_admin {
             place = place.with_root(true);
         }
         let path = place.path.clone();
@@ -133,11 +307,10 @@ impl Quick {
                 // Whoever runs through a list with the arrow keys doesn't want each file read.
                 cx.background_executor().timer(Duration::from_millis(45)).await;
             }
-            let made = off(move || make(&hub, place, entry, &theme)).await;
+            let made = off(move || make(&hub, place, entry, &theme, &asked)).await;
             let _ = this.update(cx, |this, cx| {
-                this.clear(cx);
                 this.shown = Some(match made {
-                    Ok(made) => shown(made),
+                    Ok(made) => this.shown(made, cx),
                     Err(e) if yonder_core::ops::helped_by_admin(&e, &path).is_some() => {
                         Shown::Refused(yonder_core::fs::plain(&e, &path).into())
                     }
@@ -155,12 +328,6 @@ impl Quick {
             });
         });
         cx.notify();
-    }
-
-    fn clear(&mut self, cx: &mut Context<Self>) {
-        if let Some(Shown::Picture { picture, .. }) = self.shown.take() {
-            cx.drop_image(picture, None);
-        }
     }
 
     fn body(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> AnyElement {
@@ -201,12 +368,39 @@ impl Quick {
                     .child(scrollbar("lines-scroll", &handle, ui))
                     .into_any_element()
             }
-            Shown::Picture { picture, .. } => middle()
+            Shown::Photo(view) => view.clone().into_any_element(),
+            Shown::Pages(view) => view.clone().into_any_element(),
+            Shown::Grid(view) => view.clone().into_any_element(),
+            Shown::Paper(view) => view.clone().into_any_element(),
+            Shown::Deck(view) => view.clone().into_any_element(),
+            Shown::Film(view) => view.clone().into_any_element(),
+            &Shown::Far { film } => {
+                let size = self.item.as_ref().map(|i| text::size(i.1.size)).unwrap_or_default();
+                let (what, which) = match film {
+                    true => ("To play it, all of it has to come from the server first", Icon::video),
+                    false => ("This is a large file on a server", Icon::cloud),
+                };
+                middle()
+                    .flex_col()
+                    .gap_3()
+                    .text_color(ui.muted)
+                    .child(icon(which, ui.px(46.), ui.muted.opacity(0.7)))
+                    .child(what)
+                    .child(
+                        button("get-it", format!("Get it ({size})"), Look::Main, ui)
+                            .on_click(cx.listener(move |this, _, _, cx| this.show_far(film, cx))),
+                    )
+                    .into_any_element()
+            }
+            &Shown::Locked { wrong } => middle()
+                .flex_col()
+                .gap_3()
+                .text_color(ui.muted)
+                .child(icon(Icon::lock, ui.px(38.), ui.muted))
+                .child(if wrong { "That isn't its password" } else { "It has a password" })
                 .child(
-                    img(ImageSource::Render(picture.clone()))
-                        .max_w_full()
-                        .max_h_full()
-                        .object_fit(ObjectFit::ScaleDown),
+                    button("unlock", "Enter the password", Look::Main, ui)
+                        .on_click(cx.listener(|this, _, window, cx| this.ask_password(window, cx))),
                 )
                 .into_any_element(),
             Shown::Svg(image) => {
@@ -266,7 +460,6 @@ impl Quick {
                 .into_any_element(),
             Shown::Text(text) => {
                 let which = self.item.as_ref().map_or(Icon::file, |(p, e)| icons::of_class(class(p, e)));
-                let _ = cx;
                 middle()
                     .flex_col()
                     .gap_3()
@@ -279,11 +472,19 @@ impl Quick {
     }
 
     /// What can be said about it in one line
-    fn about(&self) -> String {
+    fn about(&self, cx: &App) -> String {
         let Some((_, entry)) = &self.item else { return String::new() };
         let size = text::size(entry.size);
         match &self.shown {
-            Some(Shown::Picture { width, height, .. }) => format!("{width} × {height}, {size}"),
+            Some(Shown::Photo(view)) => {
+                let (w, h) = view.read(cx).size();
+                format!("{w} × {h}, {size}")
+            }
+            Some(Shown::Pages(view)) => format!("{}, {size}", view.read(cx).about()),
+            Some(Shown::Grid(view)) => format!("{}, {size}", view.read(cx).about()),
+            Some(Shown::Paper(view)) => format!("{}, {size}", view.read(cx).about()),
+            Some(Shown::Deck(view)) => format!("{}, {size}", view.read(cx).about()),
+            Some(Shown::Film(view)) => describe(view.read(cx).info(), entry.size),
             Some(Shown::Names { about, .. }) => about.clone(),
             Some(Shown::Lines { lines, whole, .. }) if *whole => format!("{} lines, {size}", text::count(lines.len())),
             Some(Shown::Lines { .. }) => format!("The start of {size}"),
@@ -298,11 +499,12 @@ fn class(place: &Location, entry: &Entry) -> Class {
     if entry.is_dir() { Class::Folder } else { class_of(place.path.file_name().unwrap_or_default().as_encoded_bytes()) }
 }
 
-/// Kinds that the Mac's own viewer shows much better, with pages, playback and all.
+/// Kinds that only the system's own viewer can show, such as fonts and the documents of its own programs
 pub fn is_for_system(place: &Location, entry: &Entry) -> bool {
     cfg!(target_os = "macos")
         && !entry.is_dir()
-        && matches!(class(place, entry), Class::Pdf | Class::Video | Class::Audio | Class::Font | Class::Document)
+        && matches!(class(place, entry), Class::Font | Class::Document)
+        && way(place, entry).is_none()
         && !is_plain_text(place)
 }
 
@@ -311,96 +513,215 @@ fn is_plain_text(place: &Location) -> bool {
     ["md", "txt", "markdown", "rst", "adoc", "tex", "log", "org"].contains(&ending.as_str())
 }
 
+/// The first page or a picture of it, as the Mac draws it
+fn drawing(place: &Location, pixels: u32) -> Option<(Arc<RenderImage>, (u32, u32))> {
+    #[cfg(target_os = "macos")]
+    if !place.source.is_remote() && !place.source.is_root() {
+        let (w, h, data) = crate::mac::thumbnail(&place.path, pixels)?;
+        return Some((crate::thumbs::picture(w, h, data)?, (w, h)));
+    }
+    let _ = (place, pixels);
+    None
+}
+
 fn make(
     hub: &yonder_core::ssh::Hub,
     place: Location,
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] entry: Entry,
+    entry: Entry,
     theme: &yonder_core::theme::Theme,
+    asked: &Asked,
 ) -> std::io::Result<Made> {
     let fs = hub.fs(&place.source, Lane::Browse)?;
-    let meta = fs.stat(&place.path, false)?;
-    let ending = place.path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    // For anything it can't read itself, the Mac's own drawing of the first page is better than bytes.
-    #[cfg(target_os = "macos")]
-    if !place.source.is_remote() && !entry.is_dir() && class(&place, &entry) != Class::Archive {
-        let own = matches!(class(&place, &entry), Class::Image | Class::Code | Class::Data | Class::Plain | Class::Key)
-            || is_plain_text(&place);
-        let strange = ["heic", "heif", "avif", "cr2", "nef", "arw", "dng", "raf", "psd", "ai", "icns", "exr", "hdr"]
-            .contains(&ending.as_str());
-        if (!own || strange)
-            && let Some(data) = crate::mac::thumbnail(&place.path, 1600)
-        {
-            let (width, height) = (data.0, data.1);
-            return Ok(Made::Drawn { data, width, height });
+    let meta = fs.stat(&place.path, true).or_else(|_| fs.stat(&place.path, false))?;
+    let way = way(&place, &entry).filter(|_| meta.kind == Kind::File && meta.size > 0);
+    if let Some(way) = way.filter(|w| *w != Way::Rows || !asked.as_text) {
+        match look(fs, &place, meta.size, way, asked) {
+            // For anything it can't read itself, the Mac's own drawing of the first page is better than nothing.
+            Err(e) => {
+                return match drawing(&place, 1600) {
+                    Some((picture, size)) => Ok(Made::Photo { picture, size, finer: None }),
+                    None => Err(e),
+                };
+            }
+            made => return made,
         }
     }
+    let ending = place.path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+    if !entry.is_dir()
+        && meta.size > 0
+        && (["icns", "ai", "eps"].contains(&&ending[..])
+            || matches!(class(&place, &entry), Class::Font | Class::Document | Class::App) && !is_plain_text(&place))
+        && let Some((picture, size)) = drawing(&place, 1600)
+    {
+        return Ok(Made::Photo { picture, size, finer: None });
+    }
     match preview::load(&*fs, &place.path, &meta, theme)? {
-        Preview::Picture(data) if ending == "svg" => Ok(Made::Svg(data)),
-        Preview::Picture(data) => match thumbs::decode(&data) {
-            None => Ok(Made::Plain(Preview::None("This picture can't be read"))),
-            Some(picture) => {
-                let (width, height) = (picture.width(), picture.height());
-                let picture = if width > 2400 || height > 2400 { picture.thumbnail(2400, 2400) } else { picture };
-                Ok(Made::Drawn { data: thumbs::raw(picture), width, height })
-            }
-        },
+        Preview::Picture(data) => Ok(Made::Svg(data)),
         other => Ok(Made::Plain(other)),
     }
 }
 
-fn shown(made: Made) -> Shown {
-    match made {
-        Made::Svg(data) => Shown::Svg(Arc::new(Image::from_bytes(ImageFormat::Svg, data))),
-        Made::Drawn { data: (w, h, data), width, height } => match thumbs::picture(w, h, data) {
-            Some(picture) => Shown::Picture { picture, width, height },
-            None => Shown::Text("This picture can't be shown".into()),
-        },
-        Made::Plain(plain) => match plain {
-            Preview::Text { lines, whole } => {
-                Shown::Lines { digits: lines.len().max(1).ilog10() as usize + 1, lines: Rc::new(lines), whole }
+/// Opens a file with what can show it.
+fn look(fs: Arc<dyn yonder_core::Fs>, place: &Location, size: u64, way: Way, asked: &Asked) -> std::io::Result<Made> {
+    let here = place.source == Source::LOCAL;
+    let film = matches!(way, Way::Film | Way::Sound);
+    if film && !here {
+        return Ok(Made::Far { film });
+    }
+    if way == Way::Rows {
+        return Ok(Made::Grid(grid::Read::Text { text: table::Text::open(fs, &place.path, size)?, far: !here }));
+    }
+    if film {
+        let opened = player::open(&place.path)?;
+        // Songs often have a picture.
+        let cover = opened.info.size.is_none().then(|| yonder_media::film::cover(&place.path)).flatten();
+        let cover = cover.and_then(|data| Some(drawn(photo::read(&data).ok()?.usual().within(900).pixels)));
+        return Ok(Made::Film(Box::new(opened), cover));
+    }
+    if !here && size > FROM_SERVER && !asked.whole {
+        return Ok(Made::Far { film });
+    }
+    let whole = |fs: &dyn yonder_core::Fs| {
+        // Only so much at once is asked of a server.
+        let mut data = Vec::with_capacity(size as usize);
+        std::io::Read::read_to_end(&mut std::io::Read::take(fs.reader(&place.path)?, 2 << 30), &mut data)?;
+        std::io::Result::Ok(data)
+    };
+    Ok(match way {
+        Way::Pdf => {
+            let password = asked.password.as_deref();
+            let opened = if here { Pdf::open_file(&place.path, password) } else { Pdf::open(whole(&*fs)?, password) };
+            match opened {
+                Ok(pdf) => Made::Pdf(pdf),
+                Err(Problem::Locked) => Made::Locked { wrong: password.is_some() },
+                Err(Problem::Broken(e)) => return Err(e),
             }
-            Preview::Folder { items, folders, bytes, first } => {
-                let mut about = text::items(items);
-                if folders > 0 {
-                    about += &format!(", {} of them folders", text::count(folders));
-                }
-                if bytes > 0 {
-                    about += &format!(", {} in files", text::size(bytes));
-                }
-                let more = items.saturating_sub(first.len());
-                let rows = first.into_iter().map(|(name, dir)| {
-                    (if dir { Icon::folder } else { icons::of_class(class_of(name.as_bytes())) }, name, String::new())
-                });
-                Shown::Names {
-                    about,
-                    rows: Rc::new(rows.collect()),
-                    more: if more > 0 && items > 60 { more } else { 0 },
-                }
+        }
+        Way::Book => Made::Grid(grid::Read::Book(Box::new(table::Book::open(whole(&*fs)?)?))),
+        Way::Word => Made::Paper(Document::open(whole(&*fs)?)?),
+        Way::Slides => Made::Deck(Slides::open(whole(&*fs)?)?),
+        _ => {
+            let data = whole(&*fs)?;
+            if let Some((frames, size)) = moving(&data) {
+                return Ok(Made::Photo { picture: frames, size, finer: None });
             }
-            Preview::Archive { items, bytes, first, whole } => {
-                let more = items.saturating_sub(first.len());
-                let rows = first.into_iter().map(|(name, size)| {
-                    if name.ends_with('/') {
-                        (Icon::folder, name, String::new())
-                    } else {
-                        (icons::of_class(class_of(name.as_bytes())), name, text::size(size))
-                    }
-                });
-                Shown::Names {
-                    about: match whole {
-                        true => format!("{}, {} unpacked", text::items(items), text::size(bytes)),
-                        // A large one on a server is only read as far as needed for a look.
-                        false => format!("The first {}", text::items(items)),
-                    },
-                    rows: Rc::new(rows.collect()),
-                    more,
-                }
+            let picture = photo::read(&data)?.usual();
+            let size = picture.size();
+            let finer: Option<Finer> = (size.0.max(size.1) > 2400).then(|| {
+                let again = move || Some(drawn(photo::read(&data).ok()?.usual().within(LARGEST).pixels));
+                Box::new(again) as Finer
+            });
+            Made::Photo { picture: drawn(picture.within(2400).pixels), size, finer }
+        }
+    })
+}
+
+/// The pictures of one that moves, if there are several and they aren't too many
+pub fn moving(data: &[u8]) -> Option<(Arc<RenderImage>, (u32, u32))> {
+    use image::AnimationDecoder;
+    use image::codecs::{gif::GifDecoder, webp::WebPDecoder};
+    const MOST: usize = 400 << 20;
+    let read = std::io::Cursor::new(data);
+    let frames = if data.starts_with(b"GIF8") {
+        GifDecoder::new(read).ok()?.into_frames()
+    } else if data.starts_with(b"RIFF") {
+        WebPDecoder::new(read).ok().filter(|d| d.has_animation())?.into_frames()
+    } else {
+        return None;
+    };
+    let (mut all, mut bytes) = (Vec::new(), 0);
+    for frame in frames {
+        let mut frame = frame.ok()?;
+        frame.buffer_mut().as_chunks_mut::<4>().0.iter_mut().for_each(|p| p.swap(0, 2));
+        bytes += frame.buffer().as_raw().len();
+        all.push(frame);
+        if bytes > MOST {
+            break;
+        }
+    }
+    let size = all.first()?.buffer().dimensions();
+    (all.len() > 1).then(|| (Arc::new(RenderImage::new(all)), size))
+}
+
+impl Quick {
+    /// Makes the view for it. From here on it is on the window's own thread.
+    fn shown(&mut self, made: Made, cx: &mut Context<Self>) -> Shown {
+        fn watch<T: 'static>(view: Entity<T>, cx: &mut Context<Quick>) -> (Entity<T>, Option<Subscription>) {
+            // The line above it says which page it is, and so on.
+            let watch = cx.observe(&view, |_, _, cx| cx.notify());
+            (view, Some(watch))
+        }
+        let (shown, watch) = match made {
+            Made::Photo { picture, size, finer } => {
+                (Shown::Photo(cx.new(|cx| PhotoView::new(picture, size, finer, cx))), None)
             }
-            Preview::Bytes(hex) => Shown::Bytes(hex.into()),
-            Preview::Link(target) => Shown::Text(format!("Points to {}, which isn't there", target.display()).into()),
-            Preview::None(why) => Shown::Text(why.into()),
-            Preview::Picture(_) => Shown::Text("This picture can't be shown".into()),
-        },
+            Made::Pdf(pdf) => {
+                let (view, watch) = watch(cx.new(|cx| Pages::new(pdf, cx)), cx);
+                (Shown::Pages(view), watch)
+            }
+            Made::Grid(read) => {
+                let (view, watch) = watch(cx.new(|cx| Grid::new(read, cx)), cx);
+                (Shown::Grid(view), watch)
+            }
+            Made::Paper(document) => (Shown::Paper(cx.new(|cx| Paper::new(document, cx))), None),
+            Made::Deck(slides) => (Shown::Deck(cx.new(|cx| Deck::new(slides, cx))), None),
+            Made::Film(film, cover) => match FilmView::open(*film, cover, self.plays, cx) {
+                Ok(view) => (Shown::Film(view), None),
+                Err(e) => (Shown::Text(e.to_string().into()), None),
+            },
+            Made::Far { film } => (Shown::Far { film }, None),
+            Made::Locked { wrong } => (Shown::Locked { wrong }, None),
+            Made::Svg(data) => (Shown::Svg(Arc::new(Image::from_bytes(ImageFormat::Svg, data))), None),
+            Made::Plain(plain) => (shown_plain(plain), None),
+        };
+        self._watch = watch;
+        shown
+    }
+}
+
+/// Text, folders, archives, and what can only be told
+fn shown_plain(plain: Preview) -> Shown {
+    match plain {
+        Preview::Text { lines, whole } => {
+            Shown::Lines { digits: lines.len().max(1).ilog10() as usize + 1, lines: Rc::new(lines), whole }
+        }
+        Preview::Folder { items, folders, bytes, first } => {
+            let mut about = text::items(items);
+            if folders > 0 {
+                about += &format!(", {} of them folders", text::count(folders));
+            }
+            if bytes > 0 {
+                about += &format!(", {} in files", text::size(bytes));
+            }
+            let more = items.saturating_sub(first.len());
+            let rows = first.into_iter().map(|(name, dir)| {
+                (if dir { Icon::folder } else { icons::of_class(class_of(name.as_bytes())) }, name, String::new())
+            });
+            Shown::Names { about, rows: Rc::new(rows.collect()), more: if more > 0 && items > 60 { more } else { 0 } }
+        }
+        Preview::Archive { items, bytes, first, whole } => {
+            let more = items.saturating_sub(first.len());
+            let rows = first.into_iter().map(|(name, size)| {
+                if name.ends_with('/') {
+                    (Icon::folder, name, String::new())
+                } else {
+                    (icons::of_class(class_of(name.as_bytes())), name, text::size(size))
+                }
+            });
+            Shown::Names {
+                about: match whole {
+                    true => format!("{}, {} unpacked", text::items(items), text::size(bytes)),
+                    // A large one on a server is only read as far as needed for a look.
+                    false => format!("The first {}", text::items(items)),
+                },
+                rows: Rc::new(rows.collect()),
+                more,
+            }
+        }
+        Preview::Bytes(hex) => Shown::Bytes(hex.into()),
+        Preview::Link(target) => Shown::Text(format!("Points to {}, which isn't there", target.display()).into()),
+        Preview::None(why) => Shown::Text(why.into()),
+        Preview::Picture(_) => Shown::Text("This picture can't be shown".into()),
     }
 }
 
@@ -442,6 +763,24 @@ impl Render for Quick {
             }
         }
         let body = self.body(&ui, cx);
+        // A table of text can also be looked at as text, and back.
+        let as_text = self.asked.as_text;
+        let rows = matches!(self.item.as_ref().map(|(p, e)| way(p, e)), Some(Some(Way::Rows))).then(|| {
+            let (which, name) =
+                if as_text { (Icon::grid, "Show it as a table") } else { (Icon::log, "Show it as text") };
+            tool("as-text", which, false, &ui).seen("as-text").aria_label(name).tooltip(tip(name)).on_click(
+                cx.listener(|this, _, _, cx| {
+                    this.asked.as_text = !this.asked.as_text;
+                    this.load(false, cx);
+                }),
+            )
+        });
+        let can_edit = self.item.as_ref().is_some_and(|(place, entry)| {
+            let texts = matches!(self.shown, Some(Shown::Lines { .. }));
+            !entry.is_dir()
+                && (texts || !matches!(way(place, entry), None | Some(Way::Pdf | Way::Book | Way::Word | Way::Slides)))
+        });
+        let edit = can_edit.then(|| crate::widgets::command_tool("edit", Icon::pencil, false, true, &ui).seen("edit"));
         let (name, mark) = match &self.item {
             Some((place, entry)) => {
                 let class = class(place, entry);
@@ -468,7 +807,9 @@ impl Render for Quick {
                     .border_color(ui.border)
                     .children(mark)
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name))
-                    .child(div().flex_none().text_size(ui.small()).text_color(ui.muted).child(self.about())),
+                    .child(div().flex_none().text_size(ui.small()).text_color(ui.muted).child(self.about(cx)))
+                    .children(rows)
+                    .children(edit),
             )
             .child(div().relative().flex_1().min_h_0().child(body).when(self.busy, |d| {
                 d.child(div().absolute().top_0().left_0().w_full().h(px(2.)).child(running(

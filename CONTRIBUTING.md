@@ -21,6 +21,7 @@ lists the packages for Debian.
     mise run tour       # walk through the real window, off screen (Mac)
     mise run test-ssh   # against a throwaway server (needs Docker)
     mise run test-places # against throwaway containers and storage (needs Docker)
+    mise run test-share # sharing between made-up computers (needs Docker, after test-linux)
     mise run test-linux # build and test in a Linux container (needs Docker)
     mise run bench      # times for listing, sorting, searching and copying
     mise run package    # the release package in build/
@@ -39,7 +40,7 @@ The tests on a Mac also run in a sandbox that can't write anywhere else. Please 
 ## Before you open a pull request
 
 - `mise run test`, `mise run check` and `mise run tour` pass, and `mise run test-ssh` and `mise run test-places` if it touches
-  servers, containers or storage.
+  servers, containers or storage, or `mise run test-share` for sharing.
 - New behaviour has a test. For anything that writes or deletes, also test what must *not* happen.
 - Anything slow runs away from the window's thread. A frame has eight milliseconds.
 - Every action has a command in `commands.rs`, so it can be found by typing and given a key.

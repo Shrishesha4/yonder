@@ -38,6 +38,7 @@ commands! {
     QuickLook "quick_look" "Files" "Quick look" Files ["space"] ["space"],
     FullQuickLook "full_quick_look" "Files" "Quick look with the system's viewer" Files ["alt-space"] [],
     Edit "edit" "Files" "Edit" Files ["cmd-e" "f4"] ["ctrl-e" "f4"],
+    EditOutside "edit_outside" "Files" "Edit in another program" Files ["cmd-shift-e"] ["ctrl-shift-e"],
     Rename "rename" "Files" "Rename" Files ["f2" "shift-enter"] ["f2"],
     RenameMany "rename_many" "Files" "Rename several at once" Files ["cmd-shift-r"] ["ctrl-shift-r"],
     NewFolder "new_folder" "Files" "New folder" Yonder ["cmd-shift-n"] ["ctrl-shift-n"],
@@ -52,6 +53,8 @@ commands! {
     CopyPath "copy_path" "Files" "Copy path" Files ["cmd-alt-c"] ["ctrl-alt-c"],
     Extract "extract" "Files" "Unpack" Files ["cmd-alt-e"] ["ctrl-alt-e"],
     Compress "compress" "Files" "Pack into an archive" Files ["cmd-alt-a"] ["ctrl-alt-a"],
+    Convert "convert" "Files" "Convert or compress" Files ["cmd-alt-k"] ["ctrl-alt-k"],
+    SendTo "send_to" "Files" "Send to a friend" Files ["cmd-shift-s"] ["ctrl-shift-s"],
     PickColour "colour" "Files" "Give a colour" Files ["cmd-alt-l"] ["ctrl-alt-l"],
     EditNote "note" "Files" "Write a note" Files ["cmd-alt-o"] ["ctrl-alt-o"],
     Trash "trash" "Files" "Move to the trash" Files ["cmd-backspace"] ["delete"],
@@ -100,6 +103,7 @@ commands! {
     Compare "compare" "Tools" "Compare two folders" Yonder ["cmd-shift-c"] ["ctrl-shift-c"],
     DiskMap "disk_map" "Tools" "See what fills this folder" Yonder ["cmd-shift-m"] ["ctrl-shift-m"],
     Duplicates "duplicates" "Tools" "Find duplicates below this folder" Yonder ["cmd-shift-u"] ["ctrl-shift-u"],
+    Friends "friends" "Tools" "Friends and sharing" Yonder ["cmd-alt-s"] ["ctrl-alt-s"],
     OwnCommands "own_commands" "Tools" "Your own commands" Yonder [] [],
 
     SaveView "save_view" "Places" "Save this view" Yonder ["cmd-shift-d"] ["ctrl-shift-d"],
@@ -115,6 +119,7 @@ commands! {
     NewWindow "new_window" "Window" "New window" Yonder ["cmd-n"] ["ctrl-n"],
     Commands "commands" "Window" "All commands" Yonder ["cmd-shift-p" "cmd-k"] ["ctrl-shift-p" "ctrl-k"],
     Settings "settings" "Window" "Settings" Yonder ["cmd-,"] ["ctrl-,"],
+    SharingSettings "sharing_settings" "Window" "Sharing settings" Yonder [] [],
     Storage "storage" "Window" "Caches and storage" Yonder [] [],
     Shortcuts "shortcuts" "Window" "Keyboard shortcuts" Yonder ["cmd-/"] ["ctrl-/"],
     Welcome "welcome" "Window" "Access and new versions" Yonder [] [],
@@ -193,6 +198,12 @@ impl Command {
     }
 }
 
+/// A key for one of the editors, where the person can't change it
+pub fn key(stroke: &str, action: Box<dyn Action>, context: &str, cx: &App) -> KeyBinding {
+    let context = Rc::new(KeyBindingContextPredicate::parse(context).expect("a context"));
+    KeyBinding::load(stroke, action, Some(context), false, None::<SharedString>, cx).expect("a key")
+}
+
 /// Whether keys are written so that they can be used.
 pub fn is_shortcut(keys: &str, cx: &App) -> bool {
     KeyBinding::load(keys, Box::new(Cancel), None, false, None::<SharedString>, cx).is_ok()
@@ -203,6 +214,8 @@ pub fn bind(settings: &yonder_core::config::Settings, cx: &mut App) -> Vec<Strin
     let (own, vim) = (&settings.keys, settings.vim_keys);
     let mut problems = Vec::new();
     let mut keys = crate::input::keys();
+    keys.extend(crate::editor::keys(cx));
+    keys.extend(crate::retouch::keys(cx));
     let context = |text: &str| Rc::new(KeyBindingContextPredicate::parse(text).expect("a context"));
     let mut add = |stroke: &str, action: Box<dyn Action>, place: &str, cx: &App| {
         let place: Rc<KeyBindingContextPredicate> = context(place);

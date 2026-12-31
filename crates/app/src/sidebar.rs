@@ -4,10 +4,11 @@ use crate::folder_view::{Dragged, drop_target};
 use crate::icons::{Icon, icon};
 use crate::menu::{self, Item};
 use crate::pane::{icon_of, mark_of};
+use crate::sharing;
 use crate::shell::Shell;
-use crate::state::{Tone, change_places, change_settings, off, toast, yonder};
+use crate::state::{Tone, Yonder, change_places, change_settings, off, toast, yonder};
 use crate::style::{Ui, ui};
-use crate::widgets::{command_tool, scrollbar, tip, tool};
+use crate::widgets::{Seen, command_tool, scrollbar, tip, tool};
 use gpui::{prelude::*, *};
 use std::rc::Rc;
 use yonder_core::config::View;
@@ -338,6 +339,44 @@ impl Sidebar {
     }
 
     /// The colours that are in use
+    /// Friends to drop files on
+    fn friends(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let friends = yonder(cx).sharing.read(cx).friends();
+        let rows = friends.into_iter().enumerate().map(|(at, person)| {
+            let (id, name) = (person.id, sharing::name_of(&person));
+            let there = person.there || person.nearby;
+            let color = ui.accent.opacity(0.22);
+            div()
+                .id(("friend", at))
+                .role(Role::ListItem)
+                .aria_label(if there { format!("{name}, there now") } else { name.clone() })
+                .flex()
+                .items_center()
+                .gap(ui.px(8.))
+                .h(ui.row)
+                .px(ui.px(8.))
+                .rounded(ui.inner())
+                .hover(|d| d.bg(ui.hover))
+                .child(sharing::constellation(&id, ui.px(16.), if there { ui.accent } else { ui.muted }))
+                .child(div().flex_1().min_w_0().truncate().when(!there, |d| d.text_color(ui.muted)).child(name))
+                .when(there, |d| d.child(div().flex_none().size(ui.px(7.)).rounded_full().bg(ui.success)))
+                .seen(&format!("friend-{at}"))
+                .tooltip(tip("Drop files here to send them"))
+                .drag_over::<Dragged>(move |d, _, _, _| d.bg(color))
+                .drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(color))
+                .on_drop::<Dragged>(move |_, _, cx| {
+                    let items = std::mem::take(&mut cx.global_mut::<Yonder>().dragged);
+                    sharing::send(id, items.to_vec(), cx);
+                })
+                .on_drop::<ExternalPaths>(move |paths, _, cx| {
+                    sharing::send(id, paths.paths().iter().map(Location::local).collect(), cx)
+                })
+                .on_click(|_, window, cx| crate::people::open(Vec::new(), window, cx))
+                .into_any_element()
+        });
+        rows.collect()
+    }
+
     fn tags(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let row = |colour: Colour| {
             let count = yonder(cx).tags.with_colour(colour).len();
@@ -470,7 +509,7 @@ impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = ui(cx);
         let (favourites, views, disks) = (self.favourites(&ui, cx), self.views(&ui, cx), self.disks(&ui, cx));
-        let tags = self.tags(&ui, cx);
+        let (tags, friends) = (self.tags(&ui, cx), self.friends(&ui, cx));
         let servers = self.servers(&ui, cx);
         let save = command_tool("save_view", Icon::plus, false, true, &ui).size(ui.px(20.)).into_any_element();
         let more = tool("more-places", Icon::plus, false, &ui)
@@ -545,6 +584,7 @@ impl Render for Sidebar {
                     .child(favourites_area)
                     .child(self.section("Saved views", Some(save), views, &ui))
                     .child(self.section("Servers", Some(more), servers, &ui))
+                    .when(!friends.is_empty(), |d| d.child(self.section("Friends", None, friends, &ui)))
                     .when(!tags.is_empty(), |d| d.child(self.section("Colours", None, tags, &ui)))
                     .child(self.section("Disks", None, disks, &ui)),
             )
@@ -555,6 +595,7 @@ impl Render for Sidebar {
                     .flex_none()
                     .gap_1()
                     .p_2()
+                    .child(command_tool("friends", Icon::people, false, true, &ui).seen("friends"))
                     .child(command_tool("settings", Icon::gear, false, true, &ui))
                     .child(command_tool("storage", Icon::gauge, false, true, &ui))
                     .child(command_tool("shortcuts", Icon::keyboard, false, true, &ui)),

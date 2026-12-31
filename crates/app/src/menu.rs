@@ -3,6 +3,7 @@
 use crate::commands::{self, *};
 use crate::folder::Folder;
 use crate::icons::{Icon, icon};
+use crate::look::{Way, way};
 use crate::shell::Shell;
 use crate::state::{set_tag, yonder};
 use crate::style::ui;
@@ -14,7 +15,7 @@ use yonder_core::archive::is_archive;
 use yonder_core::config::Layout;
 use yonder_core::sort::SortKey;
 use yonder_core::tags::Colour;
-use yonder_core::{Location, Source};
+use yonder_core::{Entry, Location, Source};
 
 type Run = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -275,6 +276,11 @@ pub fn for_files(folder: &Folder, at: Point<Pixels>, window: &mut Window, cx: &m
     if one && !entry.is_dir() && !place.source.is_storage() {
         items.push(Item::command("follow", Icon::log));
     }
+    let made = |(p, e): &(Location, Entry)| matches!(way(p, e), Some(Way::Picture | Way::Film | Way::Sound));
+    if chosen.iter().any(made) {
+        items.push(Item::command("convert", Icon::convert));
+    }
+    items.push(Item::command("send_to", Icon::people));
     items.push(Item::command("info", Icon::info));
     items.push(Item::Line);
     items.push(Item::command("cut", Icon::cut));

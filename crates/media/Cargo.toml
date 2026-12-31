@@ -1,0 +1,42 @@
+[package]
+name = "yonder-media"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pictures, films, PDFs, tables and Office documents: showing, changing and converting them"
+
+[dependencies]
+yonder-core.workspace = true
+image.workspace = true
+crossbeam-channel.workspace = true
+encoding_rs = "0.8"
+memchr = "2"
+serde_json.workspace = true
+calamine = "0.41"
+fast_image_resize = { version = "6", features = ["rayon"] }
+hayro = "0.10"
+jpeg-encoder = "0.7"
+moxcms = "0.8"
+oxipng = { version = "10", default-features = false, features = ["parallel", "zopfli"] }
+quick-xml = "0.43"
+ravif = { version = "0.13", default-features = false, features = ["threading"] }
+rayon = "1"
+webp = { version = "0.3", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-media", "objc2-core-video"] }
+objc2-avf-audio = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-core-video = "0.3"
+objc2-foundation = "0.3"
+objc2-image-io = "0.3"
+
+[dev-dependencies]
+tempfile.workspace = true

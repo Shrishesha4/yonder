@@ -2,6 +2,7 @@
 
 use crate::folder::Folder;
 use crate::jobs::Jobs;
+use crate::sharing::Sharing;
 use crate::shell::Shell;
 use crate::style;
 use futures::StreamExt;
@@ -114,6 +115,7 @@ pub struct Yonder {
     /// What is being dragged from one of our windows
     pub dragged: Rc<Vec<Location>>,
     pub jobs: Entity<Jobs>,
+    pub sharing: Entity<Sharing>,
     pub toasts: Vec<Toast>,
     pub closed: Vec<View>,
     pub shells: Vec<(AnyWindowHandle, WeakEntity<Shell>)>,
@@ -174,6 +176,7 @@ pub fn start(cx: &mut App) {
     let (changes, mut changed) = unbounded::<HashSet<PathBuf>>();
     let watch = Watch::new(move |dirs| _ = changes.unbounded_send(dirs)).ok();
     let jobs = cx.new(|_| Jobs::default());
+    let sharing = cx.new(|_| Sharing::new());
     let folders = Folders::new(settings.cache.folders_mb as usize * 1_000_000);
     let hosts = if settings.ssh.enabled { ssh::hosts(&config::ssh_config(&settings)) } else { Vec::new() };
     let themes = Rc::new(theme::all());
@@ -194,6 +197,7 @@ pub fn start(cx: &mut App) {
         clip: None,
         dragged: Rc::default(),
         jobs,
+        sharing,
         toasts: Vec::new(),
         closed: Vec::new(),
         shells: Vec::new(),
@@ -234,6 +238,7 @@ pub fn start(cx: &mut App) {
     })
     .detach();
     crate::jobs::recall(cx);
+    crate::sharing::follow_settings(None, cx);
     tidy_caches(cx);
 }
 
@@ -369,6 +374,7 @@ fn settings_changed(old: &Settings, cx: &mut App) {
     if settings.ssh != old.ssh {
         y.hosts = if settings.ssh.enabled { ssh::hosts(&config::ssh_config(&settings)) } else { Vec::new() };
     }
+    crate::sharing::follow_settings(Some(old), cx);
     if settings.theme != old.theme || settings.look != old.look {
         restyle(cx);
     }

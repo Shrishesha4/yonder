@@ -1,6 +1,9 @@
 //! A walk through the real window without showing it: presses keys, checks what happened, and saves pictures.
 //! `packaging/tour.sh` runs it on a made-up home folder, and nothing else should.
 
+mod media;
+mod sharing;
+
 use crate::compare_view::Compare;
 use crate::contents::Contents;
 use crate::disk_map::DiskMap;
@@ -42,6 +45,13 @@ impl Tour {
         let start = Instant::now();
         let mut last = start;
         loop {
+            // macOS's own player works on this thread while nothing else does.
+            // SAFETY: only lets the system do what is waiting.
+            #[cfg(target_os = "macos")]
+            unsafe {
+                use objc2_core_foundation::{CFRunLoop, kCFRunLoopDefaultMode};
+                CFRunLoop::run_in_mode(kCFRunLoopDefaultMode, 0.001, true);
+            }
             std::thread::sleep(Duration::from_millis(4));
             let now = Instant::now();
             self.cx.advance_clock(now - last);
@@ -182,15 +192,19 @@ impl Tour {
         }
     }
 
+    fn draw(&mut self) {
+        self.with(|_, window, cx| {
+            window.refresh();
+            window.defer(cx, |window, cx| window.draw(cx).clear(cx));
+        });
+    }
+
     fn picture(&mut self, name: &str) {
         let window = self.any();
         // Movements only go on when something is drawn, and nobody draws a window that can't be seen.
         for _ in 0..8 {
             self.wait(60);
-            self.with(|_, window, cx| {
-                window.refresh();
-                window.defer(cx, |window, cx| window.draw(cx).clear(cx));
-            });
+            self.draw();
         }
         match self.cx.capture_screenshot(window) {
             Ok(picture) => picture.save(self.out.join(format!("{name}.png"))).expect("saves a picture"),
@@ -270,8 +284,12 @@ pub fn run(out: PathBuf) -> i32 {
     t.wait(300);
     // Each group can run by itself, so that several can at the same time.
     let group = std::env::var("GROUP").unwrap_or_default();
-    let all: [(&str, Part); 9] = [
+    let all: [(&str, Part); 13] = [
         ("looking", looking),
+        ("viewing", media::viewing),
+        ("editing", media::editing),
+        ("making", media::making),
+        ("sharing", sharing::sharing),
         ("moving", moving),
         ("working", working),
         ("settings", settings),
@@ -1435,7 +1453,7 @@ fn servers(t: &mut Tour, home: &Path) {
         t.wait(2000);
         t.see("the rights are given back by themselves", &given_back);
         // In both halves, as administrator, and hardly any room
-        t.go(&home.join("Projects"));
+        t.go(home.join("Projects"));
         t.keys("cmd-\\");
         show(t, "bob", "/srv/lighthouse");
         t.see("the server is in one half", &at("bob", "/srv/lighthouse"));
@@ -1647,6 +1665,9 @@ fn pictures(t: &mut Tour, home: &Path) {
             shell.prefs.as_ref().expect("the settings").read(cx).scroll.set_offset(point(px(0.), px(-548.)))
         });
         t.picture("docs-themes");
+        t.keys("escape");
+        media::for_docs(t, home);
+        sharing::for_docs(t, home);
     });
 }
 

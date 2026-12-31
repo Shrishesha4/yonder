@@ -46,6 +46,8 @@ enum What {
         button: SharedString,
         danger: bool,
         yes: Option<Yes>,
+        /// Another way to go on
+        other: Option<(SharedString, Yes)>,
     },
     Name {
         title: SharedString,
@@ -141,9 +143,23 @@ impl Dialog {
                 button: button.into(),
                 danger,
                 yes: Some(Box::new(yes)),
+                other: None,
             },
             cx,
         )
+    }
+
+    /// Two ways to go on
+    pub fn either(
+        title: SharedString,
+        text: SharedString,
+        main: (&'static str, Yes),
+        other: (&'static str, Yes),
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (button, yes) = (main.0.into(), Some(main.1));
+        let other = Some((other.0.into(), other.1));
+        Self::build(What::Confirm { title, text, button, danger: false, yes, other }, cx)
     }
 
     pub fn name(
@@ -163,6 +179,26 @@ impl Dialog {
         let what = What::Name {
             title: title.into(),
             button: button.into(),
+            input: input.clone(),
+            optional: false,
+            then: Some(Box::new(then)),
+        };
+        let mut this = Self::build(what, cx);
+        this.enter_submits(&input, window, cx);
+        this
+    }
+
+    /// For the password of a file.
+    pub fn password(
+        title: impl Into<SharedString>,
+        then: impl FnOnce(String, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| Input::new("Password", "Password", window, cx).secret());
+        let what = What::Name {
+            title: title.into(),
+            button: "Open".into(),
             input: input.clone(),
             optional: false,
             then: Some(Box::new(then)),
@@ -310,6 +346,15 @@ impl Dialog {
             }
             What::Clash { .. } => return,
             What::Info(_) => {}
+        }
+        cx.emit(Closed);
+    }
+
+    fn pick_other(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let What::Confirm { other, .. } = &mut self.what
+            && let Some((_, other)) = other.take()
+        {
+            window.defer(cx, other);
         }
         cx.emit(Closed);
     }
@@ -645,11 +690,22 @@ impl Render for Dialog {
             What::Ssh { question, input, .. } => self.ssh(question, input, window, &ui, cx),
             What::Clash { clash, all, .. } => self.clash(clash, *all, &ui, cx),
             What::Admin { needs, .. } => self.admin(needs, &ui, cx),
-            What::Confirm { title, text, button, danger, .. } => {
+            What::Confirm { title, text, button: name, danger, other, .. } => {
                 let (which, color) = if *danger { (Icon::trash, ui.danger) } else { (Icon::info, ui.accent) };
+                let buttons = self.buttons(name.clone(), if *danger { Look::Danger } else { Look::Main }, &ui, cx);
+                let other = other.as_ref().map(|(name, _)| {
+                    let pick = cx.listener(|this, _, window, cx| this.pick_other(window, cx));
+                    div()
+                        .flex_1()
+                        .flex()
+                        .child(button("other", name.clone(), Look::Plain, &ui).seen("other").on_click(pick))
+                });
                 self.frame(which, color, title.clone(), &ui)
                     .child(div().text_color(ui.muted).child(text.clone()))
-                    .child(self.buttons(button.clone(), if *danger { Look::Danger } else { Look::Main }, &ui, cx))
+                    .child(match other {
+                        Some(other) => div().flex().items_center().pt_1().child(other).child(buttons.pt_0()),
+                        None => buttons,
+                    })
             }
             What::Name { title, button, input, .. } => {
                 let focused = input.focus_handle(cx).is_focused(window);

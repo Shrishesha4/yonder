@@ -1,5 +1,23 @@
 # Changes
 
+## 0.3.0-alpha.1 (2026-12-31)
+
+Look into almost anything, change it in place, and send it to friends.
+
+- Quick look for PDFs, films and sounds, spreadsheets and `.csv`, Word and PowerPoint files, and for more kinds of pictures. Films
+  play, text in PDFs and cells in tables can be copied, and all of them can be made larger
+- “Edit” now opens Yonder's own editors. <kbd>Cmd+Shift+E</kbd> or <kbd>Ctrl+Shift+E</kbd> opens your other program as before
+  - for text and code, with colours, find and replace, also on servers and with administrator rights
+  - for pictures: cut, turn, level, light and colours
+  - for films and sounds: take a part out, without losing quality if you like
+- Convert and compress pictures, films and sounds, many at once, also down to a size you name
+- Sharing: send files straight to a friend's Yonder, encrypted. It is off until you turn it on
+  - you are a random star and constellation, and people nearby only see you while you let them
+  - friends are made with a yes from both, by comparing three stars or with an invitation
+  - nothing is written before you accept it, and transfers that break off go on where they were
+  - friends in other networks need a small relay server of your own. No company's servers are used
+- On a Mac, WebM, MKV, MP3 and WAV need `ffmpeg`. On Linux, all films and sounds do
+
 ## 0.2.0-alpha.2 (2026-12-31)
 
 - If you don't have the rights for something, Yonder offers to do it as administrator: copying, moving, deleting, renaming, new

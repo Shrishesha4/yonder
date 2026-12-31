@@ -56,6 +56,12 @@ what was open last, and `themes/` the themes you added. A file may be a link int
   },
   "storage": [],               // S3, R2 and others, see docs/servers.md
   "read_only": [],             // places Yonder must not change, such as "ssh://harbor"
+  "sharing": {
+    "enabled": false,          // send files straight to friends, see docs/sharing.md
+    "relay": null,             // your own relay server, for friends in other networks
+    "certificate": null,       // a file, if that server has a certificate of its own making
+    "folder": null             // where received files go, else Downloads
+  },
   "cache": {
     "folders_mb": 64,
     "thumbnails_mb": 256,
@@ -64,7 +70,8 @@ what was open last, and `themes/` the themes you added. A file may be a link int
   },
   "apps": {
     "terminal": null,
-    "editor": null
+    "editor": null,
+    "edit_here": true          // texts, pictures and films open in Yonder's own editors
   },
   "commands": [],              // your own, see below
   "keys": {},

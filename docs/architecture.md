@@ -1,9 +1,12 @@
 # How it works
 
-Two crates. `yonder-core` knows files and nothing about windows. `yonder` is the window, made with
-[GPUI](https://crates.io/crates/gpui), which draws with the graphics card.
+Four crates. `yonder-core` knows files, `yonder-media` knows what is inside of them, `yonder-share` knows friends, and none of
+these knows anything about windows. `yonder` is the window, made with [GPUI](https://crates.io/crates/gpui), which draws with the
+graphics card.
 
-    crates/core       files here and on servers, sorting, searching, copying, themes, settings
+    crates/core       files here and on servers, sorting, searching, copying, editing text, themes, settings
+    crates/media      pictures, films, PDFs, tables and Office documents: showing, changing and converting them
+    crates/share      friends, and sending files straight to them
     crates/app        the window
     packaging         scripts for tests and packages
     docs              what you are reading
@@ -63,6 +66,30 @@ When `ssh` needs an answer, it runs a helper program (`SSH_ASKPASS`). That is Yo
 passes the question to the window through a private socket with a secret known only to the two. No password is ever written
 down or put on a command line.
 
+## What is inside of files
+
+[`crates/media`](../crates/media/src) reads everything itself, or lets the system do it where that is quicker: on a Mac, films,
+HEIC, raw pictures and PDFs. `ffmpeg` is used as a separate program, if it is installed. Nothing in here changes an original: each step
+writes a new file, and [`make.rs`](../crates/app/src/make.rs) gives it a free name.
+
+Text is edited in a [`Buffer`](../crates/core/src/edit.rs), which remembers how the file was written, so that saving
+changes only what the person changed.
+
+## Sharing
+
+[`crates/share`](../crates/share/src) uses [iroh](https://github.com/n0-computer/iroh): encrypted connections (QUIC) between two
+keys, with a direct way found through routers where there is one. All of its usual helpers are off: its makers' relay and name
+servers, public name servers, and opening ports at the router. `net.rs` has the only place where a connection starts.
+
+- **A stranger** can say one small thing (4 kB), and only while the person wants to be seen, or with an invitation. Everything
+  else needs a friend's key.
+- **Three stars.** Both sides pick a number and show a seal of it first, then the number. The stars come from both numbers and
+  both keys, so nobody between the two can make them match.
+- **An offer** is a list, and what arrives has to be that list. The one who receives asks for each file, so a transfer goes
+  on by asking for the rest. Little files come in bundles, because each question takes a round trip.
+- **Arriving files** get into a hidden folder first (`.yonder-…`), and to their real names at the end. Names are checked, and nothing
+  can end up outside.
+
 ## The window
 
 The thread that draws does nothing else. Reading, sorting large folders, searching, decoding pictures and copying happen on
@@ -77,6 +104,9 @@ others, and report back. If you open another folder before the first has arrived
 - `complaints.rs`: errors from the drawing libraries go to the terminal, more of them with `YONDER_LOG=info`
 - `sheet.rs`: the frame for the larger tools, each in a file of its own: `contents.rs` (search inside files), `names.rs`,
   `log_view.rs`, `compare_view.rs`, `disk_map.rs`, `twins.rs`, `accounts.rs` (adding storage) and `welcome.rs`
+- `grid.rs`, `pages.rs`, `paper.rs`, `film_view.rs`, `photo_view.rs`: tables, PDFs, documents, films and pictures in quick look
+- `editor.rs`, `retouch.rs`, `trim.rs`, `convert.rs`: changing text, pictures and films, and turning them into something else
+- `sharing.rs`, `people.rs`: what friends want, and the sheet with them
 - `prefs.rs`: the settings
 - `commands.rs`: every action with its name and keys. Menus, the command list and [the documentation](shortcuts.md) are made
   from it
@@ -99,6 +129,8 @@ and what is in the system's cache folders, without Apple's.
 - **`packaging/test-ssh.sh`** starts a real SSH server in Docker, with users who need a password for signing in and for
   `sudo`. It also breaks connections, and slows them down.
 - **`packaging/test-places.sh`** does the same with containers and a storage server, all of them made for the test.
+- **`packaging/test-share.sh`** sends files between made-up computers in a container without any network: next to each other,
+  behind two kinds of routers, over long and bad lines. It records every packet, and fails if anyone else is contacted.
 - **The tour** (`crates/app/src/tour.rs`) opens the real window off screen, presses keys, checks what happened to the files,
   and saves pictures.
 - **`packaging/test-linux.sh`** builds for Linux in a container and uses the program on a virtual screen.

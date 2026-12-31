@@ -3,6 +3,7 @@
 use crate::style::ui;
 use gpui::{prelude::*, *};
 use std::ops::Range;
+use yonder_core::text::is_mark;
 
 actions!(
     input,
@@ -302,10 +303,6 @@ impl Input {
             cx.write_to_clipboard(ClipboardItem::new_string(self.text[self.selected.clone()].to_string()));
         }
     }
-}
-
-fn is_mark(c: char) -> bool {
-    matches!(c, '\u{300}'..='\u{36f}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}' | '\u{1f3fb}'..='\u{1f3ff}' | '\u{20d0}'..='\u{20ff}')
 }
 
 impl EntityInputHandler for Input {

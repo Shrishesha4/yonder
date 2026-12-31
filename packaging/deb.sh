@@ -30,13 +30,16 @@ Maintainer: Shrishesha4 <Shrishesha4@users.noreply.github.com>
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
 Depends: $needs, libvulkan1, libwayland-client0
 Recommends: mesa-vulkan-drivers | vulkan-icd, openssh-client, git, sudo, xdg-utils
+Suggests: ffmpeg
 Section: utils
 Priority: optional
 Homepage: https://github.com/Shrishesha4/yonder
 Description: fast file explorer for this computer and your servers
  Yonder shows the files on this computer, on servers over SSH, in containers
  and in S3 storage in the same way. It copies between them, searches inside
- files, compares folders and follows logs, all from the keyboard.
+ files, compares folders and follows logs, all from the keyboard. It shows,
+ edits and converts pictures, films and documents, and sends files straight
+ to friends.
 CONTROL
 find "$root" -type d -exec chmod 755 {} +
 dpkg-deb --root-owner-group -Zxz --build "$root" "$package" >/dev/null

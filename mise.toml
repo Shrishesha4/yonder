@@ -28,6 +28,10 @@ run = "packaging/test-ssh.sh"
 description = "Tests against throwaway containers and a throwaway storage server"
 run = "packaging/test-places.sh"
 
+[tasks.test-share]
+description = "Sharing between made-up computers in a container without any network"
+run = "packaging/test-share.sh"
+
 [tasks.test-linux]
 description = "Build and test in a Linux container"
 run = "packaging/test-linux.sh"

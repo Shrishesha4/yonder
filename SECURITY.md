@@ -13,6 +13,7 @@ These are especially welcome:
 - a server, or a file with a crafted name or content, that makes Yonder run something or write outside the chosen folder
 - administrator rights that last longer than shown
 - anything that changes on a server that is set to read-only
+- a file that arrives without having been accepted, or anyone who becomes a friend without a yes from both
 
 ## What Yonder does
 
@@ -25,7 +26,12 @@ These are especially welcome:
   tab you switched it on in. The rest of Yonder keeps your usual rights.
 - **Copies of server files.** Files you open from a server are kept in Yonder's cache folder, readable only by you, for a week
   or until you empty it.
-- **Internet.** Yonder contacts nothing by itself. Searching for themes asks open-vsx.org, and only if you switch it on, GitHub is
+- **Sharing** is off until you turn it on. Then Yonder waits for connections on one port. Everything is encrypted between the two
+  computers, only friends can offer files, and nothing is written before you accept it, unless you said so for that friend.
+  [What others can see](docs/sharing.md#what-others-can-see) has the rest.
+- **Pictures, films and documents** are only read, never run: no macros, no scripts, nothing is loaded from the internet. On
+  a Mac, the system reads some of them. If `ffmpeg` is installed, it is started for films.
+- **Internet.** Yonder contacts nothing by itself, apart from friends and your own relay server once sharing is on. Searching for themes asks open-vsx.org, and only if you switch it on, GitHub is
   asked once a day for a new version. Neither is told anything about you. Themes are data: no code in them is run. Yonder never
   downloads or installs an update.
 - **Keys for storage** are in the key store of your system, or stay in `~/.aws/credentials`. They are never written to Yonder's

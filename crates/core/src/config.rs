@@ -48,6 +48,7 @@ pub struct Settings {
     pub storage: Vec<Storage>,
     /// Places where Yonder must not change anything, such as `ssh://harbor`.
     pub read_only: Vec<Location>,
+    pub sharing: Sharing,
     pub cache: Limits,
     pub apps: Apps,
     /// The person's own commands for the selected files.
@@ -58,6 +59,20 @@ pub struct Settings {
     pub vim_keys: bool,
     /// Ask GitHub once a day whether there is a new version.
     pub look_for_updates: bool,
+}
+
+/// Sending files straight to friends
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sharing {
+    /// Before this is on, Yonder neither listens nor looks for anyone.
+    pub enabled: bool,
+    /// The person's own relay server, for friends who aren't on the same network. No other server is ever used.
+    pub relay: Option<String>,
+    /// A file with the certificate that vouches for that server, if it isn't from one of the usual companies
+    pub certificate: Option<PathBuf>,
+    /// Where received files go. None is the folder for downloads.
+    pub folder: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -245,13 +260,21 @@ impl Default for Limits {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Apps {
     /// None is the system's usual terminal.
     pub terminal: Option<String>,
     /// None is the app the system would use.
     pub editor: Option<String>,
+    /// Texts, pictures and films open in Yonder's own editors.
+    pub edit_here: bool,
+}
+
+impl Default for Apps {
+    fn default() -> Self {
+        Self { terminal: None, editor: None, edit_here: true }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

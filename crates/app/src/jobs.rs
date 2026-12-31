@@ -35,6 +35,8 @@ pub struct Job {
     pub unfinished: Option<Unfinished>,
     /// What an administrator could still do, if the person said not now
     pub refused: Option<Order>,
+    /// Makes new files. Then the ticker counts to a thousand for each of them, and not bytes.
+    makes: bool,
 }
 
 /// How to do a piece of work
@@ -95,6 +97,10 @@ impl Job {
         let p = &self.progress;
         let (bytes, all) = (p.ticker.bytes.load(Relaxed), p.total_bytes.load(Relaxed));
         let (files, all_files) = (p.files.load(Relaxed), p.total_files.load(Relaxed));
+        if self.makes {
+            let done = files as f64 + (bytes as f64 / 1000.).min(1.);
+            return (all_files > 0).then(|| (done / all_files as f64).clamp(0., 1.) as f32);
+        }
         if p.counting.load(Relaxed) || (all == 0 && all_files == 0) {
             return None;
         }
@@ -113,7 +119,7 @@ impl Job {
         if self.ended.is_some() {
             let mut out = if self.stopped { "Stopped after ".to_string() } else { String::new() };
             out += &text::items(files);
-            if bytes > 0 {
+            if bytes > 0 && !self.makes {
                 out += &format!(", {}", text::size(bytes));
             }
             if !self.problems.is_empty() {
@@ -123,6 +129,19 @@ impl Job {
         }
         if let Some(note) = p.note.lock().clone() {
             return note;
+        }
+        if self.makes
+            && let Some(part) = self.part()
+        {
+            let mut out = format!("{} %", (part * 100.) as u32);
+            if all_files > 1 {
+                out = format!("{} of {}, {out}", text::count(files + 1), text::count(all_files));
+            }
+            let passed = self.started.elapsed().as_secs_f64();
+            if passed > 3. && part > 0.02 {
+                out += &format!(", {} left", span(passed * (1. / part as f64 - 1.)));
+            }
+            return out;
         }
         if all == 0 {
             return if all_files > 1 {
@@ -201,6 +220,7 @@ impl Jobs {
             journal: None,
             unfinished: None,
             refused: None,
+            makes: false,
         });
         let idle = |j: &Job| !j.is_running() && j.unfinished.is_none();
         if self.list.iter().filter(|j| idle(j)).count() > 20
@@ -512,6 +532,43 @@ pub fn start_how(order: Order, how: How, cx: &mut App) {
     .detach();
 }
 
+/// Makes new files, and shows how it goes. The work tells what came out of it, and how to say that.
+pub fn start_making(
+    title: String,
+    files: usize,
+    changed: Vec<Location>,
+    work: impl FnOnce(&Hub, &Progress) -> (Outcome, String) + Send + 'static,
+    then: impl FnOnce(&Outcome, &mut App) + 'static,
+    cx: &mut App,
+) {
+    let progress = Arc::new(Progress::default());
+    progress.total_files.store(files as u64, Relaxed);
+    let (jobs, hub) = (yonder(cx).jobs.clone(), yonder(cx).hub.clone());
+    let id = jobs.update(cx, |jobs, cx| {
+        let job = jobs.add(title, changed.first().cloned(), progress.clone());
+        job.makes = true;
+        let id = job.id;
+        jobs.tick(cx);
+        cx.notify();
+        id
+    });
+    let work = off(move || work(&hub, &progress));
+    cx.spawn(async move |cx| {
+        let (outcome, said) = work.await;
+        cx.update(|cx| {
+            // What went to a cache first is only on its way.
+            let passing = |(_, to): &(Location, Option<Location>)| {
+                to.as_ref().is_some_and(|to| to.path.starts_with(config::cache_dir()))
+            };
+            let how = Ended { quiet: outcome.done.iter().any(passing), declined: false };
+            // These are new files like copies are.
+            finished(id, Work::Copy, &said, &outcome, changed, how, cx);
+            then(&outcome, cx);
+        });
+    })
+    .detach();
+}
+
 const AS_ADMIN: &str = " as administrator";
 
 /// What to say if the person isn't allowed to do this
@@ -536,6 +593,76 @@ fn cannot(order: &Order, cx: &App) -> String {
         Work::Compress(_) => format!("pack {what} in {into}"),
     };
     format!("You don't have the rights to {to}.")
+}
+
+/// Runs what brings files to a friend, or from one. `work` also tells what to say when it went well.
+pub fn start_passing(
+    title: String,
+    into: Option<Location>,
+    work: impl FnOnce(&Hub, &Arc<Progress>) -> (Outcome, String) + Send + 'static,
+    cx: &mut App,
+) {
+    let progress = Arc::new(Progress::default());
+    let (jobs, hub) = (yonder(cx).jobs.clone(), yonder(cx).hub.clone());
+    let id = jobs.update(cx, |jobs, cx| {
+        let id = jobs.add(title, into.clone(), progress.clone()).id;
+        jobs.tick(cx);
+        cx.notify();
+        id
+    });
+    let work = off(move || work(&hub, &progress));
+    cx.spawn(async move |cx| {
+        let (outcome, said) = work.await;
+        cx.update(|cx| passed(id, into, outcome, said, cx));
+    })
+    .detach();
+}
+
+fn passed(id: usize, into: Option<Location>, outcome: Outcome, said: String, cx: &mut App) {
+    let jobs = yonder(cx).jobs.clone();
+    let there: Vec<Location> = outcome.done.iter().filter_map(|(_, to)| to.clone()).collect();
+    jobs.update(cx, |jobs, cx| {
+        if let Some(job) = jobs.list.iter_mut().find(|j| j.id == id) {
+            (job.ended, job.stopped) = (Some(Instant::now()), outcome.stopped);
+            job.problems = outcome.problems.clone();
+        }
+        cx.emit(JobEvent::Changed(into.into_iter().collect()));
+        cx.emit(JobEvent::Arrived(there.clone()));
+        cx.notify();
+    });
+    let detail = outcome.problems.first().map(|(place, why)| match outcome.problems.len() {
+        1 if outcome.done.is_empty() => why.clone(),
+        1 => format!("{}: {why}", place.name()),
+        n => format!("{}: {why}\nand {} more", place.name(), text::count(n - 1)),
+    });
+    let show = there.first().map(|place| -> (SharedString, Box<dyn gpui::Action>) {
+        ("Show".into(), Box::new(crate::sharing::ShowThere(place.path.clone())))
+    });
+    let body = match (&detail, outcome.stopped) {
+        (Some(detail), _) => {
+            let text = if outcome.done.is_empty() { "That didn't work" } else { "Some of it didn't work" };
+            toast_with(Tone::Bad, text, Some(detail.clone().into()), show, cx);
+            detail.clone()
+        }
+        (None, true) => return toast(Tone::Plain, "Stopped", None, cx),
+        (None, false) => {
+            toast(Tone::Good, said.clone(), show, cx);
+            said
+        }
+    };
+    notify_outside(id, body, cx);
+}
+
+/// Tells someone who is doing something else by now.
+fn notify_outside(id: usize, body: String, cx: &mut App) {
+    if cx.active_window().is_none() && !cx.is_test() {
+        cx.show_system_notification(SystemNotification {
+            title: "Yonder".into(),
+            body: body.into(),
+            tag: format!("job-{id}").into(),
+            actions: Vec::new(),
+        });
+    }
 }
 
 struct Ended {
@@ -609,14 +736,8 @@ fn finished(id: usize, action: Work, said: &str, outcome: &Outcome, changed: Vec
             undo.then(|| -> (SharedString, Box<dyn gpui::Action>) { ("Undo".into(), Box::new(commands::Undo)) });
         toast(Tone::Good, said.to_string(), button, cx);
         // Someone who waited long is probably doing something else by now.
-        if took > Duration::from_secs(20) && cx.active_window().is_none() && !cx.is_test() {
-            let note = SystemNotification {
-                title: "Yonder".into(),
-                body: said.to_string().into(),
-                tag: format!("job-{id}").into(),
-                actions: Vec::new(),
-            };
-            cx.show_system_notification(note);
+        if took > Duration::from_secs(20) {
+            notify_outside(id, said.to_string(), cx);
         }
     }
 }

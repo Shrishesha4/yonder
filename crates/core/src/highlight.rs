@@ -73,7 +73,6 @@ fn colors(theme: &Theme) -> Colors {
 
 /// Splits a text into lines and colours them. Gives up on colours, not on text, if it takes too long.
 pub fn highlight(name: &str, text: &str, theme: &Theme, patience: Duration) -> Vec<Line> {
-    const LONGEST: usize = 1000;
     let start = Instant::now();
     let Some(syntax) = syntax(name, text.lines().next().unwrap_or("")) else {
         return text.lines().map(|l| Line { text: shorten(l, LONGEST), spans: Vec::new() }).collect();
@@ -93,35 +92,124 @@ pub fn highlight(name: &str, text: &str, theme: &Theme, patience: Duration) -> V
             with_end.clear();
             with_end.push_str(&line);
             with_end.push('\n');
-            match parser.parse_line(&with_end, syntaxes()) {
-                Ok(ops) => {
-                    let mut at = 0;
-                    for (style, piece) in HighlightIterator::new(&mut state, &ops, &with_end, &highlighter) {
-                        let end = (at + piece.len()).min(line.len());
-                        let c = style.foreground;
-                        let span = Span {
-                            range: at..end,
-                            color: Color(u32::from_be_bytes([c.r, c.g, c.b, c.a])),
-                            bold: style.font_style.contains(FontStyle::BOLD),
-                            italic: style.font_style.contains(FontStyle::ITALIC),
-                        };
-                        at = end;
-                        match spans.last_mut() {
-                            Some(l) if (l.color, l.bold, l.italic) == (span.color, span.bold, span.italic) => {
-                                l.range.end = end
-                            }
-                            _ if !span.range.is_empty() => spans.push(span),
-                            _ => {}
-                        }
-                    }
-                }
-                Err(_) => tired = true,
+            match coloured(&mut parser, &mut state, &with_end, &highlighter) {
+                Some(made) => spans = made,
+                None => tired = true,
             }
             tired |= start.elapsed() > patience;
         }
         lines.push(Line { text: line, spans });
     }
     lines
+}
+
+/// Colours the lines of a text that is being worked on, as far as they are looked at. It remembers how far it came, so
+/// that a change only costs the lines after it.
+pub struct Painter {
+    syntax: Option<&'static SyntaxReference>,
+    colors: Colors,
+    /// How things stood before every so many-th line
+    marks: Vec<(ParseState, HighlightState)>,
+    lines: Vec<Vec<Span>>,
+}
+
+const EVERY: usize = 64;
+/// Longer lines are left as they are.
+const LONGEST: usize = 1000;
+
+impl Painter {
+    pub fn new(name: &str, first_line: &str, theme: &Theme) -> Self {
+        Self { syntax: syntax(name, first_line), colors: colors(theme), marks: Vec::new(), lines: Vec::new() }
+    }
+
+    /// The name of the language, if it is known
+    pub fn language(&self) -> Option<&'static str> {
+        self.syntax.map(|s| s.name.as_str())
+    }
+
+    /// Everything from this line on may look different now.
+    pub fn changed(&mut self, line: usize) {
+        self.lines.truncate(line);
+        self.marks.truncate(line / EVERY + 1);
+    }
+
+    /// Colours up to line `to`, for as long as there is time. True if it got there.
+    pub fn paint(&mut self, text: &[String], to: usize, patience: Duration) -> bool {
+        let to = to.min(text.len());
+        let Some(syntax) = self.syntax else { return true };
+        if self.lines.len() >= to {
+            return true;
+        }
+        let start = Instant::now();
+        let highlighter = Highlighter::new(&self.colors);
+        if self.marks.is_empty() {
+            self.marks.push((ParseState::new(syntax), HighlightState::new(&highlighter, ScopeStack::new())));
+        }
+        // On from the last mark
+        let from = (self.lines.len() / EVERY).min(self.marks.len() - 1);
+        self.marks.truncate(from + 1);
+        let (mut parser, mut state) = self.marks[from].clone();
+        let mut with_end = String::new();
+        for n in from * EVERY..text.len() {
+            if n % EVERY == 0 && n / EVERY == self.marks.len() {
+                self.marks.push((parser.clone(), state.clone()));
+                if n >= to {
+                    return true;
+                }
+                if start.elapsed() > patience {
+                    return false;
+                }
+            }
+            let line = &text[n];
+            let mut spans = Vec::new();
+            if line.len() <= LONGEST {
+                with_end.clear();
+                with_end.push_str(line);
+                with_end.push('\n');
+                spans = coloured(&mut parser, &mut state, &with_end, &highlighter).unwrap_or_default();
+            }
+            if n < self.lines.len() {
+                self.lines[n] = spans;
+            } else {
+                self.lines.push(spans);
+            }
+        }
+        true
+    }
+
+    /// The colours of a line, or none if nobody got to it yet
+    pub fn spans(&self, line: usize) -> &[Span] {
+        self.lines.get(line).map_or(&[], |s| s)
+    }
+}
+
+/// The colours of the next line. It ends with a line break.
+fn coloured(
+    parser: &mut ParseState,
+    state: &mut HighlightState,
+    line: &str,
+    highlighter: &Highlighter,
+) -> Option<Vec<Span>> {
+    let ops = parser.parse_line(line, syntaxes()).ok()?;
+    let mut spans: Vec<Span> = Vec::new();
+    let mut at = 0;
+    for (style, piece) in HighlightIterator::new(state, &ops, line, highlighter) {
+        let end = (at + piece.len()).min(line.len() - 1);
+        let c = style.foreground;
+        let span = Span {
+            range: at..end,
+            color: Color(u32::from_be_bytes([c.r, c.g, c.b, c.a])),
+            bold: style.font_style.contains(FontStyle::BOLD),
+            italic: style.font_style.contains(FontStyle::ITALIC),
+        };
+        at = end;
+        match spans.last_mut() {
+            Some(l) if (l.color, l.bold, l.italic) == (span.color, span.bold, span.italic) => l.range.end = end,
+            _ if !span.range.is_empty() => spans.push(span),
+            _ => {}
+        }
+    }
+    Some(spans)
 }
 
 /// Also replaces tabs and characters that have no shape.
@@ -171,6 +259,25 @@ mod tests {
         }
         let plain = highlight("notes.unknown", "one\ttwo\nthree", &theme(), patience);
         assert_eq!((plain.len(), plain[0].text.as_str(), plain[0].spans.len()), (2, "one    two", 0));
+    }
+
+    #[test]
+    fn paints_only_what_changed() {
+        let mut text: Vec<String> = (0..1000).map(|i| format!("let a{i} = \"x\"; // {i}")).collect();
+        let forever = Duration::from_secs(60);
+        let mut painter = Painter::new("a.rs", &text[0], &theme());
+        assert_eq!(painter.language(), Some("Rust"));
+        assert!(painter.paint(&text, 100, forever) && painter.lines.len() < 200);
+        assert!(painter.paint(&text, 1000, forever));
+        let whole = highlight("a.rs", &text.join("\n"), &theme(), forever);
+        assert!((0..1000).all(|i| painter.spans(i) == whole[i].spans));
+        // A comment that isn't closed changes all that follows.
+        text.insert(500, "/* open".into());
+        painter.changed(500);
+        assert!(painter.paint(&text, 1001, forever));
+        assert_eq!((painter.spans(499).len() > 1, painter.spans(900).len()), (true, 1));
+        assert!(!Painter::new("a.rs", "", &theme()).paint(&text, 1001, Duration::ZERO));
+        assert_eq!(Painter::new("a.unknown", "x", &theme()).language(), None);
     }
 
     #[test]

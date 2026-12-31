@@ -20,22 +20,28 @@ use yonder_core::cache::{self, Known, Shelf};
 use yonder_core::config::{Density, Mode, Motion, OwnCommand, SETTINGS, Settings, config_dir, ssh_config};
 use yonder_core::theme::{Choice, Color, Colors, Online, Theme};
 use yonder_core::{find, text, walk};
+use yonder_share::Server;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Section {
     Look,
     Files,
     Servers,
+    Sharing,
     Keys,
     Commands,
     Storage,
     About,
 }
 
-const SECTIONS: [(Section, &str, Icon); 7] = [
+/// How to run a relay server
+const GUIDE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/blob/main/docs/sharing.md#a-relay-server-of-your-own");
+
+const SECTIONS: [(Section, &str, Icon); 8] = [
     (Section::Look, "Look", Icon::palette),
     (Section::Files, "Files", Icon::folder),
     (Section::Servers, "Servers", Icon::server),
+    (Section::Sharing, "Sharing", Icon::people),
     (Section::Keys, "Shortcuts", Icon::keyboard),
     (Section::Commands, "Commands", Icon::play),
     (Section::Storage, "Storage", Icon::gauge),
@@ -75,6 +81,11 @@ pub struct Prefs {
     editor: Entity<Input>,
     terminal: Entity<Input>,
     ssh_config: Entity<Input>,
+    /// The relay server, its password, its certificate, and the folder for received files
+    relay: Entity<Input>,
+    relay_word: Entity<Input>,
+    certificate: Entity<Input>,
+    received: Entity<Input>,
     find_key: Entity<Input>,
     /// The size of the text while its slider is held
     text_size: Option<f32>,
@@ -107,6 +118,18 @@ impl Prefs {
         let terminal = field("Terminal", "The usual terminal", settings.apps.terminal.unwrap_or_default(), window, cx);
         let config = settings.ssh.config.map(|p| p.display().to_string()).unwrap_or_default();
         let ssh_config = field("SSH configuration", "~/.ssh/config", config, window, cx);
+        let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
+        let sharing = &settings.sharing;
+        let relay = field("Relay server", "relay.example.org", sharing.relay.clone().unwrap_or_default(), window, cx);
+        let certificate = field("Certificate", "A file, if it needs one", path(&sharing.certificate), window, cx);
+        let received = field("Received files", "Downloads", path(&sharing.folder), window, cx);
+        let relay_word = cx.new(|cx| Input::new("Password of the server", "Unchanged", window, cx).secret());
+        events.push(cx.subscribe(&relay_word, |_, input, event, cx| {
+            if matches!(event, InputEvent::Submitted | InputEvent::Left) && !input.read(cx).text().is_empty() {
+                let word = input.update(cx, |i, _| i.take_secret());
+                crate::sharing::set_password(&word, cx);
+            }
+        }));
         let find_key = field("Find a shortcut", "Find a command or its keys", String::new(), window, cx);
 
         for input in [&find_theme, &find_key] {
@@ -125,12 +148,15 @@ impl Prefs {
             }
         }));
         type Set = fn(&mut Settings, Option<String>);
-        let texts: [(&Entity<Input>, Set); 5] = [
+        let texts: [(&Entity<Input>, Set); 8] = [
             (&font, |s, v| s.look.font = v),
             (&mono, |s, v| s.look.mono_font = v),
             (&editor, |s, v| s.apps.editor = v),
             (&terminal, |s, v| s.apps.terminal = v),
             (&ssh_config, |s, v| s.ssh.config = v.map(PathBuf::from)),
+            (&relay, |s, v| s.sharing.relay = v),
+            (&certificate, |s, v| s.sharing.certificate = v.map(whole_path)),
+            (&received, |s, v| s.sharing.folder = v.map(whole_path)),
         ];
         for (input, set) in texts {
             // Half a font's name is no font, so these wait until the person is done.
@@ -158,6 +184,10 @@ impl Prefs {
             editor,
             terminal,
             ssh_config,
+            relay,
+            relay_word,
+            certificate,
+            received,
             find_key,
             text_size: None,
             recording: None,
@@ -701,8 +731,14 @@ impl Prefs {
             ),
             title("Apps", ui),
             line(
+                "Edit in Yonder",
+                "Texts, pictures and films. Otherwise in the app below.",
+                on_off("edit-here", s.apps.edit_here, |s, v| s.apps.edit_here = v, ui),
+                ui,
+            ),
+            line(
                 "Editor",
-                "For “Edit”. An app's name, or the path to a program.",
+                "For “Edit in another program”. An app's name, or the path to a program.",
                 field(ui, false).w(ui.px(220.)).child(self.editor.clone()),
                 ui,
             ),
@@ -814,6 +850,50 @@ impl Prefs {
     }
 
     // ---- Shortcuts
+
+    fn sharing(&self, ui: &Rc<Ui>, cx: &mut Context<Self>, s: &Settings) -> Vec<AnyElement> {
+        let mut rows = vec![line(
+            "Send files to friends",
+            "Straight from one Yonder to the other, encrypted. Before this is on, Yonder neither listens nor looks for anyone.",
+            on_off("sharing", s.sharing.enabled, |s, v| s.sharing.enabled = v, ui),
+            ui,
+        )];
+        if !s.sharing.enabled {
+            return rows;
+        }
+        let wide = |input: &Entity<Input>| field(ui, false).w(ui.px(260.)).child(input.clone());
+        let phase = yonder(cx).sharing.read(cx);
+        let state = match (phase.share().map(|s| s.server()), &phase.phase) {
+            (_, crate::sharing::Phase::Failed(why)) => format!("Sharing can't start: {why}"),
+            (None, _) => "Starting…".into(),
+            (Some(Server::Without), _) => "Without one, you reach friends on the same network.".into(),
+            (Some(Server::Trying), _) => "It isn't reached yet.".into(),
+            (Some(Server::Reached), _) => "It is reached.".into(),
+            (Some(Server::Failed(why)), _) => format!("It isn't reached: {why}"),
+        };
+        let friends = button("show-friends", "Show friends", Look::Plain, ui)
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::commands::Friends), cx));
+        rows.extend([
+            line("Friends and people nearby", "", friends, ui),
+            line("Received files go to", "Nothing that is there is ever replaced.", wide(&self.received), ui),
+            title("Friends in other networks", ui),
+            note("Two computers behind routers need someone who introduces them. Yonder doesn't use the servers of any company for that, so it takes a small relay server of your own. Your friends use the same one, and learn of it through your invitation.", ui),
+            line("Relay server", &state, wide(&self.relay), ui),
+            line("Its password", "Kept in a file that only you can read. Your invitations hold it as well.", wide(&self.relay_word), ui),
+            line("Its certificate", "Only if it isn't from one of the companies that everybody trusts.", wide(&self.certificate), ui),
+            line(
+                "How to set one up",
+                "",
+                button("relay-guide", "Read how", Look::Plain, ui).on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(crate::commands::OpenPage(GUIDE.into())), cx)
+                }),
+                ui,
+            ),
+            title("How it works", ui),
+            note("Whoever knows an address and a key can see that this Yonder is there. Only friends can offer files, and only what you accept is written. A relay server sees who is there and how much is sent, but not what.", ui),
+        ]);
+        rows
+    }
 
     fn record(&mut self, name: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
@@ -1474,6 +1554,14 @@ fn sample(theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// With the home folder for `~`
+fn whole_path(text: String) -> PathBuf {
+    match text.strip_prefix("~/") {
+        Some(rest) => yonder_core::config::home().join(rest),
+        None => PathBuf::from(text),
+    }
+}
+
 fn title(text: &str, ui: &Rc<Ui>) -> AnyElement {
     div()
         .pt_6()
@@ -1525,6 +1613,7 @@ impl Render for Prefs {
             Section::Look => self.look(&ui, cx),
             Section::Files => self.files(&ui, cx, &settings),
             Section::Servers => self.servers(&ui, cx, &settings),
+            Section::Sharing => self.sharing(&ui, cx, &settings),
             Section::Keys => self.keys(&ui, cx, &settings),
             Section::Commands => self.commands(&ui, cx, &settings),
             Section::Storage => self.storage(&ui, cx, &settings),

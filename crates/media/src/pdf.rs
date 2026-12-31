@@ -1,0 +1,307 @@
+//! PDFs: their pages as pictures, and the text on them. macOS draws them where there is one, and Hayro elsewhere.
+
+use crate::bad;
+use hayro::hayro_interpret::{self as inside, font::GlyphRun};
+use hayro::hayro_syntax::{self as syntax, DecryptionError, LoadPdfError};
+use hayro::kurbo::{Affine, BezPath, Rect};
+use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::vello_cpu::peniko::ImageAlphaType;
+use image::RgbaImage;
+use std::io;
+use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Pages can say that they are a kilometre wide.
+const WIDEST: u32 = 6000;
+
+pub struct Pdf {
+    drawn: Drawn,
+}
+
+/// Where it comes from, to read the text in it
+#[cfg(target_os = "macos")]
+struct Origin {
+    data: Data,
+    password: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+enum Data {
+    Here(Arc<Vec<u8>>),
+    File(PathBuf),
+}
+
+enum Drawn {
+    #[cfg(target_os = "macos")]
+    Apple(crate::apple::pdf::Pdf, Origin),
+    Hayro(Box<syntax::Pdf>),
+}
+
+#[derive(Debug)]
+pub enum Problem {
+    /// It needs a password, or another one
+    Locked,
+    Broken(io::Error),
+}
+
+fn read(data: &Arc<Vec<u8>>, password: Option<&str>) -> Result<syntax::Pdf, Problem> {
+    let made = syntax::Pdf::new_with_password(data.clone(), password.unwrap_or(""));
+    made.map_err(|e| match e {
+        LoadPdfError::Decryption(DecryptionError::PasswordProtected) => Problem::Locked,
+        _ => Problem::Broken(bad("This PDF can't be read")),
+    })
+}
+
+impl Pdf {
+    pub fn open(data: Vec<u8>, password: Option<&str>) -> Result<Self, Problem> {
+        let data = Arc::new(data);
+        #[cfg(target_os = "macos")]
+        if let Some(pdf) = crate::apple::pdf::Pdf::open(&data, password)? {
+            let from = Origin { data: Data::Here(data), password: password.map(Into::into) };
+            return Ok(Self { drawn: Drawn::Apple(pdf, from) });
+        }
+        Self::with_hayro(data, password)
+    }
+
+    /// The same for a file on this computer. macOS only reads the parts that are looked at.
+    pub fn open_file(path: &Path, password: Option<&str>) -> Result<Self, Problem> {
+        #[cfg(target_os = "macos")]
+        if let Some(pdf) = crate::apple::pdf::Pdf::open_file(path, password)? {
+            let from = Origin { data: Data::File(path.into()), password: password.map(Into::into) };
+            return Ok(Self { drawn: Drawn::Apple(pdf, from) });
+        }
+        Self::open(std::fs::read(path).map_err(Problem::Broken)?, password)
+    }
+
+    fn with_hayro(data: Arc<Vec<u8>>, password: Option<&str>) -> Result<Self, Problem> {
+        let pdf = read(&data, password)?;
+        if pdf.pages().is_empty() {
+            return Err(Problem::Broken(bad("This PDF has no pages")));
+        }
+        Ok(Self { drawn: Drawn::Hayro(Box::new(pdf)) })
+    }
+
+    pub fn pages(&self) -> usize {
+        match &self.drawn {
+            #[cfg(target_os = "macos")]
+            Drawn::Apple(pdf, _) => pdf.pages(),
+            Drawn::Hayro(pdf) => pdf.pages().len(),
+        }
+    }
+
+    /// Width and height in points, as the page is shown
+    pub fn size(&self, page: usize) -> (f32, f32) {
+        let (w, h) = match &self.drawn {
+            #[cfg(target_os = "macos")]
+            Drawn::Apple(pdf, _) => pdf.size(page),
+            Drawn::Hayro(pdf) => pdf.pages().get(page).map_or((0., 0.), |p| p.render_dimensions()),
+        };
+        if w >= 1. && h >= 1. { (w, h) } else { (612., 792.) }
+    }
+
+    /// A page as a picture of this width
+    pub fn draw(&self, page: usize, width: u32) -> Option<RgbaImage> {
+        let (w, h) = self.size(page);
+        // Very long pages get narrower instead.
+        let width = width.min(WIDEST).min((30_000_f32 * w / h) as u32).max(1);
+        let height = ((width as f32 * h / w).round() as u32).max(1);
+        match &self.drawn {
+            #[cfg(target_os = "macos")]
+            Drawn::Apple(pdf, _) => pdf.draw(page, width, height),
+            Drawn::Hayro(pdf) => {
+                let page = pdf.pages().get(page)?;
+                let how = hayro::PixmapSettings {
+                    // Half a point more, since the size is cut off to whole numbers.
+                    x_scale: (width as f32 + 0.5) / w,
+                    y_scale: (height as f32 + 0.5) / h,
+                    bg_color: WHITE,
+                };
+                let map =
+                    hayro::render(page, &hayro::RenderCache::new(), &Default::default(), &Default::default(), &how);
+                let (w, h) = (map.width() as u32, map.height() as u32);
+                RgbaImage::from_raw(w, h, map.take_rgba8(ImageAlphaType::Alpha))
+            }
+        }
+    }
+
+    /// What is written on a page, line by line
+    pub fn text(&self, page: usize) -> String {
+        #[cfg(target_os = "macos")]
+        let other;
+        let pdf = match &self.drawn {
+            Drawn::Hayro(pdf) => pdf.as_ref(),
+            #[cfg(target_os = "macos")]
+            Drawn::Apple(_, from) => {
+                let data = match &from.data {
+                    Data::Here(data) => data.clone(),
+                    Data::File(path) => Arc::new(std::fs::read(path).unwrap_or_default()),
+                };
+                let Ok(pdf) = read(&data, from.password.as_deref()) else { return String::new() };
+                other = pdf;
+                &other
+            }
+        };
+        let Some(page) = pdf.pages().get(page) else { return String::new() };
+        let cache = inside::InterpreterCache::new();
+        let (w, h) = page.render_dimensions();
+        let mut context = inside::Context::new(
+            inside::util::TransformExt::to_kurbo(&page.initial_transform(true)),
+            Rect::new(0., 0., w as f64, h as f64),
+            &cache,
+            page.xref(),
+            Default::default(),
+        );
+        let mut words = Words::default();
+        inside::interpret_page(page, &mut context, &mut words);
+        words.lines()
+    }
+}
+
+/// Only listens for letters, and where they stand.
+#[derive(Default)]
+struct Words(Vec<Letter>);
+
+struct Letter {
+    text: String,
+    x: f64,
+    y: f64,
+    size: f64,
+}
+
+impl Words {
+    /// A letter's place says which line it is on, and a gap that there is a space.
+    fn lines(&self) -> String {
+        let mut out = String::new();
+        let mut last: Option<&Letter> = None;
+        for letter in &self.0 {
+            if let Some(last) = last {
+                let (down, on) = ((letter.y - last.y).abs(), letter.x - last.x);
+                let size = last.size.max(letter.size).max(1.);
+                if down > size * 0.5 || on < -size * 2. {
+                    out.push('\n');
+                    if down > size * 1.9 {
+                        out.push('\n');
+                    }
+                } else if on > size * 1.35 && !out.ends_with(' ') && letter.text != " " {
+                    out.push(' ');
+                }
+            }
+            out.push_str(&letter.text);
+            last = Some(letter);
+        }
+        let mut lines: Vec<&str> = out.lines().map(str::trim_end).collect();
+        lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
+        lines.join("\n").trim().to_string()
+    }
+}
+
+impl inside::Device<'_> for Words {
+    fn draw_path(&mut self, _: &BezPath, _: inside::DrawProps<'_>, _: &inside::DrawMode) {}
+    fn push_clip_path(&mut self, _: &inside::ClipPath) {}
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<inside::SoftMask<'_>>,
+        _: inside::BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, '_>, props: inside::DrawProps<'_>, _: &inside::DrawMode) {
+        for glyph in run.glyphs() {
+            use inside::hayro_cmap::BfString;
+            let text = match glyph.as_unicode() {
+                Some(BfString::Char(c)) => c.to_string(),
+                Some(BfString::String(s)) => s,
+                None => continue,
+            };
+            let place: Affine = props.transform * glyph.transform();
+            let [_, _, c, d, x, y] = place.as_coeffs();
+            // Letters are drawn on a square of a thousand parts.
+            let size = c.hypot(d) * 1000.;
+            self.0.push(Letter { text, x, y, size });
+        }
+    }
+    fn draw_image(&mut self, _: inside::Image<'_, '_>, _: inside::ImageDrawProps<'_>) {}
+    fn pop_clip(&mut self) {}
+    fn pop_transparency_group(&mut self) {}
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A PDF whose pages are 200 by 100 points, with a red square in the lower left corner and some text.
+    pub fn sample(pages: &[(&str, u32)]) -> Vec<u8> {
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!(
+                "<< /Type /Pages /Count {} /Kids [{}] >>",
+                pages.len(),
+                (0..pages.len()).map(|i| format!("{} 0 R ", 4 + i * 2)).collect::<String>()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+        ];
+        for (i, (text, turn)) in pages.iter().enumerate() {
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Rotate {turn} /Contents {} 0 R \
+                 /Resources << /Font << /F1 3 0 R >> >> >>",
+                5 + i * 2
+            ));
+            let lines: String = text.lines().map(|l| format!("({l}) Tj T* ")).collect();
+            let draw = format!("1 0 0 rg 0 0 50 50 re f 0 g BT /F1 12 Tf 14 TL 60 70 Td {lines}ET");
+            objects.push(format!("<< /Length {} >>\nstream\n{draw}\nendstream", draw.len()));
+        }
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut starts = Vec::new();
+        for (i, object) in objects.iter().enumerate() {
+            starts.push(out.len());
+            out.extend(format!("{} 0 obj\n{object}\nendobj\n", i + 1).bytes());
+        }
+        let table = out.len();
+        out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).bytes());
+        for start in starts {
+            out.extend(format!("{start:010} 00000 n \n").bytes());
+        }
+        let end = objects.len() + 1;
+        out.extend(format!("trailer\n<< /Size {end} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n").bytes());
+        out
+    }
+
+    #[test]
+    fn draws_pages_alike_everywhere() {
+        let data = sample(&[("Hello there", 0), ("Turned", 90)]);
+        let ways = [Pdf::open(data.clone(), None).unwrap(), Pdf::with_hayro(Arc::new(data), None).unwrap()];
+        for pdf in &ways {
+            assert_eq!((pdf.pages(), pdf.size(0), pdf.size(1)), (2, (200., 100.), (100., 200.)));
+            let page = pdf.draw(0, 400).unwrap();
+            assert_eq!(page.dimensions(), (400, 200));
+            assert_eq!(page.get_pixel(20, 180).0, [255, 0, 0, 255]);
+            assert_eq!(page.get_pixel(20, 20).0, [255, 255, 255, 255]);
+            assert!(page.pixels().filter(|p| p.0[0] < 60 && p.0[1] < 60).count() > 100, "no text");
+            // Turned to the right, the lower left corner is the upper left one.
+            let turned = pdf.draw(1, 100).unwrap();
+            assert_eq!(turned.dimensions(), (100, 200));
+            assert_eq!(turned.get_pixel(10, 10).0, [255, 0, 0, 255]);
+            assert!(pdf.draw(7, 100).is_none());
+        }
+        let [a, b] = ways.map(|pdf| pdf.draw(0, 200).unwrap());
+        let apart: u64 = a.iter().zip(b.iter()).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+        assert!(apart / (a.len() as u64) < 8, "{}", apart / a.len() as u64);
+    }
+
+    #[test]
+    fn finds_the_text() {
+        let pdf = Pdf::open(sample(&[("Hello there\nSecond line", 0), ("", 0)]), None).unwrap();
+        assert_eq!(pdf.text(0), "Hello there\nSecond line");
+        assert_eq!((pdf.text(1), pdf.text(9)), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn refuses_nonsense() {
+        assert!(matches!(Pdf::open(b"%PDF-1.4 no more".to_vec(), None), Err(Problem::Broken(_))));
+        assert!(matches!(Pdf::open(Vec::new(), None), Err(Problem::Broken(_))));
+    }
+}

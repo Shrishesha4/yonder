@@ -18,11 +18,35 @@ pub struct Sheet {
     pub focus: FocusHandle,
     /// Small ones are only as tall as what is in them.
     pub small: bool,
+    pub unsaved: Option<Unsaved>,
+}
+
+pub type Act = Box<dyn FnOnce(&mut Window, &mut App)>;
+
+/// Gets what is to happen afterwards
+pub type Save = Rc<dyn Fn(Act, &mut Window, &mut App)>;
+
+/// Work that would be lost if the sheet just went away
+#[derive(Clone)]
+pub struct Unsaved {
+    /// What it is, such as the name of a file
+    pub name: SharedString,
+    pub is_there: Rc<dyn Fn(&App) -> bool>,
+    /// Saves it and then goes on. Doesn't go on if that fails.
+    pub save: Save,
 }
 
 pub fn open<V: Render + Focusable>(view: Entity<V>, small: bool, window: &mut Window, cx: &mut App) {
+    show(Sheet { focus: view.focus_handle(cx), view: view.into(), small, unsaved: None }, window, cx);
+}
+
+/// For those in which something can be changed. They don't go away before that is saved, or meant to be lost.
+pub fn open_with_work<V: Render + Focusable>(view: Entity<V>, work: Unsaved, window: &mut Window, cx: &mut App) {
+    show(Sheet { focus: view.focus_handle(cx), view: view.into(), small: false, unsaved: Some(work) }, window, cx);
+}
+
+fn show(sheet: Sheet, window: &mut Window, cx: &mut App) {
     let Some(shell) = Shell::of(window) else { return };
-    let sheet = Sheet { focus: view.focus_handle(cx), view: view.into(), small };
     // Later, because the window itself may be what is asking.
     window.defer(cx, move |window, cx| shell.update(cx, |shell, cx| shell.show_sheet(sheet, window, cx)));
 }
@@ -31,6 +55,25 @@ pub fn close(window: &mut Window, cx: &mut App) {
     if let Some(shell) = Shell::of(window) {
         window.defer(cx, move |window, cx| shell.update(cx, |shell, cx| shell.close_sheet(window, cx)));
     }
+}
+
+/// A question with two ways to go on, and one to leave everything as it is
+pub fn ask(
+    title: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    main: (&'static str, Act),
+    other: (&'static str, Act),
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(shell) = Shell::of(window) else { return };
+    let (title, text) = (title.into(), text.into());
+    window.defer(cx, move |window, cx| {
+        shell.update(cx, |shell, cx| {
+            let dialog = cx.new(|cx| crate::dialogs::Dialog::either(title, text, main, other, cx));
+            shell.show(dialog, window, cx);
+        });
+    });
 }
 
 /// The line at the top, with what it is about and a way out.

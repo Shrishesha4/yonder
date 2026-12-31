@@ -1,7 +1,8 @@
 # Tools
 
 Each of these is in the menu of a right click, in the command list (<kbd>Cmd+K</kbd> or <kbd>Ctrl+K</kbd>) and has a
-[shortcut](shortcuts.md). They work here, on servers, in containers and, where it makes sense, in S3 storage.
+[shortcut](shortcuts.md). They work here, on servers, in containers and, where it makes sense, in S3 storage. Quick look, editing
+and converting have [a page of their own](files.md).
 
 ## Search inside files
 

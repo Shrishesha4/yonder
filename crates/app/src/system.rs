@@ -166,7 +166,7 @@ pub fn fetch(place: Location, entry: Entry, then: impl FnOnce(&Path, &mut App) +
 }
 
 /// Only for this user: what is on a server may be secret.
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;

@@ -6,10 +6,14 @@ mod commands;
 mod compare_view;
 mod complaints;
 mod contents;
+mod convert;
 mod dialogs;
 mod disk_map;
+mod editor;
+mod film_view;
 mod folder;
 mod folder_view;
+mod grid;
 mod icons;
 mod input;
 mod jobs;
@@ -17,14 +21,22 @@ mod log_view;
 mod look;
 #[cfg(target_os = "macos")]
 mod mac;
+mod make;
 mod menu;
 mod names;
 mod own;
+mod pages;
 mod palette;
 mod pane;
+mod paper;
+mod people;
+mod photo_view;
 mod prefs;
+mod retouch;
+mod sharing;
 mod sheet;
 mod shell;
+mod shots;
 mod sidebar;
 mod state;
 mod style;
@@ -32,9 +44,11 @@ mod system;
 mod thumbs;
 #[cfg(feature = "tour")]
 mod tour;
+mod trim;
 mod twins;
 mod welcome;
 mod widgets;
+mod zoom;
 
 use gpui::*;
 use shell::Shell;
@@ -78,13 +92,11 @@ fn main() {
     });
     app.run(move |cx| {
         state::start(cx);
-        cx.on_action(|_: &commands::Quit, cx| {
-            state::save_all(cx);
-            cx.quit();
-        });
+        cx.on_action(|_: &commands::Quit, cx| quit(cx));
         cx.on_action(|_: &commands::NewWindow, cx| open_window(Vec::new(), cx));
         cx.on_app_quit(|cx| {
             state::save_all(cx);
+            sharing::end(cx);
             async {}
         })
         .detach();
@@ -211,6 +223,26 @@ pub fn open_window(places: Vec<Location>, cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Asks first in every window in which something isn't saved.
+fn quit(cx: &mut App) {
+    let shells = yonder(cx).shells.clone();
+    for (window, shell) in shells {
+        let asked = window.update(cx, |_, window, cx| {
+            let shell = shell.upgrade().filter(|s| s.read(cx).has_work(cx))?;
+            window.activate_window();
+            shell.update(cx, |shell, cx| {
+                shell.leaving(window, cx, |_, window, cx| window.defer(cx, |_, cx| quit(cx)));
+            });
+            Some(())
+        });
+        if matches!(asked, Ok(Some(()))) {
+            return;
+        }
+    }
+    state::save_all(cx);
+    cx.quit();
 }
 
 fn menus() -> Vec<Menu> {

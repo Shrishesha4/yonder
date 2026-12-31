@@ -191,7 +191,14 @@ impl Contents {
             return;
         };
         if edit {
-            return system::with_entry(place, move |place, entry, cx| system::open_at(place, entry, line, cx), cx);
+            let (here, handle) = (yonder(cx).settings.apps.edit_here, window.window_handle());
+            let then = move |place, entry, cx: &mut App| {
+                if !here {
+                    return system::open_at(place, entry, line, cx);
+                }
+                let _ = handle.update(cx, |_, window, cx| crate::editor::open(place, entry, line, window, cx));
+            };
+            return system::with_entry(place, then, cx);
         }
         sheet::close(window, cx);
         window.defer(cx, move |window, cx| Shell::go_to_line(place, line, window, cx));

@@ -16,10 +16,15 @@ Yonder is written in Rust and draws with the graphics card. There is no browser 
 tenth of a second, and you can do everything without touching the mouse.
 
 - **Servers like folders.** Yonder can list the servers in your SSH configuration, if you allow it. Browse them, look into
-  files, copy both ways, edit in your own editor. [More](docs/servers.md)
+  files, copy both ways, edit in place. [More](docs/servers.md)
 - **Administrator mode.** Open a folder with `sudo`, here or on a server, clearly marked and only for that tab. If a single step
   needs more rights than you have, Yonder offers to do just that one as administrator.
-- **Quick look.** <kbd>Space</kbd> shows code in colour, pictures, archives and folders, also from a server.
+- **Quick look.** <kbd>Space</kbd> shows pictures, PDFs, films, spreadsheets, Word and PowerPoint files, code in colour, archives
+  and folders, also from a server. [More](docs/files.md)
+- **Change files where they are.** Edit text and code, cut and correct pictures, take a part out of a film.
+- **Convert and compress** pictures, films and sounds, many at once, or down to a size that fits.
+- **Send files to friends**, straight from one Yonder to the other and encrypted. No account: you are a star, such as Vega Lyra.
+  Nobody sees you before you allow it, and nothing arrives before you accept it. [More](docs/sharing.md)
 - **Saved views.** Keep a folder with its filter, order and layout: `ext:log size:>1mb modified:<7d`
 - **Find.** A few letters find any file below a folder, while it is still being read. [Search inside files](docs/tools.md) too,
   right on the server if that is where they are.
@@ -54,14 +59,16 @@ Privacy & Security → Open Anyway. Without Homebrew, take the `.zip` from the
 
 **Ubuntu 22.04, Debian 12 and newer**, on x86 (`amd64`) or ARM (`arm64`):
 
-    curl -LO https://github.com/Shrishesha4/yonder/releases/download/v0.2.0-alpha.2/yonder-0.2.0-alpha.2-linux-amd64.deb
-    sudo apt install ./yonder-0.2.0-alpha.2-linux-amd64.deb
+    curl -LO https://github.com/Shrishesha4/yonder/releases/download/v0.3.0-alpha.1/yonder-0.3.0-alpha.1-linux-amd64.deb
+    sudo apt install ./yonder-0.3.0-alpha.1-linux-amd64.deb
+
+Films and sounds need `sudo apt install ffmpeg` on Linux. On a Mac, most of them [work without it](docs/files.md#ffmpeg).
 
 **Other Linux** with glibc 2.35 or newer and a graphics driver for Vulkan. Take the `.tar.gz` that ends in `x86_64` or `arm64` from
 the [releases](https://github.com/Shrishesha4/yonder/releases), and copy what is in it into `~/.local`:
 
-    tar -xzf yonder-0.2.0-alpha.2-linux-x86_64.tar.gz
-    cp -r yonder-0.2.0-alpha.2-linux-x86_64/{bin,share} ~/.local/
+    tar -xzf yonder-0.3.0-alpha.1-linux-x86_64.tar.gz
+    cp -r yonder-0.3.0-alpha.1-linux-x86_64/{bin,share} ~/.local/
 
 If the window stays black, the graphics driver is too old. On Debian 12 without a graphics card, such as in a virtual machine,
 `sudo apt install -t bookworm-backports mesa-vulkan-drivers` helps, once
@@ -84,7 +91,9 @@ From a terminal:
 | Filter this folder | <kbd>Cmd+F</kbd> | <kbd>Ctrl+F</kbd> |
 | All commands | <kbd>Cmd+K</kbd> | <kbd>Ctrl+K</kbd> |
 | Quick look | <kbd>Space</kbd> | <kbd>Space</kbd> |
-| Edit | <kbd>Cmd+E</kbd> | <kbd>Ctrl+E</kbd> |
+| Edit, also pictures and films | <kbd>Cmd+E</kbd> | <kbd>Ctrl+E</kbd> |
+| Convert or compress | <kbd>Cmd+Option+K</kbd> | <kbd>Ctrl+Alt+K</kbd> |
+| Send to a friend | <kbd>Cmd+Shift+S</kbd> | <kbd>Ctrl+Shift+S</kbd> |
 | Split in two, and to the other half | <kbd>Cmd+\\</kbd> <kbd>Tab</kbd> | <kbd>Ctrl+\\</kbd> <kbd>Tab</kbd> |
 | Compare the two halves | <kbd>Cmd+Shift+C</kbd> | <kbd>Ctrl+Shift+C</kbd> |
 | Save this view | <kbd>Cmd+Shift+D</kbd> | <kbd>Ctrl+Shift+D</kbd> |
@@ -98,6 +107,7 @@ From a terminal:
 |---|---|
 | ![Quick look at a Rust file](assets/look.png) | ![A word found in the lines of a file](assets/search.png) |
 | ![A folder here compared with one on a server](assets/compare.png) | ![A map of what fills a folder](assets/map.png) |
+| ![A picture being cut and corrected](assets/retouch.png) | ![Friends with names of stars, and one of them offers files](assets/sharing.png) |
 | ![Pictures in a grid, with a preview](assets/grid.png) | ![The page for themes in the settings](assets/themes.png) |
 
 ## Speed
@@ -119,8 +129,9 @@ Measured on an Apple M4 with files already in the system's memory. `mise run ben
 
 ## Private
 
-No account, nothing measured, nothing sent. Yonder talks to the servers and storage you open, to open-vsx.org if you search for
-a theme there, and to GitHub if you want to hear about new versions. [Security](SECURITY.md) has the details.
+No account, nothing measured, nothing sent. Yonder talks to the servers and storage you open, to your friends and your own relay
+server if you turn on sharing, to open-vsx.org if you search for a theme there, and to GitHub if you want to hear about new
+versions. [Security](SECURITY.md) has the details.
 
 ## Support
 
@@ -130,7 +141,7 @@ Yonder is free, and stays free. If it saves you time, you can [buy me a coffee](
 
 ## More
 
-[Tools](docs/tools.md) · [Shortcuts](docs/shortcuts.md) · [Servers and storage](docs/servers.md) · [Themes](docs/themes.md) · [Settings](docs/settings.md) ·
+[Files](docs/files.md) · [Tools](docs/tools.md) · [Sharing](docs/sharing.md) · [Shortcuts](docs/shortcuts.md) · [Servers and storage](docs/servers.md) · [Themes](docs/themes.md) · [Settings](docs/settings.md) ·
 [How it works](docs/architecture.md) · [Contributing](CONTRIBUTING.md) · [Changes](CHANGELOG.md) · [Security](SECURITY.md) ·
 [Code of conduct](CODE_OF_CONDUCT.md)
 
