@@ -68,28 +68,36 @@ of it:
 
     cargo install --locked iroh-relay@1.7.0 --features server
 
-A file `relay.toml`:
+That takes more memory than the smallest machines have. If yours has 1 GB, build it on another computer with the same kind of
+processor, and a Linux that isn't newer, and copy `~/.cargo/bin/iroh-relay` over. While it runs, it needs less than 10 MB.
 
-    enable_quic_addr_discovery = true
-    enable_metrics = false
-    access.shared_token = ["a long password that you make up"]
+Put your name for the server and your address into [`relay.toml`](../packaging/relay/relay.toml), and copy it to the server together
+with [`yonder-relay.service`](../packaging/relay/yonder-relay.service). Then, on the server:
 
-    [tls]
-    cert_mode = "LetsEncrypt"
-    hostname = "relay.example.org"
-    contact = "you@example.org"
-    cert_dir = "/var/lib/relay"
+    sudo install -m 755 iroh-relay /usr/local/bin/
+    sudo install -D -m 644 relay.toml /etc/yonder-relay/relay.toml
+    sudo install -m 644 yonder-relay.service /etc/systemd/system/
+    echo "IROH_RELAY_ACCESS_TOKEN=$(openssl rand -hex 24)" | sudo install -m 600 /dev/stdin /etc/yonder-relay/password
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now yonder-relay
 
-And start it, best as a service of the system:
+It runs as a user of its own that can't do anything else, gets a certificate from Let's Encrypt and renews it by itself.
+Without a password it doesn't start, so it can't be open to everyone by mistake.
 
-    iroh-relay --config-path relay.toml
+Three things have to be right around it:
 
-Let TCP 443 and UDP 7842 through its firewall. Then enter the address and the password in Settings → Sharing. Your friends don't
-need to: an invitation contains both, and Yonder asks them before it uses that server.
+- **The name** leads straight to the server. At Cloudflare, that means “DNS only”.
+- **TCP 443** is open. The certificate comes over it too.
+- **UDP 7842** is open. It tells both computers how they look from outside. Without it, everything goes over the server.
+
+Many providers have a firewall of their own in front of the one on the server, and both have to let these two through.
+
+Then enter the name and the password (what is after the `=` in `/etc/yonder-relay/password`) in Settings → Sharing. Your friends
+don't need to: an invitation contains both, and Yonder asks them before it uses that server.
 
 With `cert_mode = "Manual"`, it reads `default.crt` and `default.key` from `cert_dir` instead. If you made that certificate
-yourself, name its root in “Its certificate”. Yonder's tests use the server this way. The one above, with Let's Encrypt, is from
-its own documentation and not tested with Yonder yet.
+yourself, name its root in “Its certificate”. Yonder's tests use the server this way. The one above, with Let's Encrypt, was tried
+on a small Ubuntu 26.04 server: from a Mac in another network, 60 MB took 13 s over the relay.
 
 ## What others can see
 

@@ -31,9 +31,9 @@ These are especially welcome:
   [What others can see](docs/sharing.md#what-others-can-see) has the rest.
 - **Pictures, films and documents** are only read, never run: no macros, no scripts, nothing is loaded from the internet. On
   a Mac, the system reads some of them. If `ffmpeg` is installed, it is started for films.
-- **Internet.** Yonder contacts nothing by itself, apart from friends and your own relay server once sharing is on. Searching for themes asks open-vsx.org, and only if you switch it on, GitHub is
-  asked once a day for a new version. Neither is told anything about you. Themes are data: no code in them is run. Yonder never
-  downloads or installs an update.
+- **Internet.** Yonder contacts nothing by itself, apart from friends and your own relay server once sharing is on.
+  Searching for themes asks open-vsx.org, and only if you switch it on, GitHub is asked once a day for a new version. Neither is
+  told anything about you. Themes are data: no code in them is run. Yonder never downloads or installs an update.
 - **Keys for storage** are in the key store of your system, or stay in `~/.aws/credentials`. They are never written to Yonder's
   settings, and only used over HTTPS or to this computer itself.
 - **Read-only** servers are guarded in the one place through which every change has to pass, not in single buttons.

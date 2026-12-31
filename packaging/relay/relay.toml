@@ -1,0 +1,15 @@
+# Relay server for Yonder: https://github.com/Shrishesha4/yonder/blob/main/docs/sharing.md
+# The password isn't here. It is in /etc/yonder-relay/password, and without one the relay doesn't start.
+enable_quic_addr_discovery = true
+enable_metrics = false
+# Only for a check that Yonder doesn't need, so nobody outside gets to it
+http_bind_addr = "127.0.0.1:3340"
+access.shared_token = []
+
+[tls]
+https_bind_addr = "[::]:443"
+quic_bind_addr = "[::]:7842"
+cert_mode = "LetsEncrypt"
+hostname = "relay.example.org"
+contact = "you@example.org"
+cert_dir = "/var/lib/yonder-relay"
