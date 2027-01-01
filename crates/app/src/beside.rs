@@ -4,6 +4,7 @@
 #[cfg(target_os = "macos")]
 use crate::pages::Pages;
 use crate::paper::Paper;
+use crate::select::{Picks, copied};
 use crate::state::{off, yonder};
 use crate::style::ui;
 use crate::widgets::{Seen, running};
@@ -85,6 +86,46 @@ impl Beside {
             Some(Side::Paper(paper)) => paper.update(cx, |p, cx| p.show_line(line, part, cx)),
             #[cfg(target_os = "macos")]
             Some(Side::Pages(pages)) => pages.update(cx, |p, cx| p.show_part(part, cx)),
+            _ => {}
+        }
+    }
+
+    /// Copies what is selected on the page. False if nothing is.
+    pub fn copy(&self, cx: &mut Context<Self>) -> bool {
+        match &self.side {
+            Some(Side::Paper(paper)) => {
+                let text = paper.read(cx).selected();
+                let some = text.is_some();
+                text.into_iter().for_each(|t| copied(t, "The selected text is", cx));
+                some
+            }
+            #[cfg(target_os = "macos")]
+            Some(Side::Pages(pages)) => pages.update(cx, |p, cx| p.copy_selected(cx)),
+            _ => false,
+        }
+    }
+
+    pub fn select_all(&self, cx: &mut Context<Self>) {
+        match &self.side {
+            Some(Side::Paper(paper)) => paper.update(cx, |p, cx| {
+                p.picking().all(p.pieces());
+                cx.notify();
+            }),
+            #[cfg(target_os = "macos")]
+            Some(Side::Pages(pages)) => pages.update(cx, |p, cx| p.select_all(cx)),
+            _ => {}
+        }
+    }
+
+    pub fn select_none(&self, cx: &mut Context<Self>) {
+        match &self.side {
+            Some(Side::Paper(paper)) => paper.update(cx, |p, cx| {
+                if p.picking().clear() {
+                    cx.notify();
+                }
+            }),
+            #[cfg(target_os = "macos")]
+            Some(Side::Pages(pages)) => pages.update(cx, |p, cx| p.select_none(cx)),
             _ => {}
         }
     }

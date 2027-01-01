@@ -1,6 +1,7 @@
 //! Copies, moves and deletions while they run, and how to take them back.
 
 use crate::commands;
+use crate::dialogs::Dialog;
 use crate::state::{Asking, NeedsAdmin, Tone, change_state, change_tags, may_be_admin, off, toast, toast_with, yonder};
 use gpui::*;
 use std::collections::HashMap;
@@ -8,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use yonder_core::config::{self, Unfinished};
+use yonder_core::heavy::{self, Weight};
 use yonder_core::ops::{self, Action as Work, Choice, Outcome, Progress, Task as Order};
 use yonder_core::ssh::{Hub, Lane};
 use yonder_core::{Location, Source, text};
@@ -387,6 +389,43 @@ pub fn start(order: Order, cx: &mut App) {
     start_how(order, How::default(), cx)
 }
 
+/// Copies, but asks first if it is more than anyone would expect from two keys.
+pub fn start_asking(order: Order, cx: &mut App) {
+    let files = yonder(cx).settings.files.clone();
+    let (Some(into), true) = (order.into.clone(), order.action == Work::Copy && files.ask_before_large) else {
+        return start(order, cx);
+    };
+    let hub = yonder(cx).hub.clone();
+    let items = order.items.clone();
+    let count = off(move || {
+        let mut all = Weight::default();
+        // Nearly always they come from one place.
+        let source = &items.first()?.source;
+        let paths: Vec<_> = items.iter().filter(|i| i.source == *source).map(|i| i.path.clone()).collect();
+        let fs = hub.fs(source, Lane::Browse).ok()?;
+        let near = *source == Source::LOCAL && into.source == Source::LOCAL;
+        let free = near && paths.iter().all(|p| yonder_core::local::copies_are_free(p, &into.path));
+        all.clone_from(&heavy::weigh(&*fs, &paths, heavy::PATIENCE));
+        // What was picked one by one is meant.
+        let inside = all.items > items.len() as u64;
+        let heavy = all.is_heavy(files.large_items.into(), u64::from(files.large_gb) * 1_000_000_000, free);
+        (inside && heavy).then_some(all)
+    });
+    cx.spawn(async move |cx| {
+        let heavy = count.await;
+        cx.update(|cx| match heavy.zip(crate::state::front(cx)) {
+            None => start(order, cx),
+            Some((weight, (window, shell))) => {
+                let _ = window.update(cx, |_, window, cx| {
+                    let dialog = cx.new(|cx| Dialog::heavy(order, &weight, cx));
+                    shell.update(cx, |shell, cx| shell.show(dialog, window, cx));
+                });
+            }
+        });
+    })
+    .detach();
+}
+
 /// A step of something that says itself how it went.
 pub fn start_then(order: Order, then: Then, cx: &mut App) {
     start_how(order, How { quiet: true, then: Some(then), ..Default::default() }, cx)
@@ -442,6 +481,7 @@ pub fn start_how(order: Order, how: How, cx: &mut App) {
             into: into.clone(),
             targets: order.targets.clone(),
             parts: order.again.iter().flat_map(|a| a.parts.clone()).collect(),
+            without_made: order.without_made,
         }),
         _ => None,
     };

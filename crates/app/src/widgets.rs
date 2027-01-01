@@ -88,6 +88,58 @@ fn pretty(key: &Keystroke) -> String {
     }
 }
 
+/// Whether keys are shown next to what they do. So it is while Cmd or Ctrl is held for a moment.
+pub struct Hints(pub bool);
+
+impl Global for Hints {}
+
+/// The keys of something, shown while [`Hints`] are. Otherwise it takes no room.
+#[derive(IntoElement)]
+pub enum Hint {
+    /// Those of a command, below its tool
+    Below(&'static str),
+    /// Those of a command, at the right end of its field
+    End(&'static str),
+    /// Any, in a row with other things
+    Inline(String),
+}
+
+impl RenderOnce for Hint {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        if !cx.try_global::<Hints>().is_some_and(|h| h.0) {
+            return div().absolute().into_any_element();
+        }
+        let ui = crate::style::ui(cx);
+        let keys = match &self {
+            Self::Below(name) | Self::End(name) => commands::find(name).and_then(|c| keys_of(c, cx)),
+            Self::Inline(keys) => Some(pretty_keys(keys, cx).into()),
+        };
+        let Some(keys) = keys else { return div().absolute().into_any_element() };
+        let pill = div()
+            .flex_none()
+            .px_1()
+            .rounded(px(4.))
+            .bg(ui.accent)
+            .text_color(ui.on_accent)
+            .text_size(ui.size * 0.77)
+            .line_height(relative(1.5))
+            .whitespace_nowrap()
+            .font_weight(FontWeight::MEDIUM)
+            .child(keys);
+        match self {
+            Self::Inline(_) => pill.into_any_element(),
+            Self::End(_) => {
+                div().absolute().right(px(4.)).top_0().h_full().flex().items_center().child(pill).into_any_element()
+            }
+            Self::Below(_) => {
+                let row = div().absolute().left_0().w_full().bottom(ui.px(-7.)).flex().justify_center().child(pill);
+                // Above its neighbours, and not cut off by what it is in
+                deferred(row).into_any_element()
+            }
+        }
+    }
+}
+
 /// A button that is only an icon.
 pub fn tool(id: impl Into<ElementId>, which: Icon, on: bool, ui: &Rc<Ui>) -> Stateful<Div> {
     let hover = ui.hover;
@@ -108,13 +160,13 @@ pub fn tool(id: impl Into<ElementId>, which: Icon, on: bool, ui: &Rc<Ui>) -> Sta
 /// A tool that does one of the commands.
 pub fn command_tool(name: &'static str, which: Icon, on: bool, enabled: bool, ui: &Rc<Ui>) -> Stateful<Div> {
     let command = commands::find(name).expect("a command");
-    tool(name, which, on, ui).aria_label(command.title).tooltip(tip_for(name)).when(!enabled, |d| d.opacity(0.35)).when(
-        enabled,
-        |d| {
-            d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| window.dispatch_action((command.build)(), cx))
-        },
-    )
+    let tool = tool(name, which, on, ui).aria_label(command.title).tooltip(tip_for(name));
+    tool.when(!enabled, |d| d.opacity(0.35)).when(enabled, |d| {
+        d.relative()
+            .child(Hint::Below(name))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| window.dispatch_action((command.build)(), cx))
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -520,6 +520,89 @@ fn tools_on_a_server() {
     docker("rm -rf '/home/ada/a repo'");
 }
 
+fn how_a_server_is_doing() {
+    use yonder_core::health::{self, Containers, Knock, Running, Wanted};
+    // There is no Docker in the container, so this stands in for it.
+    docker(
+        r#"cat > /usr/local/bin/docker <<'END'
+#!/bin/sh
+case "$1" in
+ps) printf 'lamp-db\tpostgres:18\tUp 3 days (healthy)\t127.0.0.1:5432->5432/tcp\tlamp\n'
+    printf 'tides\ttides:2\tExited (0) 2 hours ago\t\t\n' ;;
+stats) printf 'lamp-db\t12.50%%\t64MiB / 2GiB\n' ;;
+logs) echo "ready to light up"; sleep 30 ;;
+esac
+END
+chmod +x /usr/local/bin/docker"#,
+    );
+    let (hub, asked) = hub(&[]);
+    let hub = Arc::new(hub);
+    let source = Source::ssh("box");
+    let wanted = Wanted { containers: true, use_of_containers: true };
+    let mut watching = health::watch(&hub, &source, wanted).unwrap();
+    watching.report().unwrap();
+    // The second report knows how much was done since the first one.
+    let health = watching.report().unwrap();
+    assert!(health.system.starts_with("Debian") && health.cores > 0 && health.cpu.is_some(), "{health:?}");
+    assert!(health.memory.is_some_and(|m| m.used > 0 && m.used < m.total), "{health:?}");
+    assert!(
+        health.disks.iter().any(|d| d.at == "/") && health.processes.iter().any(|p| p.name == "sshd"),
+        "{health:?}"
+    );
+    let Containers::All(all) = &health.containers else { panic!("{health:?}") };
+    assert_eq!(
+        (all[0].name.as_str(), all[0].running, all[0].project.as_deref()),
+        ("lamp-db", Running::Yes, Some("lamp"))
+    );
+    assert_eq!((all[0].cpu, all[0].memory), (Some(0.125), Some(64 << 20)));
+    assert_eq!((all[1].running, all[1].project.as_deref()), (Running::No, None));
+    let goes_on = || docker("pgrep -xc sleep || true") != "0\n";
+    assert!(goes_on());
+    drop(watching);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(!goes_on(), "nothing goes on there once nobody looks");
+    let mut log = hub.script(&source, &health::log_of("lamp-db").unwrap()).unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut log, &mut line).unwrap();
+    assert_eq!(line, "ready to light up\n");
+    // Knocking doesn't sign in.
+    let (address, port) = health::way_to(&hub, "box").unwrap().unwrap();
+    assert!(matches!(health::knock(&address, port, true), Knock::Answers(_)));
+    assert!(matches!(health::knock("127.0.0.1", 1, true), Knock::Silent));
+    assert!(asked.lock().is_empty());
+    docker("rm /usr/local/bin/docker");
+
+    // One password is enough for that and for the files.
+    let (hub, asked) = self::hub(&[Some("right password")]);
+    let source = Source::ssh("by-password");
+    let watching = health::watch(&hub, &source, Wanted::default()).unwrap();
+    let fs = hub.fs(&source, Lane::Browse).unwrap();
+    drop(watching);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(fs.list(Path::new("/etc")).is_ok() && asked.lock().len() == 1);
+
+    // A script that opened the connection leaves it to others.
+    let (hub, _) = self::hub(&[]);
+    let mut first = hub.script(&Source::ssh("box"), "echo ready; sleep 60").unwrap();
+    std::io::BufRead::read_line(&mut first, &mut String::new()).unwrap();
+    let fs = hub.fs(&Source::ssh("box"), Lane::Browse).unwrap();
+    drop(first);
+    std::thread::sleep(Duration::from_millis(1800));
+    assert!(fs.list(Path::new("/etc")).is_ok());
+}
+
+fn turned_off() {
+    let (hub, _) = hub(&[]);
+    let (there, off) = (Source::ssh("box"), Source::ssh("bob"));
+    hub.off.set([off.clone()]);
+    for source in [off.clone(), off.with_root(true)] {
+        let e = hub.fs(&source, Lane::Browse).map(|_| ()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ConnectionRefused);
+        assert!(hub.script(&source, "id").is_err());
+    }
+    assert!(hub.fs(&there, Lane::Browse).is_ok());
+}
+
 fn main() {
     if let Some(code) = askpass::run() {
         std::process::exit(code);
@@ -528,7 +611,7 @@ fn main() {
         println!("no test server, so nothing to do here (see packaging/test-ssh.sh)");
         return;
     }
-    let tests: [(&str, fn()); 12] = [
+    let tests: [(&str, fn()); 14] = [
         ("files_and_folders", files_and_folders),
         ("copies_both_ways", copies_both_ways),
         ("replacing_on_a_server", replacing_on_a_server),
@@ -540,6 +623,8 @@ fn main() {
         ("read_only_servers", read_only_servers),
         ("scripts_on_a_server", scripts_on_a_server),
         ("tools_on_a_server", tools_on_a_server),
+        ("how_a_server_is_doing", how_a_server_is_doing),
+        ("turned_off", turned_off),
         ("going_on_after_a_break", going_on_after_a_break),
     ];
     let only = std::env::args().nth(1).filter(|a| !a.starts_with('-'));

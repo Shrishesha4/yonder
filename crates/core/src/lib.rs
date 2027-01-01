@@ -1,6 +1,7 @@
 //! Everything in Yonder that isn't the window: files here and on servers, and what can be done with them.
 
 pub mod archive;
+pub mod away;
 pub mod cache;
 pub mod cells;
 pub mod compare;
@@ -16,6 +17,8 @@ pub mod git;
 pub mod grep;
 pub mod guard;
 pub mod hash;
+pub mod health;
+pub mod heavy;
 pub mod highlight;
 pub mod index;
 pub mod jsonc;
@@ -29,6 +32,7 @@ pub mod relay;
 pub mod rename;
 pub mod s3;
 pub mod script;
+pub mod servers;
 pub mod sftp;
 pub mod sort;
 pub mod ssh;

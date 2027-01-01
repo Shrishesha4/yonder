@@ -40,6 +40,9 @@ several threads share the work.
 
 On the same disk, files are cloned where the file system can do that, so a copy takes no time and no space.
 
+**Deleting** for good moves a folder out of sight first ([`away.rs`](../crates/core/src/away.rs)), which takes no time, and then
+removes it with several threads in the background. If Yonder is closed in between, the rest goes at the next start.
+
 **Undo** moves things back, or puts a copy in the trash. On servers it asks first, since there is no trash. Replacing
 can't be undone, and Yonder doesn't pretend it can.
 
@@ -52,7 +55,8 @@ A folder has one listing, and seven ways to draw it ([`Layout`](../crates/core/s
 into one ([`tree.rs`](../crates/core/src/tree.rs)), so sorting, selecting and copying work as in any other view.
 
 [`index`](../crates/core/src/index) is one thread that reads folders with the lowest priority, and keeps names, sizes and sums. On a
-Mac, the system's file events say what changed, also since the last time. Elsewhere folders are looked at again now and then.
+Mac, the system's file events say what changed, also since the last time. A folder that changes all the time, such as a browser's
+cache, is read less and less often ([`pace.rs`](../crates/core/src/index/pace.rs)), so that it costs no battery. Elsewhere folders are looked at again now and then.
 Folders ask it for sums, and `find.rs` for names. Where it doesn't know something, both read for themselves as they do without it.
 
 ## Tools
@@ -74,6 +78,10 @@ protocol. It sends many questions without waiting for answers, which is what mak
 When `ssh` needs an answer, it runs a helper program (`SSH_ASKPASS`). That is Yonder itself, started a second time, which
 passes the question to the window through a private socket with a secret known only to the two. No password is ever written
 down or put on a command line.
+
+**How a server is doing** ([`health.rs`](../crates/core/src/health.rs)) is a script that runs there for as long as somebody looks, and
+writes a report every few seconds: `/proc` on Linux, the system's own small programs on a Mac. Before that, Yonder only opens a
+connection to the port and closes it again.
 
 ## What is inside of files
 
@@ -122,6 +130,8 @@ others, and report back. If you open another folder before the first has arrived
 - `sheet.rs`: the frame for the larger tools, each in a file of its own: `contents.rs` (search inside files), `names.rs`,
   `log_view.rs`, `compare_view.rs`, `disk_map.rs`, `twins.rs`, `accounts.rs` (adding storage) and `welcome.rs`
 - `views.rs`: the views besides the list and the grid
+- `overview.rs`: the board with all servers, and a closer look at one. `servers.rs`: their groups and menus
+- `select.rs`: selecting text with the mouse, wherever pages and documents are drawn
 - `grid.rs`, `pages.rs`, `paper.rs`, `film_view.rs`, `photo_view.rs`: tables, PDFs, documents, films and pictures in quick look
 - `written.rs`, `web.rs`, `beside.rs`: what Markdown and web pages look like, and showing that beside their text
 - `editor.rs`, `cells.rs`, `retouch.rs`, `trim.rs`, `convert.rs`: changing text, tables, pictures and films, and turning them into

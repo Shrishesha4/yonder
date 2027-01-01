@@ -264,6 +264,21 @@ struct Contributed {
     path: String,
 }
 
+impl Contributed {
+    /// Its name, which can be a word that is explained in another file
+    fn name(&self, words: &HashMap<String, Value>) -> Option<String> {
+        let label = self.label.as_ref().or(self.id.as_ref())?;
+        match label.strip_prefix('%').and_then(|l| l.strip_suffix('%')) {
+            Some(key) => Some(words.get(key)?.as_str()?.to_string()),
+            None => Some(label.clone()),
+        }
+    }
+
+    fn dark(&self) -> bool {
+        !matches!(self.ui.as_deref(), Some("vs" | "hc-light"))
+    }
+}
+
 fn in_extension(dir: &Path, from: &str) -> Vec<Choice> {
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
     // Most extensions have no themes. Don't take them apart to find out.
@@ -273,12 +288,7 @@ fn in_extension(dir: &Path, from: &str) -> Vec<Choice> {
         read("package.nls.json").and_then(|t| crate::jsonc::parse(&t).ok()).unwrap_or_default();
     let choice = |t: &Contributed| {
         let path = inside(dir, &t.path)?;
-        let label = t.label.as_ref().or(t.id.as_ref())?;
-        let name = match label.strip_prefix('%').and_then(|l| l.strip_suffix('%')) {
-            Some(key) => words.get(key)?.as_str()?.to_string(),
-            None => label.clone(),
-        };
-        let dark = !matches!(t.ui.as_deref(), Some("vs" | "hc-light"));
+        let (name, dark) = (t.name(&words)?, t.dark());
         path.is_file().then(|| Choice { name, dark, from: from.into(), file: File::Path(path) })
     };
     package.contributes.themes.iter().filter_map(choice).collect()
@@ -315,6 +325,20 @@ impl Raw {
             && let Some(dir) = path.parent()
         {
             self.add_file(&dir.join(base), depth + 1)?;
+        }
+        self.add_value(&value);
+        Ok(())
+    }
+
+    /// The same for files that `read` gives
+    fn add_with(&mut self, read: &dyn Fn(&str) -> io::Result<Vec<u8>>, path: &Path, depth: usize) -> io::Result<()> {
+        let data = read(&path.to_string_lossy().replace('\\', "/"))?;
+        let value: Value = crate::jsonc::parse(&String::from_utf8_lossy(&data))?;
+        if let Some(base) = value["include"].as_str()
+            && depth < 4
+            && let Some(base) = path.parent().and_then(|dir| inside(dir, base))
+        {
+            self.add_with(read, &base, depth + 1)?;
         }
         self.add_value(&value);
         Ok(())
@@ -453,8 +477,20 @@ pub struct Online {
     pub description: Option<String>,
     #[serde(default, rename = "downloadCount")]
     pub downloads: u64,
+    #[serde(default)]
     files: BTreeMap<String, String>,
 }
+
+/// One of the themes in an extension that isn't here yet
+#[derive(Clone, Debug)]
+pub struct Preview {
+    pub name: String,
+    pub dark: bool,
+    pub theme: Theme,
+}
+
+/// Themes to show of one extension. Some have dozens.
+const PREVIEWS: usize = 6;
 
 const REGISTRY: &str = "https://open-vsx.org";
 
@@ -496,6 +532,66 @@ impl Online {
         }
         install(&fetch(url, 64 << 20)?)
     }
+
+    pub fn id(&self) -> String {
+        format!("{}.{}", self.namespace, self.name)
+    }
+
+    /// How its themes look. Reads only the files with the colours, and keeps none of them.
+    pub fn previews(&self) -> io::Result<Vec<Preview>> {
+        let plain = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "-._".contains(c));
+        if ![&self.namespace, &self.name, &self.version].into_iter().all(|s| plain(s)) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let top = format!("{REGISTRY}/vscode/unpkg/{}/{}/{}/extension", self.namespace, self.name, self.version);
+        previews(&|path| fetch(&format!("{top}/{}", escaped(path)), 4 << 20))
+    }
+
+    /// For the tour, which never asks the registry
+    pub fn made_up(namespace: &str, name: &str, title: &str, downloads: u64) -> Self {
+        Self {
+            namespace: namespace.into(),
+            name: name.into(),
+            version: "1.0.0".into(),
+            title: Some(title.into()),
+            description: None,
+            downloads,
+            files: BTreeMap::new(),
+        }
+    }
+}
+
+/// A path for an address. Slashes stay.
+fn escaped(path: &str) -> String {
+    let keep = |b: u8| b.is_ascii_alphanumeric() || b"-._~/".contains(&b);
+    path.bytes().map(|b| if keep(b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// The first themes of an extension, of which `read` gives the files.
+fn previews(read: &dyn Fn(&str) -> io::Result<Vec<u8>>) -> io::Result<Vec<Preview>> {
+    let text = |path: &str| read(path).map(|d| String::from_utf8_lossy(&d).into_owned());
+    let package: Package = crate::jsonc::parse(&text("package.json")?)?;
+    let themes = &package.contributes.themes;
+    if themes.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "This extension has no colour themes"));
+    }
+    let coded = |t: &Contributed| t.label.as_ref().is_some_and(|l| l.starts_with('%'));
+    let words: HashMap<String, Value> = match themes.iter().any(coded) {
+        true => text("package.nls.json").ok().and_then(|t| crate::jsonc::parse(&t).ok()).unwrap_or_default(),
+        false => HashMap::new(),
+    };
+    let mut out = Vec::new();
+    for one in themes.iter().take(PREVIEWS) {
+        let Some(name) = one.name(&words) else { continue };
+        let Some(path) = inside(Path::new(""), &one.path) else { continue };
+        let mut raw = Raw::default();
+        // Some are written in other formats, such as TextMate's. They get no picture.
+        if raw.add_with(read, &path, 0).is_ok() && !raw.colors.is_empty() {
+            let theme = raw.theme(&name, one.dark());
+            out.push(Preview { name, dark: one.dark(), theme });
+        }
+    }
+    Ok(out)
 }
 
 /// Takes the themes out of a `.vsix` file. Nothing else in it is unpacked, and nothing is ever run.
@@ -600,6 +696,37 @@ mod tests {
             with_changes(t, &BTreeMap::from([("accent".into(), "#ff0000".into()), ("nope".into(), "#fff".into())]));
         assert_eq!(changed.colors.accent, Color::rgb(0xff0000));
         assert_eq!(Colors::NAMES.len(), 25);
+    }
+
+    #[test]
+    fn previews_of_an_extension() {
+        let files = HashMap::from([
+            (
+                "package.json",
+                r#"{"contributes": {"themes": [
+                {"label": "%night%", "uiTheme": "vs-dark", "path": "./themes/night one.json"},
+                {"label": "Day", "uiTheme": "vs", "path": "./themes/day.json"},
+                {"label": "Old", "uiTheme": "vs", "path": "./themes/old.tmTheme"},
+                {"label": "Thief", "uiTheme": "vs", "path": "../../secrets.json"}]}}"#,
+            ),
+            ("package.nls.json", r#"{"night": "Night"}"#),
+            ("themes/night one.json", r##"{"include": "./base.json", "colors": {"editor.background": "#101018"}}"##),
+            ("themes/base.json", r##"{"colors": {"editor.background": "#000000", "sideBar.background": "#202028"}}"##),
+            ("themes/day.json", r##"{"colors": {"editor.background": "#fafafa"}}"##),
+            ("themes/old.tmTheme", "<plist></plist>"),
+        ]);
+        let read = |path: &str| {
+            files.get(path).map(|t| t.as_bytes().to_vec()).ok_or_else(|| {
+                assert!(!path.contains("secrets"), "{path}");
+                io::ErrorKind::NotFound.into()
+            })
+        };
+        let found = previews(&read).unwrap();
+        let names: Vec<_> = found.iter().map(|p| (p.name.as_str(), p.dark)).collect();
+        assert_eq!(names, [("Night", true), ("Day", false)]);
+        assert_eq!(found[0].theme.colors.background, Color::rgb(0x101018));
+        assert_eq!(found[0].theme.colors.sidebar, Color::rgb(0x202028));
+        assert_eq!(escaped("themes/night one.json"), "themes/night%20one.json");
     }
 
     #[test]

@@ -1,17 +1,18 @@
 //! Favourites, saved views, servers and disks.
 
+use crate::commands::Overview;
 use crate::folder_view::{Dragged, drop_target};
 use crate::icons::{Icon, icon};
 use crate::menu::{self, Item};
 use crate::pane::{icon_of, mark_of};
 use crate::sharing;
 use crate::shell::Shell;
-use crate::state::{Tone, Yonder, change_places, change_settings, off, toast, yonder};
+use crate::state::{Far, Tone, Yonder, change_places, change_settings, change_state, off, toast, yonder};
 use crate::style::{Ui, ui};
 use crate::widgets::{Seen, command_tool, scrollbar, tip, tool};
 use gpui::{prelude::*, *};
 use std::rc::Rc;
-use yonder_core::config::View;
+use yonder_core::config::{self, Part, View};
 use yonder_core::local::Volume;
 use yonder_core::tags::Colour;
 use yonder_core::{Location, Source, text};
@@ -31,7 +32,16 @@ struct Moving {
     name: SharedString,
 }
 
+/// A server on its way to another place or group
+struct MovingFar {
+    source: Source,
+    name: SharedString,
+}
+
 struct MovingGhost(SharedString);
+
+/// Stands in the list of what is closed while the hidden servers are shown
+const SHOWN: &str = "show hidden servers";
 
 impl Render for MovingGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -108,28 +118,54 @@ impl Sidebar {
             .child(div().flex_1().min_w_0().truncate().child(name))
     }
 
-    fn section(
-        &self,
-        title: &'static str,
-        more: Option<AnyElement>,
-        children: Vec<AnyElement>,
-        ui: &Rc<Ui>,
-    ) -> impl IntoElement + use<> {
-        div()
+    /// A part with its title. A click on that closes it, or opens it again.
+    fn section(&self, part: Part, more: Vec<AnyElement>, children: Vec<AnyElement>, ui: &Rc<Ui>, cx: &App) -> Div {
+        let folded = is_folded(part.label(), cx);
+        let arrow = icon(if folded { Icon::right } else { Icon::open }, ui.px(11.), ui.muted);
+        let servers = part == Part::Servers;
+        let arrow = div()
+            .id(("fold", part as usize))
+            .aria_label(if folded { "Open" } else { "Close" })
+            .p_0p5()
+            .rounded(ui.inner())
+            .when(!folded, |d| d.opacity(0.).group_hover("section", |d| d.opacity(1.)))
+            .hover(|d| d.bg(ui.hover))
+            .child(arrow)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                fold(part.label().into(), !folded, cx)
+            });
+        let title = div()
+            .id(("section", part as usize))
+            .role(Role::Button)
+            .aria_label(part.label())
             .flex()
-            .flex_col()
-            .pb_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(ui.px(8.))
-                    .h(ui.px(24.))
-                    .child(ui.heading(title))
-                    .children(more),
-            )
-            .children(children)
+            .items_center()
+            .gap_1()
+            .rounded(ui.inner())
+            .hover(|d| d.text_color(ui.text))
+            .child(ui.heading(part.label()))
+            .child(arrow)
+            .when(servers, |d| d.tooltip(tip("See all servers, and what they do")).seen("servers-title"))
+            .on_click(move |_, window, cx| match servers {
+                true => window.dispatch_action(Box::new(Overview), cx),
+                false => fold(part.label().into(), !folded, cx),
+            });
+        let head = div()
+            .id(("part", part as usize))
+            .group("section")
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(ui.px(8.))
+            .h(ui.px(24.))
+            .child(title)
+            .child(div().flex().items_center().children(more))
+            .on_mouse_down(MouseButton::Right, move |e, window, cx| {
+                cx.stop_propagation();
+                menu::open(e.position, part_menu(part, cx), window, cx)
+            });
+        div().flex().flex_col().pb_3().child(head).when(!folded, |d| d.children(children))
     }
 
     fn favourites(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -145,6 +181,7 @@ impl Sidebar {
                 .tooltip(tip(place.to_string()))
                 .on_click(move |e, window, cx| Shell::go(go.clone(), e.modifiers().secondary(cx), window, cx))
                 .on_mouse_down(MouseButton::Right, move |e, window, cx| {
+                    cx.stop_propagation();
                     let place = menu_place.clone();
                     let items = vec![
                         Item::run("Open in a new tab", Icon::plus, {
@@ -187,6 +224,7 @@ impl Sidebar {
                 .tooltip(tip(about))
                 .on_click(move |_, window, cx| Shell::show_view(open.clone(), window, cx))
                 .on_mouse_down(MouseButton::Right, move |e, window, cx| {
+                    cx.stop_propagation();
                     let view = view.clone();
                     let items = vec![
                         Item::run("Rename", Icon::pencil, move |window, cx| {
@@ -225,120 +263,137 @@ impl Sidebar {
     }
 
     /// A server, a container or a storage
-    fn far(&self, id: ElementId, place: Location, about: String, ui: &Rc<Ui>, cx: &mut Context<Self>) -> AnyElement {
+    fn far(&self, far: Far, group: Option<SharedString>, ui: &Rc<Ui>, cx: &mut Context<Self>) -> AnyElement {
+        let Far { place, about } = far;
         let source = place.source.clone();
+        let servers = &yonder(cx).settings.servers;
+        let (hidden, off) = (servers.is_hidden(&source), servers.is_off(&source));
         let connected = yonder(cx).hub.is_open(&source);
         let locked = yonder(cx).hub.locks.has(&source);
         let on = self.here.as_ref().is_some_and(|h| h.source.same_machine(&source));
-        let menu_place = place.clone();
+        let about = match (off, locked) {
+            (true, _) => format!("{about}\nTurned off: Yonder doesn't connect to it"),
+            (_, true) => format!("{about}\nYonder changes nothing here"),
+            _ => about,
+        };
+        let moving = MovingFar { source: source.clone(), name: source.label().into() };
+        let (menu_place, before) = (place.clone(), source.clone());
+        let color = ui.accent;
         let row = self
             .entry(
-                id,
+                SharedString::from(format!("far-{}", place.source.label())),
                 icon_of(&source),
                 if connected { ui.remote } else { ui.muted },
                 source.label().to_string(),
                 on,
                 ui,
             )
-            .tooltip(tip(if locked { format!("{about}\nYonder changes nothing here") } else { about }))
+            .seen(&format!("far-{}", source.label()))
+            .when(group.is_some(), |d| d.ml(ui.px(10.)))
+            .when(off || hidden, |d| d.opacity(0.55))
+            .tooltip(tip(about))
+            .when(hidden, |d| d.child(icon(Icon::eye_off, ui.px(12.), ui.muted)))
+            .when(off, |d| d.child(icon(Icon::power, ui.px(12.), ui.muted)))
             .when(locked, |d| d.child(icon(Icon::lock, ui.px(12.), ui.warning)))
             .when(connected, |d| d.child(div().size(ui.px(6.)).rounded_full().bg(ui.success)))
             .on_click({
                 let place = place.clone();
-                move |e, window, cx| Shell::go(place.clone(), e.modifiers().secondary(cx), window, cx)
+                move |e, window, cx| match off {
+                    true => crate::servers::offer_to_turn_on(&place, cx),
+                    false => Shell::go(place.clone(), e.modifiers().secondary(cx), window, cx),
+                }
             })
             .on_mouse_down(MouseButton::Right, move |e, window, cx| {
-                let items = Self::far_menu(menu_place.clone(), connected, locked);
-                menu::open(e.position, items, window, cx);
+                cx.stop_propagation();
+                menu::open(e.position, crate::servers::menu_of(&menu_place, e.position, cx), window, cx);
+            })
+            .on_drag(moving, |m, _, _, cx| cx.new(|_| MovingGhost(m.name.clone())))
+            .drag_over::<MovingFar>(move |d, _, _, _| d.border_t_2().border_color(color))
+            .on_drop::<MovingFar>(move |m, _, cx| {
+                cx.stop_propagation();
+                crate::servers::put(&m.source, group.as_deref(), Some(&before), cx)
             });
         if connected { drop_target(row, place, ui).into_any_element() } else { row.into_any_element() }
     }
 
-    fn far_menu(place: Location, connected: bool, locked: bool) -> Vec<Item> {
-        let source = place.source.clone();
-        let mut items = vec![Item::run("Open in a new tab", Icon::plus, {
-            let place = place.clone();
-            move |window, cx| Shell::go(place.clone(), true, window, cx)
-        })];
-        if !source.is_storage() {
-            let top = Location::new(source.clone(), "/");
-            items.push(Item::run("Open at the top, /", Icon::up, move |window, cx| {
-                Shell::go(top.clone(), false, window, cx)
-            }));
-            let root = Location::new(source.with_root(true), "/");
-            items.push(Item::run("Open as administrator", Icon::shield, move |window, cx| {
-                Shell::go(root.clone(), true, window, cx)
-            }));
-            items.push(Item::run("Open a terminal", Icon::terminal, move |_, cx| crate::system::terminal(&place, cx)));
-        }
-        if let Source::Docker { name, .. } = &source {
-            let name = name.to_string();
-            items.push(Item::run("Follow its log", Icon::log, move |window, cx| {
-                crate::log_view::container(&name, window, cx)
-            }));
-        }
-        items.push(Item::Line);
-        items.push(
-            Item::run("Read-only", Icon::lock, {
-                let source = source.clone();
-                move |_, cx| set_read_only(&source, !locked, cx)
+    /// The title of a group of servers
+    fn group(&self, name: SharedString, count: usize, ui: &Rc<Ui>, cx: &App) -> AnyElement {
+        let folded = is_folded(&group_key(&name), cx);
+        let (fold_name, menu_name, put_name) = (name.clone(), name.clone(), name.clone());
+        let color = ui.accent.opacity(0.22);
+        div()
+            .id(SharedString::from(format!("group-{name}")))
+            .role(Role::ListItem)
+            .aria_label(format!("The group {name}"))
+            .seen(&format!("group-{name}"))
+            .flex()
+            .items_center()
+            .gap(ui.px(5.))
+            .h(ui.row)
+            .px(ui.px(8.))
+            .rounded(ui.inner())
+            .hover(|d| d.bg(ui.hover))
+            .child(icon(if folded { Icon::right } else { Icon::open }, ui.px(11.), ui.muted))
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name))
+            .child(div().text_size(ui.small()).text_color(ui.muted).child(text::count(count)))
+            .on_click(move |_, _, cx| fold(group_key(&fold_name), !folded, cx))
+            .on_mouse_down(MouseButton::Right, move |e, window, cx| {
+                cx.stop_propagation();
+                menu::open(e.position, crate::servers::menu_of_group(&menu_name), window, cx)
             })
-            .ticked(locked),
-        );
-        if connected {
-            let source = source.clone();
-            items.push(Item::run("Disconnect", Icon::eject, move |_, cx| {
-                yonder(cx).hub.close(&source);
-                cx.refresh_windows();
-            }));
-        }
-        if let Source::S3 { account } = &source {
-            let account = account.to_string();
-            items.push(Item::run("Remove this storage", Icon::close, move |_, cx| {
-                crate::accounts::remove(&account, cx)
-            }));
-        }
-        items
+            .drag_over::<MovingFar>(move |d, _, _, _| d.bg(color))
+            .on_drop::<MovingFar>(move |m, _, cx| crate::servers::put(&m.source, Some(&put_name), None, cx))
+            .into_any_element()
     }
 
     fn servers(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut rows = Vec::new();
+        let all = yonder(cx).far();
         let settings = yonder(cx).settings.clone();
-        for (at, host) in yonder(cx).hosts.clone().into_iter().enumerate().filter(|_| settings.ssh.enabled) {
-            let about = match (&host.user, &host.address) {
-                (Some(user), Some(address)) => format!("{user}@{address}"),
-                (None, Some(address)) => address.clone(),
-                _ => host.name.clone(),
-            };
-            let place = Location::new(Source::ssh(&host.name), "~");
-            rows.push(self.far(("server", at).into(), place, about, ui, cx));
-        }
-        for (at, storage) in settings.storage.iter().enumerate() {
-            let host = storage.endpoint.as_deref().unwrap_or("Amazon S3");
-            let about = host.trim_start_matches("https://").to_string();
-            let place = Location::new(Source::s3(&storage.name), "/");
-            rows.push(self.far(("storage", at).into(), place, about, ui, cx));
-        }
-        if settings.docker.enabled {
-            match yonder(cx).containers.clone() {
-                Err(why) => rows.push(hint(why, ui)),
-                Ok(all) if all.is_empty() => rows.push(hint("No container is running.", ui)),
-                Ok(all) => {
-                    for (at, container) in all.into_iter().enumerate() {
-                        let mut about = container.image.clone();
-                        if let Some(project) = &container.project {
-                            about = format!("{project}: {about}");
-                        }
-                        let place = Location::new(Source::docker(&container.name), "/");
-                        rows.push(self.far(("container", at).into(), place, about, ui, cx));
-                    }
-                }
+        let sources: Vec<Source> = all.iter().map(|f| f.place.source.clone()).collect();
+        let arranged = settings.servers.arrange(&sources);
+        let find = |source: &Source| all.iter().find(|f| f.place.source == *source).cloned();
+        for (name, members) in arranged.groups {
+            let name = SharedString::from(name);
+            rows.push(self.group(name.clone(), members.len(), ui, cx));
+            if !is_folded(&group_key(&name), cx) {
+                let members = members.iter().filter_map(find);
+                rows.extend(members.map(|f| self.far(f, Some(name.clone()), ui, cx)));
             }
+        }
+        rows.extend(arranged.rest.iter().filter_map(find).map(|f| self.far(f, None, ui, cx)));
+        if settings.docker.enabled {
+            match &yonder(cx).containers {
+                Err(why) => rows.push(hint(why.clone(), ui)),
+                Ok(all) if all.is_empty() => rows.push(hint("No container is running.", ui)),
+                Ok(_) => {}
+            }
+        }
+        if !arranged.hidden.is_empty() {
+            let open = is_folded(SHOWN, cx);
+            let text = match (open, arranged.hidden.len()) {
+                (true, _) => "Hide them again".to_string(),
+                (false, n) => format!("{n} hidden"),
+            };
+            if open {
+                rows.extend(arranged.hidden.iter().filter_map(find).map(|f| self.far(f, None, ui, cx)));
+            }
+            let row = div()
+                .id("hidden-servers")
+                .seen("hidden-servers")
+                .role(Role::Button)
+                .px(ui.px(8.))
+                .py_0p5()
+                .text_size(ui.small())
+                .text_color(ui.muted)
+                .hover(|d| d.text_color(ui.text))
+                .child(text)
+                .on_click(move |_, _, cx| fold(SHOWN.into(), !open, cx));
+            rows.push(row.into_any_element());
         }
         rows
     }
 
-    /// The colours that are in use
     /// Friends to drop files on
     fn friends(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let friends = yonder(cx).sharing.read(cx).friends();
@@ -377,6 +432,7 @@ impl Sidebar {
         rows.collect()
     }
 
+    /// The colours that are in use
     fn tags(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let row = |colour: Colour| {
             let count = yonder(cx).tags.with_colour(colour).len();
@@ -481,21 +537,62 @@ pub fn set_read_only(source: &Source, on: bool, cx: &mut App) {
     toast(Tone::Good, text, None, cx);
 }
 
-/// What the list of servers can hold
-fn more_places(e: &ClickEvent, window: &mut Window, cx: &mut App) {
-    let settings = &yonder(cx).settings;
-    let (ssh, docker) = (settings.ssh.enabled, settings.docker.enabled);
-    let items = vec![
-        Item::run("Show SSH servers", Icon::server, move |_, cx| change_settings(|s| s.ssh.enabled = !ssh, cx))
-            .ticked(ssh),
-        Item::run("Show Docker containers", Icon::container, move |_, cx| {
-            change_settings(|s| s.docker.enabled = !docker, cx)
-        })
-        .ticked(docker),
+/// Whether a part of the sidebar or a group of servers is closed
+pub fn is_folded(name: &str, cx: &App) -> bool {
+    yonder(cx).state.folded.iter().any(|f| f == name)
+}
+
+pub fn group_key(name: &str) -> String {
+    format!("group {name}")
+}
+
+pub fn fold(name: String, closed: bool, cx: &mut App) {
+    change_state(
+        |s| {
+            s.folded.retain(|f| *f != name);
+            if closed {
+                s.folded.push(name);
+            }
+        },
+        cx,
+    );
+    cx.refresh_windows();
+}
+
+/// The right click on a part's title
+fn part_menu(part: Part, cx: &App) -> Vec<Item> {
+    let folded = is_folded(part.label(), cx);
+    let change = |name: &'static str, which, change: fn(&mut config::Sidebar, Part)| {
+        Item::run(name, which, move |_, cx| change_settings(|s| change(&mut s.sidebar, part), cx))
+    };
+    let mut items = vec![
+        Item::run(
+            if folded { "Open" } else { "Close" },
+            if folded { Icon::open } else { Icon::right },
+            move |_, cx| fold(part.label().into(), !folded, cx),
+        ),
+        change("Move up", Icon::up, |s, p| s.shift(p, -1)),
+        change("Move down", Icon::down, |s, p| s.shift(p, 1)),
+        change("Hide", Icon::eye_off, |s, p| s.hide(p, true)),
         Item::Line,
-        Item::command("add_storage", Icon::bucket),
     ];
-    menu::open(e.position(), items, window, cx);
+    if part == Part::Servers {
+        items.extend(crate::servers::menu_of_all(cx));
+        items.push(Item::Line);
+    }
+    items.extend(parts_menu(cx));
+    items
+}
+
+/// Which parts there are
+fn parts_menu(cx: &App) -> Vec<Item> {
+    let settings = &yonder(cx).settings.sidebar;
+    let item = |part: Part| {
+        let shown = !settings.hidden.contains(&part);
+        let change = move |_: &mut Window, cx: &mut App| change_settings(|s| s.sidebar.hide(part, shown), cx);
+        Item::run(part.label(), Icon::sidebar, change).ticked(shown)
+    };
+    settings.parts().into_iter().map(item).collect()
 }
 
 fn move_item<T>(list: &mut Vec<T>, from: usize, to: usize) {
@@ -512,11 +609,12 @@ impl Render for Sidebar {
         let (tags, friends) = (self.tags(&ui, cx), self.friends(&ui, cx));
         let servers = self.servers(&ui, cx);
         let save = command_tool("save_view", Icon::plus, false, true, &ui).size(ui.px(20.)).into_any_element();
+        let all = command_tool("overview", Icon::network, false, true, &ui).size(ui.px(20.)).into_any_element();
         let more = tool("more-places", Icon::plus, false, &ui)
             .size(ui.px(20.))
             .aria_label("Servers, containers and storage")
             .tooltip(tip("Servers, containers and storage"))
-            .on_click(more_places)
+            .on_click(|e, window, cx| menu::open(e.position(), crate::servers::menu_of_all(cx), window, cx))
             .into_any_element();
         let views = if views.is_empty() {
             vec![hint("Save a folder with its filter and order, to come back to it.", &ui)]
@@ -556,7 +654,7 @@ impl Render for Sidebar {
         };
         let favourites_area = div()
             .id("favourites")
-            .child(self.section("Favourites", None, favourites, &ui))
+            .child(self.section(Part::Favourites, Vec::new(), favourites, &ui, cx))
             .drag_over::<Dragged>({
                 let color = ui.accent.opacity(0.08);
                 move |d, _, _, _| d.bg(color)
@@ -568,6 +666,33 @@ impl Render for Sidebar {
                     crate::system::add_favourite(item.clone(), cx);
                 }
             });
+        let (mut save, mut all_more) = (Some(save), Some(vec![all, more]));
+        let (mut views, mut servers) = (Some(views), Some(servers));
+        let (mut friends, mut tags, mut disks) = (Some(friends), Some(tags), Some(disks));
+        let mut favourites = Some(favourites_area);
+        let hidden = yonder(cx).settings.sidebar.hidden.clone();
+        let parts = yonder(cx).settings.sidebar.parts().into_iter().filter(|p| !hidden.contains(p));
+        let mut shown = Vec::new();
+        for part in parts {
+            let more = match part {
+                Part::Views => save.take().into_iter().collect(),
+                Part::Servers => all_more.take().unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let rows = match part {
+                Part::Favourites => {
+                    shown.extend(favourites.take().map(IntoElement::into_any_element));
+                    continue;
+                }
+                Part::Views => views.take(),
+                Part::Servers => servers.take(),
+                Part::Friends => friends.take().filter(|f| !f.is_empty()),
+                Part::Colours => tags.take().filter(|t| !t.is_empty()),
+                Part::Disks => disks.take(),
+            };
+            let section = rows.map(|rows| self.section(part, more, rows, &ui, cx).into_any_element());
+            shown.extend(section);
+        }
         div()
             .relative()
             .flex()
@@ -581,12 +706,10 @@ impl Render for Sidebar {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .px(ui.px(8.))
-                    .child(favourites_area)
-                    .child(self.section("Saved views", Some(save), views, &ui))
-                    .child(self.section("Servers", Some(more), servers, &ui))
-                    .when(!friends.is_empty(), |d| d.child(self.section("Friends", None, friends, &ui)))
-                    .when(!tags.is_empty(), |d| d.child(self.section("Colours", None, tags, &ui)))
-                    .child(self.section("Disks", None, disks, &ui)),
+                    .on_mouse_down(MouseButton::Right, |e, window, cx| {
+                        menu::open(e.position, parts_menu(cx), window, cx)
+                    })
+                    .children(shown),
             )
             .child(scrollbar("places-scroll", &self.scroll, &ui))
             .child(

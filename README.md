@@ -17,10 +17,12 @@ tenth of a second, and you can do everything without touching the mouse.
 
 - **Servers like folders.** Yonder can list the servers in your SSH configuration, if you allow it. Browse them, look into
   files, copy both ways, edit in place. [More](docs/servers.md)
+- **See how they are.** All servers on one board without edges: which ones are there, how busy each is, what runs on it, and its
+  containers. Put them into groups, hide some, turn others off. [More](docs/servers.md#what-they-do)
 - **Administrator mode.** Open a folder with `sudo`, here or on a server, clearly marked and only for that tab. If a single step
   needs more rights than you have, Yonder offers to do just that one as administrator.
 - **Quick look.** <kbd>Space</kbd> shows pictures, PDFs, films, spreadsheets, Word and PowerPoint files, code in colour, archives
-  and folders, also from a server. Markdown and web pages look as they should. [More](docs/files.md)
+  and folders, also from a server. Markdown and web pages look as they should, and any text can be copied. [More](docs/files.md)
 - **Change files where they are.** Edit text and code, `.csv` files as tables, and Markdown beside its page. Cut and correct
   pictures, take a part out of a film.
 - **Seven views**: list, grid, cards, names only, a tree, columns and a gallery. [More](docs/files.md#views)
@@ -43,7 +45,7 @@ tenth of a second, and you can do everything without touching the mouse.
   [More](docs/themes.md)
 - **Careful with your files.** Nothing is overwritten without asking, half-copied files never get a real name, and most steps
   can be undone. A copy that breaks off goes on where it stopped. A server can be set to read-only, so that nothing in Yonder can
-  change it.
+  change it. Before a slip of the finger copies a hundred thousand files, Yonder asks.
 - **Caches in sight.** See what Yonder and other programs keep, and empty it.
 
 > [!WARNING]
@@ -63,16 +65,16 @@ Privacy & Security → Open Anyway. Without Homebrew, take the `.zip` from the
 
 **Ubuntu 22.04, Debian 12 and newer**, on x86 (`amd64`) or ARM (`arm64`):
 
-    curl -LO https://github.com/Shrishesha4/yonder/releases/download/v0.4.0-alpha.1/yonder-0.4.0-alpha.1-linux-amd64.deb
-    sudo apt install ./yonder-0.4.0-alpha.1-linux-amd64.deb
+    curl -LO https://github.com/Shrishesha4/yonder/releases/download/v0.5.0-alpha.1/yonder-0.5.0-alpha.1-linux-amd64.deb
+    sudo apt install ./yonder-0.5.0-alpha.1-linux-amd64.deb
 
 Films and sounds need `sudo apt install ffmpeg` on Linux. On a Mac, most of them [work without it](docs/files.md#ffmpeg).
 
 **Other Linux** with glibc 2.35 or newer and a graphics driver for Vulkan. Take the `.tar.gz` that ends in `x86_64` or `arm64` from
 the [releases](https://github.com/Shrishesha4/yonder/releases), and copy what is in it into `~/.local`:
 
-    tar -xzf yonder-0.4.0-alpha.1-linux-x86_64.tar.gz
-    cp -r yonder-0.4.0-alpha.1-linux-x86_64/{bin,share} ~/.local/
+    tar -xzf yonder-0.5.0-alpha.1-linux-x86_64.tar.gz
+    cp -r yonder-0.5.0-alpha.1-linux-x86_64/{bin,share} ~/.local/
 
 If the window stays black, the graphics driver is too old. On Debian 12 without a graphics card, such as in a virtual machine,
 `sudo apt install -t bookworm-backports mesa-vulkan-drivers` helps, once
@@ -99,17 +101,20 @@ From a terminal:
 | Convert or compress | <kbd>Cmd+Option+K</kbd> | <kbd>Ctrl+Alt+K</kbd> |
 | Send to a friend | <kbd>Cmd+Shift+S</kbd> | <kbd>Ctrl+Shift+S</kbd> |
 | Split in two, and to the other half | <kbd>Cmd+\\</kbd> <kbd>Tab</kbd> | <kbd>Ctrl+\\</kbd> <kbd>Tab</kbd> |
+| See what your servers do | <kbd>Cmd+Shift+O</kbd> | <kbd>Ctrl+Shift+O</kbd> |
 | Compare the two halves | <kbd>Cmd+Shift+C</kbd> | <kbd>Ctrl+Shift+C</kbd> |
 | Save this view | <kbd>Cmd+Shift+D</kbd> | <kbd>Ctrl+Shift+D</kbd> |
 | Administrator mode | <kbd>Ctrl+Cmd+A</kbd> | <kbd>Ctrl+Shift+A</kbd> |
 
-[All of them](docs/shortcuts.md) can be changed, and there are Vim keys if you like those.
+Hold <kbd>Cmd</kbd> or <kbd>Ctrl</kbd> for a moment to see the keys of tabs and tools. [All of them](docs/shortcuts.md) can be
+changed, and there are Vim keys if you like those.
 
 ## Looks
 
 | | |
 |---|---|
 | ![Quick look at a Rust file](assets/look.png) | ![A word found in the lines of a file](assets/search.png) |
+| ![A board with all servers in their groups, and how each one is](assets/overview.png) | ![One server: processor, memory, graphics, network, disks, processes](assets/server.png) |
 | ![A folder here compared with one on a server](assets/compare.png) | ![A map of what fills a folder](assets/map.png) |
 | ![A picture being cut and corrected](assets/retouch.png) | ![Friends with names of stars, and one of them offers files](assets/sharing.png) |
 | ![A table being edited, one cell selected](assets/table.png) | ![Markdown beside the page it makes](assets/beside.png) |
@@ -135,9 +140,10 @@ Measured on an Apple M4 with files already in the system's memory. `mise run ben
 
 ## Private
 
-No account, nothing measured, nothing sent. Yonder talks to the servers and storage you open, to your friends and the relay
-server you choose if you turn on sharing, to open-vsx.org if you search for a theme there, and to GitHub if you want to hear about new
-versions. [Security](SECURITY.md) has the details.
+No account, nothing measured, nothing sent. Yonder talks to the servers and storage you open, knocks at those in your list while
+you look at the board with all of them, and talks to your friends and the relay server you choose if you turn on sharing, to
+open-vsx.org if you search for a theme there, and to GitHub if you want to hear about new versions. [Security](SECURITY.md) has
+the details.
 
 ## Support
 

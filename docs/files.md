@@ -8,12 +8,15 @@ films to change them in Yonder. <kbd>Cmd+Shift+E</kbd> or <kbd>Ctrl+Shift+E</kbd
 | | |
 |---|---|
 | Pictures | JPEG, PNG, WebP, GIF, AVIF, TIFF, SVG and more. On a Mac also HEIC and the raw files of many cameras. Two fingers, or <kbd>Cmd</kbd> or <kbd>Ctrl</kbd> with the wheel, make them larger |
-| PDF | all pages. Text can be selected and copied. Asks for the password if it has one |
+| PDF | all pages. Asks for the password if it has one |
 | Films and sounds | plays them, and starts anywhere you click on the line. MP4, MOV, M4A, MP3 and WAV on a Mac. For all others, such as WebM and MKV, and on Linux, it needs [ffmpeg](#ffmpeg) |
 | Tables | `.csv`, `.tsv`, `.xlsx`, `.xls`, `.xlsb`, `.ods`. The size doesn't matter: only the rows in sight are read. Selected cells can be copied |
 | Pages | Markdown, Jupyter notebooks and SVG as they are meant to look, with their pictures. HTML too on a Mac. Elsewhere, only its text, headings, tables and pictures. “Show it as text” is at the top |
 | Word and PowerPoint | `.docx`, `.pptx`, for a quick look: text, pictures, tables and colours, without the page breaks and animations of the real thing. Charts are only marked. Not the old `.doc` and `.ppt` |
 | Code and text | with the colours of your theme |
+
+Text can be selected with the mouse and copied in all of these: pages, PDFs, Word and PowerPoint files, tables and code. A double
+click takes a word, <kbd>Cmd+A</kbd> or <kbd>Ctrl+A</kbd> everything, and the button with two sheets copies all of the text at once.
 
 Excel, Word and PowerPoint files can only be looked at. Files from a server are fetched first if they have to be there as a whole,
 larger ones only after you say so.

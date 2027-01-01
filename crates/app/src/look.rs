@@ -6,6 +6,7 @@ use crate::icons::{self, Icon, icon};
 use crate::pages::Pages;
 use crate::paper::{Deck, Paper};
 use crate::photo_view::{Finer, PhotoView};
+use crate::select::{self, Picking, Picks, Said};
 use crate::shell::Shell;
 use crate::shots::drawn;
 use crate::state::{off, yonder};
@@ -23,7 +24,7 @@ use yonder_core::preview::{self, Preview};
 use yonder_core::ssh::Lane;
 use yonder_core::theme::Theme;
 use yonder_core::{Entry, Kind, Location, Source, text};
-use yonder_media::office::{Document, Slides};
+use yonder_media::office::{Align, Document, Slides};
 use yonder_media::pdf::{Pdf, Problem};
 use yonder_media::player::{self, Opened};
 use yonder_media::{photo, table};
@@ -82,6 +83,8 @@ pub struct Quick {
     plays: bool,
     /// What is shown now tells when it changes.
     _watch: Option<Subscription>,
+    /// What is selected, if it is shown here and not in a view of its own
+    picking: Picking,
 }
 
 /// What the person said about this one file. It counts until something else is shown.
@@ -181,6 +184,7 @@ impl Quick {
             asked: Asked::default(),
             plays,
             _watch: None,
+            picking: Picking::default(),
         }
     }
 
@@ -369,6 +373,7 @@ impl Quick {
                     Err(e) => Shown::Text(crate::folder::plain(&e).into()),
                 });
                 if !again {
+                    this.picking.clear();
                     this.lines_at = UniformListScrollHandle::new();
                     this.at = ScrollHandle::new();
                     if let Some(line) = this.line() {
@@ -396,12 +401,13 @@ impl Quick {
                 let (lines, digits, count) = (lines.clone(), *digits, lines.len());
                 let wanted = self.line();
                 let base = ui.clone();
+                let picking = self.picking.clone();
                 let list = uniform_list("lines", count, move |range, window, _| {
                     let style = window.text_style();
                     let mark = base.accent.opacity(0.2);
                     range
                         .map(|n| {
-                            code_line(&lines[n], n + 1, digits, &style, &base)
+                            code_line(&lines[n], n + 1, digits, &style, &picking, &base)
                                 .w_full()
                                 .when(wanted == Some(n), |d| d.bg(mark))
                         })
@@ -416,6 +422,7 @@ impl Quick {
                     .text_size(ui.size * 0.92)
                     .line_height(ui.size * 1.5)
                     .text_color(crate::style::hue(ui.theme.code_text))
+                    .child(select::area(self, cx))
                     .child(list.track_scroll(&self.lines_at).size_full())
                     .child(scrollbar("lines-scroll", &handle, ui))
                     .into_any_element()
@@ -459,7 +466,9 @@ impl Quick {
                 middle().child(img(image.clone()).size_full().object_fit(ObjectFit::Contain)).into_any_element()
             }
             Shown::Names { rows, more, .. } => {
-                let rows_ = rows.iter().map(|(which, name, detail)| {
+                let rows_ = rows.iter().enumerate().map(|(n, (which, name, detail))| {
+                    let text = StyledText::new(name.clone());
+                    let text = self.picking.text((n, 0), Align::Left, text.layout().clone(), text);
                     div()
                         .flex()
                         .items_center()
@@ -467,7 +476,7 @@ impl Quick {
                         .h(ui.row)
                         .px_4()
                         .child(icon(*which, ui.px(15.), if *which == Icon::folder { ui.folder } else { ui.muted }))
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .child(div().flex_1().min_w_0().truncate().child(text))
                         .child(div().flex_none().text_color(ui.muted).child(detail.clone()))
                 });
                 let more = (*more > 0).then(|| {
@@ -476,6 +485,7 @@ impl Quick {
                 div()
                     .relative()
                     .size_full()
+                    .child(select::area(self, cx))
                     .child(
                         div()
                             .id("names")
@@ -489,16 +499,20 @@ impl Quick {
                     .child(scrollbar("names-scroll", &self.at, ui))
                     .into_any_element()
             }
-            Shown::Bytes(hex) => div()
-                .id("bytes")
-                .size_full()
-                .p_4()
-                .overflow_scroll()
-                .font_family(ui.mono.clone())
-                .text_size(ui.small())
-                .text_color(ui.muted)
-                .child(hex.clone())
-                .into_any_element(),
+            Shown::Bytes(hex) => {
+                let text = StyledText::new(hex.clone());
+                let bytes = div()
+                    .id("bytes")
+                    .size_full()
+                    .p_4()
+                    .overflow_scroll()
+                    .track_scroll(&self.at)
+                    .font_family(ui.mono.clone())
+                    .text_size(ui.small())
+                    .text_color(ui.muted)
+                    .child(self.picking.text((0, 0), Align::Left, text.layout().clone(), text));
+                div().relative().size_full().child(select::area(self, cx)).child(bytes).into_any_element()
+            }
             Shown::Refused(text) => middle()
                 .flex_col()
                 .gap_3()
@@ -815,8 +829,9 @@ pub fn colours(line: &Line) -> impl Iterator<Item = (std::ops::Range<usize>, Hig
     })
 }
 
-fn code_line(line: &Line, number: usize, digits: usize, style: &TextStyle, ui: &Rc<Ui>) -> Div {
+fn code_line(line: &Line, number: usize, digits: usize, style: &TextStyle, picking: &Picking, ui: &Rc<Ui>) -> Div {
     let text = StyledText::new(line.text.clone()).with_default_highlights(style, colours(line));
+    let text = picking.text((number - 1, 0), Align::Left, text.layout().clone(), text).flex_1();
     div()
         .flex()
         .whitespace_nowrap()
@@ -833,9 +848,126 @@ fn code_line(line: &Line, number: usize, digits: usize, style: &TextStyle, ui: &
         .child(text)
 }
 
+impl Picks for Quick {
+    fn picking(&self) -> &Picking {
+        &self.picking
+    }
+
+    fn pieces(&self) -> usize {
+        match &self.shown {
+            Some(Shown::Lines { lines, .. }) => lines.len(),
+            Some(Shown::Names { rows, .. }) => rows.len(),
+            Some(Shown::Bytes(_)) => 1,
+            _ => 0,
+        }
+    }
+
+    fn texts(&self, piece: usize) -> Vec<Said> {
+        let text = match &self.shown {
+            Some(Shown::Lines { lines, .. }) => lines.get(piece).map(|l| l.text.to_string()),
+            Some(Shown::Names { rows, .. }) => rows.get(piece).map(|r| r.1.clone()),
+            Some(Shown::Bytes(hex)) => Some(hex.to_string()),
+            _ => None,
+        };
+        text.map(|text| Said { text, after: "\n".into(), ..Default::default() }).into_iter().collect()
+    }
+
+    fn roll(&mut self, by: Pixels) {
+        let handle = match &self.shown {
+            Some(Shown::Lines { .. }) => self.lines_at.0.borrow().base_handle.clone(),
+            _ => self.at.clone(),
+        };
+        let (at, most) = (handle.offset(), handle.max_offset().y);
+        handle.set_offset(point(at.x, (at.y - by).clamp(-most, px(0.))));
+    }
+}
+
+/// Copying what is selected in whatever is shown
+impl Quick {
+    /// Copies what is selected. False if nothing is.
+    pub fn copy(&mut self, cx: &mut Context<Self>) -> bool {
+        let text = match &self.shown {
+            Some(Shown::Pages(view)) => return view.update(cx, |v, cx| v.copy_selected(cx)),
+            Some(Shown::Grid(view)) => {
+                let some = view.read(cx).range().is_some();
+                if some {
+                    view.update(cx, |v, cx| v.copy(cx));
+                }
+                return some;
+            }
+            Some(Shown::Paper(view)) => view.read(cx).selected(),
+            Some(Shown::Deck(view)) => view.read(cx).selected(),
+            _ => self.selected(),
+        };
+        let some = text.is_some();
+        text.into_iter().for_each(|t| select::copied(t, "The selected text is", cx));
+        some
+    }
+
+    /// Whether there is text in it that could be copied
+    pub fn has_text(&self) -> bool {
+        use Shown::*;
+        matches!(self.shown, Some(Lines { .. } | Names { .. } | Bytes(_) | Pages(_) | Paper(_) | Deck(_) | Grid(_)))
+    }
+
+    /// Copies what is selected, or all of it.
+    pub fn copy_any(&mut self, cx: &mut Context<Self>) {
+        if self.copy(cx) {
+            return;
+        }
+        let text = match &self.shown {
+            Some(Shown::Pages(view)) => return view.update(cx, |v, cx| v.copy_all(cx)),
+            Some(Shown::Grid(view)) => {
+                return view.update(cx, |v, cx| {
+                    v.select_all(cx);
+                    v.copy(cx);
+                });
+            }
+            Some(Shown::Paper(view)) => view.read(cx).everything(),
+            Some(Shown::Deck(view)) => view.read(cx).everything(),
+            _ => self.everything(),
+        };
+        select::copied(text, "All of the text is", cx);
+    }
+
+    /// False if there is nothing to select.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) -> bool {
+        match &self.shown {
+            Some(Shown::Pages(view)) => view.update(cx, |v, cx| v.select_all(cx)),
+            Some(Shown::Grid(view)) => view.update(cx, |v, cx| v.select_all(cx)),
+            Some(Shown::Paper(view)) => view.update(cx, |v, cx| {
+                v.picking().all(v.pieces());
+                cx.notify();
+            }),
+            Some(Shown::Deck(view)) => view.update(cx, |v, cx| {
+                v.picking().all(v.pieces());
+                cx.notify();
+            }),
+            _ => self.picking.all(self.pieces()),
+        }
+        cx.notify();
+        self.has_text()
+    }
+
+    pub fn select_none(&mut self, cx: &mut Context<Self>) {
+        let cleared = match &self.shown {
+            Some(Shown::Pages(view)) => return view.update(cx, |v, cx| v.select_none(cx)),
+            Some(Shown::Grid(view)) => return view.update(cx, |v, cx| v.select_none(cx)),
+            Some(Shown::Paper(view)) => view.read(cx).picking().clear(),
+            Some(Shown::Deck(view)) => view.read(cx).picking().clear(),
+            _ => self.picking.clear(),
+        };
+        if cleared {
+            cx.refresh_windows();
+        }
+    }
+}
+
 impl Render for Quick {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = ui(cx);
+        // What is shown reaches into the corners, and can't be cut round.
+        let edge = if self.plays { ui.outer() * 0.3 } else { px(0.) };
         if self.theme.as_ref().is_some_and(|t| !Rc::ptr_eq(t, &ui.theme) && **t != *ui.theme) {
             match self.shown {
                 Some(Shown::Lines { .. }) => self.load(true, cx),
@@ -866,6 +998,14 @@ impl Render for Quick {
             !entry.is_dir()
                 && (texts || !matches!(way(place, entry), None | Some(Way::Pdf | Way::Book | Way::Word | Way::Slides)))
         });
+        let copy = self.has_text().then(|| {
+            let about = "Copy the text. What is selected with the mouse, or all of it.";
+            tool("copy-text", Icon::copy, false, &ui)
+                .seen("copy-text")
+                .aria_label("Copy the text")
+                .tooltip(tip(about))
+                .on_click(cx.listener(|this, _, _, cx| this.copy_any(cx)))
+        });
         let edit = can_edit.then(|| crate::widgets::command_tool("edit", Icon::pencil, false, true, &ui).seen("edit"));
         let (name, mark) = match &self.item {
             Some((place, entry)) => {
@@ -894,15 +1034,19 @@ impl Render for Quick {
                     .children(mark)
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name))
                     .child(div().flex_none().text_size(ui.small()).text_color(ui.muted).child(self.about(cx)))
+                    .children(copy)
                     .children(rows)
                     .children(edit),
             )
-            .child(div().relative().flex_1().min_h_0().child(body).when(self.busy, |d| {
-                d.child(div().absolute().top_0().left_0().w_full().h(px(2.)).child(running(
-                    ui.accent,
-                    "look-busy",
-                    &ui,
-                )))
-            }))
+            .child(div().relative().flex_1().min_h_0().mx(edge).mb(edge).seen("look-body").child(body).when(
+                self.busy,
+                |d| {
+                    d.child(div().absolute().top_0().left_0().w_full().h(px(2.)).child(running(
+                        ui.accent,
+                        "look-busy",
+                        &ui,
+                    )))
+                },
+            ))
     }
 }

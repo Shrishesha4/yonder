@@ -648,6 +648,9 @@ impl Editor {
     }
 
     fn put_cursor(&mut self, to: Place, select: bool, cx: &mut Context<Self>) {
+        if let Some(beside) = &self.beside {
+            beside.update(cx, |b, cx| b.select_none(cx));
+        }
         self.cursor = self.buffer.valid(to);
         if !select {
             self.anchor = self.cursor;
@@ -832,6 +835,10 @@ impl Editor {
     }
 
     fn copy(&mut self, cut: bool, cx: &mut Context<Self>) {
+        // What is selected on the page beside it was selected last.
+        if !cut && self.beside.as_ref().is_some_and(|b| b.update(cx, |b, cx| b.copy(cx))) {
+            return;
+        }
         let mut range = self.selected();
         if range.is_empty() {
             // The whole line, with its end
@@ -1907,7 +1914,14 @@ impl Render for Editor {
                 None => match self.beside.clone().filter(|_| self.parts != Parts::Text) {
                     None => d.child(area),
                     Some(page) if self.parts == Parts::Page => {
-                        d.child(div().track_focus(&self.focus).flex_1().min_h_0().child(page))
+                        let (all, copied) = (page.clone(), page.clone());
+                        let page = div()
+                            .key_context("Editor")
+                            .track_focus(&self.focus)
+                            .on_action(move |_: &SelectAll, _, cx| all.update(cx, |b, cx| b.select_all(cx)))
+                            .on_action(move |_: &Copy, _, cx| _ = copied.update(cx, |b, cx| b.copy(cx)))
+                            .child(page);
+                        d.child(page.flex_1().min_h_0())
                     }
                     Some(page) => {
                         let half = || div().flex().flex_col().flex_1().min_w_0().h_full();

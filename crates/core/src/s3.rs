@@ -101,14 +101,29 @@ impl Answer {
     }
 }
 
+fn region_of(storage: &Storage) -> String {
+    if storage.region.is_empty() { "us-east-1".into() } else { storage.region.clone() }
+}
+
+fn endpoint_of(storage: &Storage) -> String {
+    match storage.endpoint.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        Some(e) if e.contains("://") => e.trim_end_matches('/').to_string(),
+        Some(e) => format!("https://{}", e.trim_end_matches('/')),
+        None => format!("https://s3.{}.amazonaws.com", region_of(storage)),
+    }
+}
+
+/// Where to knock to see whether a storage is there
+pub fn address_of(storage: &Storage) -> Option<(String, u16)> {
+    let uri: ureq::http::Uri = endpoint_of(storage).parse().ok()?;
+    let usual = if uri.scheme_str() == Some("http") { 80 } else { 443 };
+    let host = uri.host()?.trim_matches(['[', ']']).to_string();
+    Some((host, uri.port_u16().unwrap_or(usual)))
+}
+
 impl S3 {
     pub fn connect(storage: &Storage, key: Key) -> io::Result<Self> {
-        let region = if storage.region.is_empty() { "us-east-1".to_string() } else { storage.region.clone() };
-        let endpoint = match storage.endpoint.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
-            Some(e) if e.contains("://") => e.trim_end_matches('/').to_string(),
-            Some(e) => format!("https://{}", e.trim_end_matches('/')),
-            None => format!("https://s3.{region}.amazonaws.com"),
-        };
+        let (region, endpoint) = (region_of(storage), endpoint_of(storage));
         let bad = || io::Error::new(io::ErrorKind::InvalidInput, format!("{endpoint} isn't an address Yonder can use"));
         let uri: ureq::http::Uri = endpoint.parse().map_err(|_| bad())?;
         let host = uri.authority().ok_or_else(bad)?.as_str().to_string();

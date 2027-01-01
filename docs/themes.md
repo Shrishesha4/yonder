@@ -9,7 +9,7 @@ They work as they are, from four places:
 
 - **Editors on this computer.** What is installed in VS Code, VSCodium, Cursor and their relatives is already in the list.
 - **A `.vsix` file.** Choose “Add a .vsix file…” in the settings.
-- **Open VSX.** Search in the settings and press Add. This asks [open-vsx.org](https://open-vsx.org), nothing else does.
+- **Open VSX.** Search in the settings, see how each one looks, and press Add. This asks [open-vsx.org](https://open-vsx.org), nothing else does.
 - **A single `.json` file** in the `themes` folder next to your settings.
 
 Only the colours are taken from an extension. None of its code is kept or run. Previews of code use the theme's own rules, so

@@ -1,6 +1,7 @@
 //! Settings, saved views and what was open last. Plain JSON files that are easy to edit and to keep in git.
 
 use crate::place::Location;
+use crate::servers::Servers;
 use crate::sort::Sort;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,10 @@ pub struct Settings {
     pub storage: Vec<Storage>,
     /// Places where Yonder must not change anything, such as `ssh://harbor`.
     pub read_only: Vec<Location>,
+    /// How servers, containers and storages are listed
+    pub servers: Servers,
+    /// The parts of the sidebar
+    pub sidebar: Sidebar,
     pub sharing: Sharing,
     pub cache: Limits,
     pub apps: Apps,
@@ -60,6 +65,81 @@ pub struct Settings {
     pub vim_keys: bool,
     /// Ask GitHub once a day whether there is a new version.
     pub look_for_updates: bool,
+}
+
+/// A part of the sidebar
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    Favourites,
+    Views,
+    Servers,
+    Friends,
+    Colours,
+    Disks,
+}
+
+impl Part {
+    pub const ALL: [Self; 6] =
+        [Self::Favourites, Self::Views, Self::Servers, Self::Friends, Self::Colours, Self::Disks];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Favourites => "Favourites",
+            Self::Views => "Saved views",
+            Self::Servers => "Servers",
+            Self::Friends => "Friends",
+            Self::Colours => "Colours",
+            Self::Disks => "Disks",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sidebar {
+    /// From top to bottom. What is missing here comes last.
+    pub order: Vec<Part>,
+    pub hidden: Vec<Part>,
+}
+
+impl Default for Sidebar {
+    fn default() -> Self {
+        Self { order: Part::ALL.to_vec(), hidden: Vec::new() }
+    }
+}
+
+impl Sidebar {
+    /// Every part once, in its order
+    pub fn parts(&self) -> Vec<Part> {
+        let mut out: Vec<Part> = Vec::new();
+        for part in self.order.iter().copied().chain(Part::ALL) {
+            if !out.contains(&part) {
+                out.push(part);
+            }
+        }
+        out
+    }
+
+    /// Moves a part past the next one that is shown.
+    pub fn shift(&mut self, part: Part, by: isize) {
+        let mut all = self.parts();
+        let Some(at) = all.iter().position(|p| *p == part) else { return };
+        let mut to = at.saturating_add_signed(by);
+        while to > 0 && to + 1 < all.len() && self.hidden.contains(&all[to]) {
+            to = to.saturating_add_signed(by);
+        }
+        all.remove(at);
+        all.insert(to.min(all.len()), part);
+        self.order = all;
+    }
+
+    pub fn hide(&mut self, part: Part, on: bool) {
+        self.hidden.retain(|p| *p != part);
+        if on {
+            self.hidden.push(part);
+        }
+    }
 }
 
 /// Sending files straight to friends
@@ -181,6 +261,8 @@ pub struct Look {
     pub colorful_icons: bool,
     /// The whole path below the files
     pub path_bar: bool,
+    /// Keys next to what they do, while Cmd or Ctrl is held
+    pub key_hints: bool,
     pub tiles: Tiles,
 }
 
@@ -195,6 +277,7 @@ impl Default for Look {
             motion: Motion::Normal,
             colorful_icons: true,
             path_bar: true,
+            key_hints: true,
             tiles: Tiles::Medium,
         }
     }
@@ -211,6 +294,12 @@ pub struct Files {
     pub folder_sizes: bool,
     pub thumbnails: bool,
     pub reopen_tabs: bool,
+    /// Ask before copying very much at once, in case it was a slip of the finger.
+    pub ask_before_large: bool,
+    /// What counts as very much: more files and folders than this,
+    pub large_items: u32,
+    /// or more gigabytes, where they have to be written anew.
+    pub large_gb: u32,
     /// Show which files Git finds changed, new or ignored.
     pub git: bool,
 }
@@ -225,6 +314,9 @@ impl Default for Files {
             folder_sizes: false,
             thumbnails: true,
             reopen_tabs: true,
+            ask_before_large: true,
+            large_items: 10_000,
+            large_gb: 10,
             git: true,
         }
     }
@@ -410,6 +502,10 @@ pub struct State {
     pub active: usize,
     pub sidebar: Option<f32>,
     pub sidebar_hidden: bool,
+    /// Parts of the sidebar and groups of servers that are closed
+    pub folded: Vec<String>,
+    /// Where the person put servers in the overview, if not where they were
+    pub overview: BTreeMap<String, [f32; 2]>,
     pub recent: Vec<Location>,
     /// The first question, about access and new versions, was answered.
     pub welcomed: bool,
@@ -434,6 +530,9 @@ pub struct Unfinished {
     /// Files that are incomplete
     #[serde(default)]
     pub parts: Vec<Location>,
+    /// Without the folders that a tool can make again
+    #[serde(default)]
+    pub without_made: bool,
 }
 
 impl State {

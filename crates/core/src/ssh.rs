@@ -191,6 +191,8 @@ pub struct Hub {
     keys: Mutex<Keys>,
     /// The places that are read-only
     pub locks: Locks,
+    /// The places that are turned off, which Yonder doesn't connect to
+    pub off: Locks,
 }
 
 impl Hub {
@@ -208,6 +210,7 @@ impl Hub {
             local: Arc::new(Local),
             keys: Mutex::new(keys),
             locks: Locks::default(),
+            off: Locks::default(),
         }
     }
 
@@ -224,6 +227,7 @@ impl Hub {
         if *source == Source::LOCAL {
             return Ok(self.local.clone());
         }
+        self.allowed(source)?;
         // Administrator mode asks for a password, so it keeps to one connection. The others don't get in their own way.
         let lane = if source.is_root() || source.host().is_none() { Lane::Browse } else { lane };
         let slot = self.slots.lock().entry((source.clone(), lane)).or_default().clone();
@@ -250,6 +254,15 @@ impl Hub {
         let fs: Arc<dyn Fs> = Arc::new(Guarded { inner, locks: self.locks.clone() });
         *slot = Some(fs.clone());
         Ok(fs)
+    }
+
+    /// Fails for places that are turned off.
+    fn allowed(&self, source: &Source) -> io::Result<()> {
+        if !self.off.has(source) {
+            return Ok(());
+        }
+        let text = format!("{} is turned off in Yonder. Turn it on again in the sidebar to go there.", source.label());
+        Err(io::Error::new(io::ErrorKind::ConnectionRefused, text))
     }
 
     /// The connection, if it is open.
@@ -281,12 +294,18 @@ impl Hub {
         }
     }
 
+    /// Whether a script starts without signing in once more
+    pub fn runs_at_once(&self, source: &Source) -> bool {
+        self.has_shell(source) && (source.host().is_none() || (cfg!(unix) && self.options.lock().reuse))
+    }
+
     /// Runs a script where the files are. Names and other things from outside must have gone through [`quote`].
     pub fn script(&self, source: &Source, script: &str) -> io::Result<Script> {
         let unable = || io::Error::new(io::ErrorKind::Unsupported, "Commands can't run there");
         if !self.has_shell(source) {
             return Err(unable());
         }
+        self.allowed(source)?;
         let script = on_a_leash(script);
         if script.len() > LONGEST {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "That is too much for one command"));
@@ -346,6 +365,7 @@ impl Hub {
             }
             _ => return Err(io::Error::new(io::ErrorKind::Unsupported, "There is no administrator there")),
         };
+        self.allowed(source)?;
         self.locks.check(source)?;
         let root = source.with_root(true);
         let (running, input, output, said) = self.begin(&mut command, &root)?;
@@ -483,6 +503,18 @@ impl Hub {
         command
     }
 
+    /// What the ssh program makes of the configuration for a server. Connects to nothing.
+    pub fn explain_host(&self, host: &str) -> io::Result<String> {
+        if !valid_host(host) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "That isn't a server's name"));
+        }
+        let out = self.ssh(host).args(["-G", "--", host]).stdin(Stdio::null()).output()?;
+        if !out.status.success() {
+            return Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
     /// A terminal command that opens a shell in a folder of a container.
     pub fn container_command(&self, source: &Source, dir: &Path) -> Option<String> {
         let Source::Docker { name, root } = source else { return None };
@@ -607,6 +639,11 @@ fn note(log: &Mutex<Vec<String>>, line: String) {
 }
 
 /// Turns what ssh or sudo said last into one line for a person.
+/// The same for a single line
+pub fn explain_words(said: &str, source: &Source) -> String {
+    explain(&[said.to_string()], source)
+}
+
 fn explain(said: &[String], source: &Source) -> String {
     let place = source.label();
     let all = said.join("\n").to_lowercase();

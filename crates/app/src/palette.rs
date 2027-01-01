@@ -255,26 +255,14 @@ impl Palette {
             let (icon, color) = mark_of(&place, &ui);
             all.push(Row { icon: which.unwrap_or(icon), color, title, detail, act: Act::Go(place) });
         }
-        let far = y.settings.storage.iter().map(|s| Location::new(Source::s3(&s.name), "/"));
-        let far = far.chain(y.containers.iter().flatten().map(|c| Location::new(Source::docker(&c.name), "/")));
-        for place in far {
-            let (title, detail) = (place.source.label().to_string(), place.source.kind().to_string());
+        // Those that are hidden in the sidebar are found here, but not those that are turned off.
+        for far in y.far().into_iter().filter(|f| !y.settings.servers.is_off(&f.place.source)) {
             all.push(Row {
-                icon: crate::pane::icon_of(&place.source),
+                icon: crate::pane::icon_of(&far.place.source),
                 color: ui.remote,
-                title,
-                detail,
-                act: Act::Go(place),
-            });
-        }
-        for host in &y.hosts {
-            let place = Location::new(Source::ssh(&host.name), "~");
-            all.push(Row {
-                icon: Icon::server,
-                color: ui.remote,
-                title: host.name.clone(),
-                detail: host.address.clone().unwrap_or_default(),
-                act: Act::Go(place),
+                title: far.place.source.label(),
+                detail: far.about,
+                act: Act::Go(far.place),
             });
         }
         self.rows = rank(all, typed.trim(), |r| format!("{} {}", r.title, r.detail));

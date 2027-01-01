@@ -9980,7 +9980,7 @@ dependencies = [
 
 [[package]]
 name = "yonder"
-version = "0.4.0-alpha.1"
+version = "0.5.0-alpha.1"
 dependencies = [
  "block2 0.6.2",
  "blocking",
@@ -10010,7 +10010,7 @@ dependencies = [
 
 [[package]]
 name = "yonder-core"
-version = "0.4.0-alpha.1"
+version = "0.5.0-alpha.1"
 dependencies = [
  "base64 0.23.1",
  "crossbeam-channel",
@@ -10051,7 +10051,7 @@ dependencies = [
 
 [[package]]
 name = "yonder-media"
-version = "0.4.0-alpha.1"
+version = "0.5.0-alpha.1"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",
@@ -10089,7 +10089,7 @@ dependencies = [
 
 [[package]]
 name = "yonder-share"
-version = "0.4.0-alpha.1"
+version = "0.5.0-alpha.1"
 dependencies = [
  "blake3",
  "data-encoding",

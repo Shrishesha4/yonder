@@ -701,6 +701,51 @@ fn system_trash(path: &Path) -> io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// Whether copies between these two places take no room, because both share what is in them until one is changed
+pub fn copies_are_free(from: &Path, into: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let disk = |path: &Path| {
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+            let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: the name ends with a zero, and the system fills in the structure it is given.
+            (unsafe { libc::statfs(name.as_ptr(), &mut info) } == 0).then_some((info.f_mntonname, info.f_fstypename))
+        };
+        let same = disk(from).zip(disk(into)).filter(|(a, b)| a.0 == b.0);
+        same.is_some_and(|(a, _)| a.1[..5] == b"apfs\0".map(|b| b as libc::c_char))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (from, into);
+        false
+    }
+}
+
+/// Whether a folder is kept the same in a cloud, such as iCloud Drive. Moving something out of it may fetch all of it
+/// first.
+pub fn is_synced(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    for dir in path.ancestors().take_while(|d| d.parent().is_some()) {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(name) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else { return true };
+        let mut names = [0u8; 8192];
+        // SAFETY: the name ends with a zero, and the system writes no more than there is room for.
+        let n = unsafe { libc::listxattr(name.as_ptr(), names.as_mut_ptr().cast(), names.len(), libc::XATTR_NOFOLLOW) };
+        let names = names[..n.max(0) as usize].split(|b| *b == 0);
+        if names
+            .into_iter()
+            .any(|n| n.starts_with(b"com.apple.file-provider") || n.starts_with(b"com.apple.fileprovider"))
+            || dir.ends_with("Library/Mobile Documents")
+            || dir.ends_with("Library/CloudStorage")
+        {
+            return true;
+        }
+    }
+    let _ = path;
+    false
+}
+
 pub struct Volume {
     pub name: String,
     pub path: PathBuf,

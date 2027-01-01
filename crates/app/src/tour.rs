@@ -666,6 +666,56 @@ fn working(t: &mut Tour, home: &Path) {
         t.keys("enter");
         t.see("deleted", &gone(desk.join("old.txt")));
     });
+    t.part("large folders", |t| {
+        let shop = desk.join("webshop");
+        for n in 0..40 {
+            let dir = shop.join(format!("node_modules/part-{n}"));
+            fs::create_dir_all(&dir).expect("makes a folder");
+            fs::write(dir.join("index.js"), "module.exports = 1;").expect("writes");
+        }
+        fs::write(shop.join("main.js"), "1").expect("writes");
+        t.cx.update(|cx| state::change_settings(|s| s.files.large_items = 50, cx));
+        let asks = |s: &Shell, _: &App| !s.dialogs.is_empty();
+        let copy = desk.join("webshop copy");
+        t.go(&desk);
+        t.see("the folder is there", &|s, cx| names(s, cx).contains(&"webshop".into()));
+        t.keys("w e b s cmd-d");
+        t.see("asks before very much is copied", &asks);
+        t.picture("large-copy");
+        t.check("nothing is copied before the answer", !copy.exists());
+        t.keys("escape");
+        t.wait(200);
+        t.check("and nothing after a no", !copy.exists());
+        t.keys("cmd-d");
+        t.see("asks each time", &asks);
+        let without = t.at("other").expect("a way to leave them out").center();
+        t.click(without);
+        t.see("copied without what tools have made", &there(copy.join("main.js")));
+        t.wait(200);
+        t.check("which isn't there", !copy.join("node_modules").exists());
+        t.undo();
+        t.see("undone", &gone(copy.clone()));
+        t.go(&desk);
+        t.keys("w e b s cmd-d");
+        t.see("asks once more", &asks);
+        let again = t.at("again").expect("a switch").center();
+        t.click(again);
+        t.keys("enter");
+        t.see("copied completely", &there(copy.join("node_modules/part-39/index.js")));
+        t.see("and it won't ask again", &|_, cx| !yonder(cx).settings.files.ask_before_large);
+        t.see("the copy is selected", &|s, cx| chosen(s, cx) == ["webshop copy"]);
+        t.keys("up");
+        t.see("and the original is above it", &|s, cx| chosen(s, cx) == ["webshop"]);
+        t.keys("cmd-alt-backspace");
+        t.see("asks before it deletes", &asks);
+        t.keys("enter");
+        t.see("the folder is gone", &gone(shop));
+        t.see("and nothing waits to be deleted", &|_, _| {
+            fs::read_dir(yonder_core::away::room()).map_or(0, |d| d.count()) == 0
+        });
+        t.cx.update(|cx| state::change_settings(|s| s.files = Default::default(), cx));
+        fs::remove_dir_all(copy).expect("cleans up");
+    });
     t.part("two halves", |t| {
         t.go(&desk);
         t.keys("cmd-\\");
@@ -730,6 +780,242 @@ fn settings(t: &mut Tour, _: &Path) {
         }
         t.keys("escape");
         t.see("escape closes the settings", &|s, _| s.prefs.is_none());
+    });
+    t.part("keys while the main key is held", |t| {
+        let hints = |_: &Shell, cx: &App| cx.try_global::<crate::widgets::Hints>().is_some_and(|h| h.0);
+        t.keys("cmd-t cmd-t");
+        let held = |t: &mut Tour, modifiers: Modifiers| {
+            let change = gpui::ModifiersChangedEvent { modifiers, capslock: gpui::Capslock::default() };
+            let window = t.any();
+            let change = gpui::PlatformInput::ModifiersChanged(change);
+            t.cx.update(|cx| window.update(cx, |_, window, cx| window.dispatch_event(change, cx))).expect("a window");
+            t.wait(700);
+        };
+        let main = t.cx.update(|cx| Modifiers::secondary_key(cx));
+        held(t, main);
+        t.see("holding Cmd shows the keys", &hints);
+        t.picture("key-hints");
+        held(t, Modifiers::default());
+        t.see("letting go hides them", &|s, cx| !hints(s, cx));
+        held(t, Modifiers { shift: true, ..main });
+        t.see("with Shift, it is the start of a shortcut", &|s, cx| !hints(s, cx));
+        held(t, Modifiers::default());
+        t.keys("cmd-w cmd-w");
+    });
+    t.part("the sidebar", |t| {
+        made_up_servers(t);
+        let settings = |cx: &App| yonder(cx).settings.clone();
+        t.cx.update(|cx| {
+            crate::servers::put(&Source::ssh("garden"), Some("Home"), None, cx);
+            crate::servers::put(&Source::ssh("attic"), Some("Home"), None, cx);
+            crate::servers::put(&Source::ssh("harbor"), Some("Work"), None, cx);
+        });
+        let (from, to) = (t.at("far-cellar").expect("a server"), t.at("group-Work").expect("a group"));
+        t.drag(from.center(), to.center(), "sidebar-dragging");
+        t.see("a server can be dragged into a group", &|_, cx| {
+            settings(cx).servers.group_of(&Source::ssh("cellar")) == Some("Work")
+        });
+        let (from, to) = (t.at("far-attic").expect("a server"), t.at("far-garden").expect("a server"));
+        t.drag(from.center(), to.center(), "sidebar-dragging-up");
+        t.see("and in front of another one", &|_, cx| {
+            settings(cx).servers.groups[0].servers[0].source == Source::ssh("attic")
+        });
+        t.picture("sidebar-groups");
+        let at = t.at("group-Work").expect("a group").center();
+        t.click(at);
+        t.see("a click closes a group", &|_, cx| yonder(cx).state.folded == ["group Work"]);
+        let gone = t.at("far-harbor").is_none();
+        t.check("and its servers aren't there any more", gone);
+        t.click(at);
+        t.cx.update(|cx| crate::servers::hide(&Source::ssh("harbor"), true, cx));
+        let gone = t.at("far-harbor").is_none();
+        t.check("a hidden server isn't listed", gone);
+        let at = t.at("hidden-servers").expect("that some are hidden").center();
+        t.click(at);
+        let back = t.at("far-harbor").is_some();
+        t.check("until someone wants to see the hidden ones", back);
+        t.cx.update(|cx| crate::servers::turn_off(&Source::ssh("garden"), true, cx));
+        let at = t.at("far-garden").expect("a server").center();
+        t.click(at);
+        t.see("one that is turned off isn't connected to", &|s, cx| {
+            !s.folder(cx).read(cx).place().source.is_remote()
+                && yonder(cx).toasts.iter().any(|t| t.text.contains("garden is turned off"))
+        });
+        let refused = t.cx.update(|cx| yonder(cx).hub.fs(&Source::ssh("garden"), yonder_core::ssh::Lane::Browse).err());
+        t.check(
+            &format!("whoever asks ({refused:?})"),
+            refused.is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused),
+        );
+        t.picture("sidebar-off");
+        t.cx.update(|cx| {
+            state::change_settings(
+                |s| {
+                    s.sidebar.shift(config::Part::Servers, -1);
+                    s.sidebar.shift(config::Part::Servers, -1);
+                    s.sidebar.hide(config::Part::Views, true);
+                },
+                cx,
+            )
+        });
+        let order = (t.at("servers-title").expect("a title").top(), t.at("far-garden").expect("a server").top());
+        t.check("parts can be moved", order.0 < px(80.) && order.0 < order.1);
+        t.picture("sidebar-other-order");
+        t.cx.update(|cx| state::change_settings(|s| (s.servers, s.sidebar) = Default::default(), cx));
+    });
+    t.part("servers in the settings", |t| {
+        made_up_servers(t);
+        let open = |t: &mut Tour, section| t.with(move |s, window, cx| s.open_prefs(section, window, cx));
+        open(t, crate::prefs::Section::Servers);
+        t.wait(400);
+        // How far down the page is
+        let scroll = |t: &mut Tour, to: f32| {
+            t.with(|s, _, cx| {
+                let prefs = s.prefs.clone().expect("the settings");
+                prefs.update(cx, |p, cx| {
+                    p.scroll.set_offset(point(px(0.), px(-to)));
+                    cx.notify();
+                });
+            });
+            t.wait(200);
+        };
+        scroll(t, 420.);
+        t.picture("settings-servers");
+        let way = t.at("way-garden").expect("the choices for a server");
+        t.click(point(way.right() - px(12.), way.center().y));
+        t.see("a server can be turned off in the settings", &|_, cx| {
+            yonder(cx).settings.servers.is_off(&Source::ssh("garden"))
+        });
+        t.click(way.center());
+        t.see("or only hidden", &|_, cx| {
+            let servers = &yonder(cx).settings.servers;
+            servers.is_hidden(&Source::ssh("garden")) && !servers.is_off(&Source::ssh("garden"))
+        });
+        t.cx.update(|cx| state::change_settings(|s| s.servers = Default::default(), cx));
+        open(t, crate::prefs::Section::Look);
+        t.wait(300);
+        scroll(t, 0.);
+        let part = t.at("part-5").expect("a part of the sidebar");
+        scroll(t, f32::from(part.top()) - 400.);
+        t.picture("settings-sidebar");
+        let part = t.at("part-5").expect("a part of the sidebar");
+        t.click(part.center());
+        t.see("a part of the sidebar can be hidden in the settings", &|_, cx| {
+            yonder(cx).settings.sidebar.hidden == [yonder_core::config::Part::Disks]
+        });
+        t.click(part.center());
+        t.see("and shown again", &|_, cx| yonder(cx).settings.sidebar.hidden.is_empty());
+        scroll(t, 0.);
+        // Made up, because tests never ask the registry.
+        t.with(|s, _, cx| {
+            use yonder_core::theme::{self, Online, Preview};
+            let like = |names: &[(&str, &str)]| -> Vec<Preview> {
+                let all = theme::all();
+                let of = |&(name, like): &(&str, &str)| {
+                    let theme = all.iter().find(|c| c.name == like)?.load().ok()?;
+                    Some(Preview { name: name.into(), dark: theme.dark, theme })
+                };
+                names.iter().filter_map(of).collect()
+            };
+            let found = vec![
+                (
+                    Online::made_up("keeper", "lamplight", "Lamplight", 48_210),
+                    like(&[("Lamplight Dusk", "Yonder Dusk"), ("Lamplight Paper", "Yonder Paper")]),
+                ),
+                (Online::made_up("keeper", "harbour", "Harbour at Night", 9_120), like(&[("Harbour", "Yonder Night")])),
+                (Online::made_up("ada", "beacon", "Beacon", 310), like(&[("Beacon", "Yonder Contrast")])),
+                (Online::made_up("bob", "fog", "Fog", 12), Vec::new()),
+            ];
+            s.prefs.clone().expect("the settings").update(cx, |p, cx| p.show_made_up(found, cx));
+        });
+        t.wait(300);
+        let card = t.at("online-0").expect("what was found");
+        scroll(t, f32::from(card.top()) - 320.);
+        t.picture("settings-more-themes");
+    });
+    t.part("overview", |t| {
+        use crate::overview::Level;
+        use yonder_core::health::Knock;
+        made_up_servers(t);
+        let level = |s: &Shell, cx: &App| s.overview.as_ref().map(|o| o.read(cx).level.clone());
+        t.cx.update(|cx| {
+            crate::servers::put(&Source::ssh("garden"), Some("Home"), None, cx);
+            crate::servers::put(&Source::ssh("attic"), Some("Home"), None, cx);
+            crate::servers::turn_off(&Source::ssh("cellar"), true, cx);
+            cx.global_mut::<state::Yonder>().toasts.clear();
+        });
+        let at = t.at("servers-title").expect("the title").origin + point(px(20.), px(8.));
+        t.click(at);
+        t.see("the title of the servers opens the overview", &|s, cx| level(s, cx) == Some(Level::All));
+        // These servers exist nowhere, so what they say is made up.
+        let pretend = |t: &mut Tour| {
+            t.with(|s, _, cx| {
+                let answers = |ms| Knock::Answers(Duration::from_millis(ms));
+                let known = [("harbor", answers(23)), ("garden", answers(8)), ("attic", Knock::Silent)];
+                let known = known.into_iter().chain([("lighthouse", Knock::Behind)]);
+                let known = known.map(|(n, k)| (Source::ssh(n), k)).collect();
+                let board = s.overview.clone().expect("the overview");
+                board.update(cx, |o, cx| o.pretend(Source::ssh("harbor"), made_up_health(), known, cx));
+            })
+        };
+        pretend(t);
+        t.wait(400);
+        t.picture("overview");
+        let (from, to) = (t.at("card-harbor").expect("a card"), t.at("card-garden").expect("a card"));
+        t.drag(from.center(), to.center(), "overview-dragging");
+        t.see("a card dropped on another group's goes into that group", &|_, cx| {
+            yonder(cx).settings.servers.group_of(&Source::ssh("harbor")) == Some("Home")
+        });
+        t.picture("overview-dropped");
+        let from = t.at("card-lighthouse").expect("a card");
+        t.drag(from.center(), from.center() + point(px(40.), px(120.)), "overview-moved");
+        let now = t.at("card-lighthouse").expect("a card");
+        t.check("a card stays where it is put", (now.top() - from.top() - px(120.)).abs() < px(3.));
+        t.keys("escape");
+        t.see("escape closes the overview", &|s, _| s.overview.is_none());
+        t.keys("cmd-shift-o");
+        t.see("and keys open it", &|s, cx| level(s, cx) == Some(Level::All));
+        let now = t.at("card-cellar").expect("a card").center();
+        t.click(now);
+        t.see("one that is turned off isn't signed in to", &|s, cx| {
+            level(s, cx) == Some(Level::All) && yonder(cx).toasts.iter().any(|t| t.text.contains("turned off"))
+        });
+        t.cx.update(|cx| cx.global_mut::<state::Yonder>().toasts.clear());
+        t.with(|s, _, cx| {
+            let board = s.overview.clone().expect("the overview");
+            board.update(cx, |o, cx| o.enter(Level::One(Source::LOCAL), Point::default(), cx));
+        });
+        t.see("this computer tells how it is", &|s, cx| {
+            let board = s.overview.as_ref().expect("the overview").read(cx);
+            board.health().is_some_and(|h| h.cpu.is_some() && h.memory.is_some())
+        });
+        let show = |t: &mut Tour, level: Level| {
+            t.with(|s, _, cx| {
+                let board = s.overview.clone().expect("the overview");
+                board.update(cx, |o, cx| o.show_made_up(level, cx));
+            });
+            pretend(t);
+            t.wait(500);
+        };
+        show(t, Level::One(Source::ssh("harbor")));
+        t.picture("overview-server");
+        let now = t.at("go-containers").expect("the way to the containers").center();
+        t.click(now);
+        t.picture("overview-containers");
+        let now = t.at("container-lighthouse-db").expect("a container").center();
+        t.click(now);
+        let one = Level::Container(Source::ssh("harbor"), "lighthouse-db".into());
+        t.see("a click on a container goes to it", &|s, cx| level(s, cx).as_ref() == Some(&one));
+        show(t, one.clone());
+        t.picture("overview-container");
+        t.keys("escape");
+        t.see("escape goes back to its server", &|s, cx| level(s, cx) == Some(Level::One(Source::ssh("harbor"))));
+        t.keys("escape");
+        t.see("and from there to all of them", &|s, cx| level(s, cx) == Some(Level::All));
+        t.cx.update(|cx| {
+            state::change_settings(|s| s.servers = Default::default(), cx);
+            state::change_state(|s| s.overview.clear(), cx);
+        });
+        t.with(|s, window, cx| s.close_overview(window, cx));
     });
     t.part("sliders", |t| {
         t.with(|shell, window, cx| shell.open_prefs(Section::Look, window, cx));
@@ -1137,6 +1423,7 @@ fn tools(t: &mut Tour, home: &Path) {
             into: Location::local(home.join("Desktop")),
             targets: Vec::new(),
             parts: Vec::new(),
+            without_made: false,
         };
         t.cx.update(|cx| {
             state::change_state(|s| s.unfinished = vec![unfinished], cx);
@@ -1167,6 +1454,132 @@ fn tools(t: &mut Tour, home: &Path) {
 }
 
 /// Needs containers and a storage, which `packaging/test-places.sh --window` starts.
+/// A server as it could be, with everything there is to see
+fn made_up_health() -> yonder_core::health::Health {
+    use yonder_core::health::{Container, Containers, Disk, Gpu, Health, Part, Process, Running};
+    let gb = |n: f64| (n * 1e9) as u64;
+    let process = |id, name: &str, user: &str, cpu, mb: u64| Process {
+        id,
+        name: name.into(),
+        user: user.into(),
+        cpu,
+        memory: mb * 1_000_000,
+    };
+    let container = |name: &str, image: &str, project: &str, status: &str, ports: &str| Container {
+        name: name.into(),
+        image: image.into(),
+        project: Some(project.to_string()).filter(|p| !p.is_empty()),
+        running: if status.starts_with("Up") { Running::Yes } else { Running::No },
+        ill: status.contains("unhealthy"),
+        status: status.into(),
+        ports: ports.into(),
+        cpu: Some(0.31),
+        memory: Some(640_000_000),
+    };
+    Health {
+        name: "harbor".into(),
+        system: "Debian GNU/Linux 13".into(),
+        kernel: "6.12.41".into(),
+        chip: "Neoverse-N1".into(),
+        cores: 8,
+        up: Some(41 * 86_400 + 7200),
+        load: Some([1.42, 1.18, 0.97]),
+        cpu: Some(0.34),
+        memory: Some(Part { used: gb(21.4), total: gb(33.6) }),
+        swap: Some(Part { used: gb(0.4), total: gb(8.) }),
+        disks: vec![
+            Disk { at: "/".into(), space: Part { used: gb(61.), total: gb(160.) } },
+            Disk { at: "/srv".into(), space: Part { used: gb(1740.), total: gb(2000.) } },
+        ],
+        gpus: vec![Gpu {
+            name: "RTX 4000".into(),
+            busy: Some(0.47),
+            memory: Some(Part { used: gb(9.2), total: gb(20.) }),
+            heat: Some(61.),
+        }],
+        network: Some((2_300_000, 740_000)),
+        traffic: Some((12_000_000, 3_400_000)),
+        files: Some(Part { used: 18_240, total: 0 }),
+        processes: vec![
+            process(811, "postgres", "db", 0.92, 2140),
+            process(1402, "node", "web", 0.55, 410),
+            process(977, "lamp-controller", "keeper", 0.31, 96),
+            process(640, "dockerd", "root", 0.08, 180),
+            process(300, "nginx", "www", 0.04, 34),
+            process(1, "systemd", "root", 0.0, 14),
+        ],
+        process_count: 214,
+        people: vec![("ada".into(), "here".into()), ("bob".into(), "192.0.2.7".into())],
+        containers: Containers::All(vec![
+            container("lighthouse-db", "postgres:18", "lighthouse", "Up 6 days (healthy)", "5432 (only there)"),
+            container("lighthouse-web", "lighthouse/web:4", "lighthouse", "Up 6 days", "443, 8080 → 80"),
+            container("lighthouse-queue", "valkey:9", "lighthouse", "Up 2 hours (unhealthy)", ""),
+            container("tides-import", "tides:2", "", "Exited (0) 3 hours ago", ""),
+        ]),
+    }
+}
+
+/// Servers that exist nowhere. Nothing may connect to them.
+fn made_up_servers(t: &mut Tour) {
+    t.cx.update(|cx| {
+        state::change_settings(|s| s.ssh.enabled = true, cx);
+        let host = |name: &str| yonder_core::ssh::Host {
+            name: name.into(),
+            address: Some(format!("{name}.example.org")),
+            user: Some("ada".into()),
+        };
+        cx.global_mut::<state::Yonder>().hosts =
+            ["harbor", "garden", "attic", "cellar", "lighthouse"].map(host).to_vec();
+    });
+}
+
+fn overview_for_docs(t: &mut Tour) {
+    use crate::overview::Level;
+    use yonder_core::health::Knock;
+    made_up_servers(t);
+    t.cx.update(|cx| {
+        let host = |name: &str| yonder_core::ssh::Host {
+            name: name.into(),
+            address: Some(format!("{name}.example.org")),
+            user: Some("ada".into()),
+        };
+        cx.global_mut::<state::Yonder>().hosts.extend(["tower", "buoy", "ferry"].map(host));
+        for (group, members) in [("Coast", ["lighthouse", "buoy", "ferry"]), ("Home", ["garden", "attic", "cellar"])] {
+            for name in members {
+                crate::servers::put(&Source::ssh(name), Some(group), None, cx);
+            }
+        }
+        crate::servers::turn_off(&Source::ssh("cellar"), true, cx);
+        cx.global_mut::<state::Yonder>().toasts.clear();
+    });
+    t.keys("cmd-shift-o");
+    for (level, picture) in [(Level::All, "docs-overview"), (Level::One(Source::ssh("harbor")), "docs-server")] {
+        t.with(|s, _, cx| {
+            let answers = |ms| Knock::Answers(Duration::from_millis(ms));
+            let known = [
+                ("harbor", answers(23)),
+                ("garden", answers(8)),
+                ("attic", Knock::Silent),
+                ("lighthouse", answers(31)),
+                ("buoy", Knock::Behind),
+                ("ferry", answers(46)),
+                ("tower", answers(19)),
+            ];
+            let mut known = known.map(|(n, k)| (Source::ssh(n), k)).to_vec();
+            known.push((Source::s3("backups"), answers(38)));
+            let board = s.overview.clone().expect("the overview");
+            board.update(cx, |o, cx| {
+                o.show_made_up(level, cx);
+                o.pretend(Source::ssh("harbor"), made_up_health(), known, cx);
+            });
+        });
+        t.wait(600);
+        t.picture(picture);
+    }
+    t.keys("escape escape");
+    t.cx.update(|cx| state::change_settings(|s| s.servers = Default::default(), cx));
+}
+
 fn places(t: &mut Tour, home: &Path) {
     let env = |name: &str| std::env::var(name).ok();
     let (Some(alpine), Some(endpoint), Some(keys)) =
@@ -1492,6 +1905,32 @@ fn servers(t: &mut Tour, home: &Path) {
         t.keys("cmd-[ cmd-up cmd-up");
         t.see("and going up ends there", &at("bob", "/"));
     });
+    t.part("the overview of real servers", |t| {
+        use crate::overview::Level;
+        t.keys("cmd-shift-o");
+        t.see("knocking finds the ones that answer", &|s, cx| {
+            let Some(board) = &s.overview else { return false };
+            let board = board.read(cx);
+            board.says("garden", cx).starts_with("Answers") && board.says("nowhere", cx) == "No answer"
+        });
+        t.picture("overview-real");
+        let card = t.at("card-garden").expect("a card").center();
+        t.click(card);
+        t.see("a click signs in and tells how it is", &|s, cx| {
+            let Some(board) = &s.overview else { return false };
+            let board = board.read(cx);
+            board.level == Level::One(Source::ssh("garden"))
+                && board.health().is_some_and(|h| h.cpu.is_some() && h.processes.iter().any(|p| p.name == "sshd"))
+        });
+        t.wait(600);
+        t.picture("overview-real-server");
+        t.keys("escape");
+        t.see("and it is connected from then on", &|s, cx| {
+            s.overview.as_ref().is_some_and(|b| b.read(cx).says("garden", cx) == "Connected")
+        });
+        t.keys("escape");
+        t.see("the files are back", &|s, _| s.overview.is_none());
+    });
     t.part("unreachable", |t| {
         show(t, "nowhere", "~");
         t.see("says so", &|s, cx| s.folder(cx).read(cx).problem.is_some());
@@ -1668,11 +2107,13 @@ fn pictures(t: &mut Tour, home: &Path) {
         t.with(|shell, window, cx| shell.open_prefs(Section::Look, window, cx));
         t.wait(400);
         // Down to the themes
-        t.with(|shell, _, cx| {
-            shell.prefs.as_ref().expect("the settings").read(cx).scroll.set_offset(point(px(0.), px(-548.)))
+        let themes = t.at("themes").expect("the themes").top();
+        t.with(move |shell, _, cx| {
+            shell.prefs.as_ref().expect("the settings").read(cx).scroll.set_offset(point(px(0.), px(150.) - themes))
         });
         t.picture("docs-themes");
         t.keys("escape");
+        overview_for_docs(t);
         index::for_docs(t);
         media::for_docs(t, home);
         sharing::for_docs(t, home);

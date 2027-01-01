@@ -136,6 +136,40 @@ pub struct Yonder {
 
 impl Global for Yonder {}
 
+/// A server, a container or a storage, and where to start in it
+#[derive(Clone)]
+pub struct Far {
+    pub place: Location,
+    pub about: String,
+}
+
+impl Yonder {
+    /// All servers, storages and containers that Yonder may show
+    pub fn far(&self) -> Vec<Far> {
+        let hosts = self.hosts.iter().filter(|_| self.settings.ssh.enabled).map(|host| {
+            let about = match (&host.user, &host.address) {
+                (Some(user), Some(address)) => format!("{user}@{address}"),
+                (None, Some(address)) => address.clone(),
+                _ => host.name.clone(),
+            };
+            Far { place: Location::new(Source::ssh(&host.name), "~"), about }
+        });
+        let storages = self.settings.storage.iter().map(|storage| {
+            let host = storage.endpoint.as_deref().unwrap_or("Amazon S3");
+            let about = host.trim_start_matches("https://").to_string();
+            Far { place: Location::new(Source::s3(&storage.name), "/"), about }
+        });
+        let containers = self.containers.iter().flatten().filter(|_| self.settings.docker.enabled).map(|container| {
+            let about = match &container.project {
+                Some(project) => format!("{project}: {}", container.image),
+                None => container.image.clone(),
+            };
+            Far { place: Location::new(Source::docker(&container.name), "/"), about }
+        });
+        hosts.chain(storages).chain(containers).collect()
+    }
+}
+
 pub fn yonder(cx: &App) -> &Yonder {
     cx.global::<Yonder>()
 }
@@ -168,6 +202,7 @@ pub fn start(cx: &mut App) {
         }),
     ));
     hub.locks.set(locked(&settings));
+    hub.off.set(settings.servers.off.iter().map(|p| p.source.clone()));
     let sender = asking.clone();
     hub.set_keys(Arc::new(move |storage| {
         if let Some(profile) = &storage.profile {
@@ -249,6 +284,8 @@ pub fn start(cx: &mut App) {
     crate::sharing::follow_settings(None, cx);
     crate::indexing::follow_settings(None, cx);
     tidy_caches(cx);
+    // Folders that an earlier Yonder was still deleting when it ended
+    off(|| yonder_core::away::finish(&yonder_core::away::room())).detach();
 }
 
 fn options(settings: &Settings) -> Options {
@@ -278,15 +315,20 @@ pub fn look_for_containers(cx: &mut App) {
     .detach();
 }
 
+/// The window in front, or any other if none of ours is
+pub fn front(cx: &App) -> Option<(AnyWindowHandle, Entity<Shell>)> {
+    let front = cx.active_window();
+    let shells = &yonder(cx).shells;
+    let (window, shell) = shells.iter().find(|(w, _)| Some(*w) == front).or(shells.last())?;
+    Some((*window, shell.upgrade()?))
+}
+
 /// Shows a question in the window in front. Without a window nobody can answer, so then the answer is no.
 fn ask(question: Asking, cx: &mut App) {
     if let Asking::Key(name, answer) = question {
         return crate::accounts::read_key(&name, answer, cx);
     }
-    let front = cx.active_window();
-    let shells = &yonder(cx).shells;
-    let found = shells.iter().find(|(w, _)| Some(*w) == front).or(shells.last()).cloned();
-    if let Some((window, shell)) = found {
+    if let Some((window, shell)) = front(cx) {
         let _ = window.update(cx, |_, window, cx| shell.update(cx, |shell, cx| shell.ask(question, window, cx)));
     }
 }
@@ -298,7 +340,7 @@ fn something_changed(dirs: HashSet<PathBuf>, cx: &mut App) {
         let y = yonder(cx);
         let Some(watch) = y.watch.as_ref().filter(|_| place.source == Source::LOCAL) else { continue };
         if folder.read(cx).dirs().iter().any(|d| watch.concerns(&d.path, &dirs)) {
-            folder.update(cx, |folder, cx| folder.refresh(cx));
+            folder.update(cx, |folder, cx| folder.follow(cx));
         } else if folder.read(cx).git_dir().is_some_and(|dir| watch.concerns(&dir, &dirs)) {
             folder.update(cx, |folder, cx| folder.look_at_git(cx));
         }
@@ -369,6 +411,10 @@ fn settings_changed(old: &Settings, cx: &mut App) {
     let y = cx.global_mut::<Yonder>();
     y.folders.set_limit(settings.cache.folders_mb as usize * 1_000_000);
     y.hub.locks.set(locked(&settings));
+    y.hub.off.set(settings.servers.off.iter().map(|p| p.source.clone()));
+    for place in settings.servers.off.iter().filter(|p| !old.servers.off.contains(p)) {
+        y.hub.close(&place.source);
+    }
     if settings.ssh != old.ssh || settings.storage != old.storage {
         y.hub.set_options(options(&settings));
         for storage in old.storage.iter().filter(|s| !settings.storage.contains(s)) {

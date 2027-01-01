@@ -15,6 +15,35 @@ You can also type a place in “Go to” (<kbd>Cmd+L</kbd> or <kbd>Ctrl+L</kbd>)
     harbor:/var/log         a folder there
     ssh://ada@harbor/etc    with another user
 
+## What they do
+
+Click the title **Servers** in the sidebar, or press <kbd>Cmd+Shift+O</kbd> or <kbd>Ctrl+Shift+O</kbd>. All servers, containers
+and storages lie on a board without edges, in their groups. Drag the board to move it, and use two fingers, or the wheel with
+<kbd>Cmd</kbd> or <kbd>Ctrl</kbd>, to come closer. Drag a card to put it somewhere else, or onto another group.
+
+Each card says whether the server is connected, answers, or doesn't. To find out, Yonder only knocks at the port for SSH, every half
+minute while the board is in sight. It doesn't sign in for that. Behind a jump host nobody can knock, so the card says so.
+
+A click on a card signs in and shows, every few seconds: processor, memory, graphics card, network, disks, open files, who is signed
+in, which processes are the busiest, and the containers there with their projects. A click on a container shows its ports and what it
+uses, and follows its log. “This computer” shows the same about yours.
+
+Nothing is installed on a server. Yonder runs a short script there that reads what the system knows anyway, for as long as you
+look. The connection stays open for looking at the files there, until you disconnect or quit. It works on Linux and macOS.
+Graphics cards show on Macs, and elsewhere if they come with `nvidia-smi` or an AMD driver. Of programs, Yonder reads the names,
+but not what they were started with, since passwords can be in there. Containers need a user who may use `docker` or `podman`
+there.
+
+## Many servers
+
+- **Groups.** Drag a server onto another group in the sidebar, or right-click it → “Put into a group…”. Right-click a group to rename it
+  or to move it up and down. A click on its name folds it.
+- **Hide.** A hidden one isn't in the sidebar. “2 hidden” below the others shows them for a while, and “Go to” always finds them.
+- **Turn off.** Yonder doesn't connect to it in any way, nor knock, until you turn it on again.
+- **The sidebar itself.** Right-click a title such as “Disks” to move or hide that whole part. Settings → Look brings it back.
+
+Settings → Servers has all of them in one list.
+
 ## Signing in
 
 Yonder runs the `ssh` program of your system. So everything that works in your terminal works here in the same way: keys,
@@ -32,7 +61,8 @@ moving, renaming, permissions. Some differences:
 - **There is no trash.** Deleting is for good, so it always asks.
 - **Copying** goes both ways, and between two servers through this computer. A copy within one server stays on it, if the
   server knows how (OpenSSH 9 and newer).
-- **Editing.** <kbd>Cmd+E</kbd> or <kbd>Ctrl+E</kbd> fetches a copy and opens it in your editor. Each time you save, it goes
+- **Editing.** <kbd>Cmd+E</kbd> or <kbd>Ctrl+E</kbd> edits it in place. <kbd>Cmd+Shift+E</kbd> or <kbd>Ctrl+Shift+E</kbd> fetches
+  a copy and opens it in your other editor. Each time you save, it goes
   back to the server. If the file has changed there in the meantime, Yonder asks instead of overwriting it.
 - **Changes** made by others show up within ten seconds. How often Yonder looks is a setting.
 - **Terminal.** “Open a terminal here” signs in with `ssh` and starts in that folder.

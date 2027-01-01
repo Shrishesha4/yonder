@@ -31,6 +31,26 @@ const STRIP: f32 = 900.;
 struct Origin {
     data: Data,
     password: Option<String>,
+    /// Kept once someone wanted to know what is written in it
+    read: std::cell::OnceCell<Option<Box<syntax::Pdf>>>,
+}
+
+#[cfg(target_os = "macos")]
+impl Origin {
+    fn new(data: Data, password: Option<&str>) -> Self {
+        Self { data, password: password.map(Into::into), read: Default::default() }
+    }
+
+    fn read(&self) -> Option<&syntax::Pdf> {
+        let read = || {
+            let data = match &self.data {
+                Data::Here(data) => data.clone(),
+                Data::File(path) => Arc::new(std::fs::read(path).ok()?),
+            };
+            read(&data, self.password.as_deref()).ok().map(Box::new)
+        };
+        self.read.get_or_init(read).as_deref()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -65,7 +85,7 @@ impl Pdf {
         let data = Arc::new(data);
         #[cfg(target_os = "macos")]
         if let Some(pdf) = crate::apple::pdf::Pdf::open(&data, password)? {
-            let from = Origin { data: Data::Here(data), password: password.map(Into::into) };
+            let from = Origin::new(Data::Here(data), password);
             return Ok(Self { drawn: Drawn::Apple(pdf, from), strips: None });
         }
         Self::with_hayro(data, password)
@@ -104,7 +124,7 @@ impl Pdf {
     pub fn open_file(path: &Path, password: Option<&str>) -> Result<Self, Problem> {
         #[cfg(target_os = "macos")]
         if let Some(pdf) = crate::apple::pdf::Pdf::open_file(path, password)? {
-            let from = Origin { data: Data::File(path.into()), password: password.map(Into::into) };
+            let from = Origin::new(Data::File(path.into()), password);
             return Ok(Self { drawn: Drawn::Apple(pdf, from), strips: None });
         }
         Self::open(std::fs::read(path).map_err(Problem::Broken)?, password)
@@ -172,23 +192,22 @@ impl Pdf {
 
     /// What is written on a page, line by line
     pub fn text(&self, page: usize) -> String {
-        let page = self.strip(page).map_or(page, |s| s.0);
-        #[cfg(target_os = "macos")]
-        let other;
+        written(&self.letters(page))
+    }
+
+    /// The letters on a page in the order in which they were written, and where they stand
+    pub fn letters(&self, page: usize) -> Vec<Letter> {
+        let strip = self.strip(page);
+        let page = strip.map_or(page, |s| s.0);
         let pdf = match &self.drawn {
             Drawn::Hayro(pdf) => pdf.as_ref(),
             #[cfg(target_os = "macos")]
             Drawn::Apple(_, from) => {
-                let data = match &from.data {
-                    Data::Here(data) => data.clone(),
-                    Data::File(path) => Arc::new(std::fs::read(path).unwrap_or_default()),
-                };
-                let Ok(pdf) = read(&data, from.password.as_deref()) else { return String::new() };
-                other = pdf;
-                &other
+                let Some(pdf) = from.read() else { return Vec::new() };
+                pdf
             }
         };
-        let Some(page) = pdf.pages().get(page) else { return String::new() };
+        let Some(page) = pdf.pages().get(page) else { return Vec::new() };
         let cache = inside::InterpreterCache::new();
         let (w, h) = page.render_dimensions();
         let mut context = inside::Context::new(
@@ -200,7 +219,19 @@ impl Pdf {
         );
         let mut words = Words::default();
         inside::interpret_page(page, &mut context, &mut words);
-        words.lines()
+        let mut letters = words.0;
+        // How wide a letter is isn't told, but the next one begins where it ends.
+        for i in 0..letters.len() {
+            let next = letters.get(i + 1).filter(|n| (n.y - letters[i].y).abs() < letters[i].size * 0.5).map(|n| n.x);
+            let one = &mut letters[i];
+            let usual = one.size * if one.text == " " { 0.28 } else { 0.52 };
+            one.wide = next.map(|x| x - one.x).filter(|w| *w > 0. && *w < one.size * 1.35).unwrap_or(usual);
+        }
+        if let Some((_, from, high)) = strip {
+            letters.retain(|l| l.y > from && l.y <= from + high);
+            letters.iter_mut().for_each(|l| l.y -= from);
+        }
+        letters
     }
 }
 
@@ -208,38 +239,83 @@ impl Pdf {
 #[derive(Default)]
 struct Words(Vec<Letter>);
 
-struct Letter {
-    text: String,
-    x: f64,
-    y: f64,
-    size: f64,
+/// A letter on a page. Its place is on the line it stands on, in points from the upper left corner of the page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Letter {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub wide: f32,
+    pub size: f32,
 }
 
-impl Words {
-    /// A letter's place says which line it is on, and a gap that there is a space.
-    fn lines(&self) -> String {
-        let mut out = String::new();
-        let mut last: Option<&Letter> = None;
-        for letter in &self.0 {
-            if let Some(last) = last {
-                let (down, on) = ((letter.y - last.y).abs(), letter.x - last.x);
-                let size = last.size.max(letter.size).max(1.);
-                if down > size * 0.5 || on < -size * 2. {
-                    out.push('\n');
-                    if down > size * 1.9 {
-                        out.push('\n');
-                    }
-                } else if on > size * 1.35 && !out.ends_with(' ') && letter.text != " " {
-                    out.push(' ');
-                }
-            }
-            out.push_str(&letter.text);
-            last = Some(letter);
-        }
-        let mut lines: Vec<&str> = out.lines().map(str::trim_end).collect();
-        lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
-        lines.join("\n").trim().to_string()
+/// What follows from where two letters stand: a space between them, a new line, or a new paragraph
+fn between(last: &Letter, next: &Letter) -> &'static str {
+    let (down, on) = ((next.y - last.y).abs(), next.x - last.x);
+    let size = last.size.max(next.size).max(1.);
+    if down > size * 0.5 || on < -size * 2. {
+        if down > size * 1.9 { "\n\n" } else { "\n" }
+    } else if on > size * 1.35 && last.text != " " && next.text != " " {
+        " "
+    } else {
+        ""
     }
+}
+
+/// Letters as text. A letter's place says which line it is on, and a gap that there is a space.
+pub fn written(letters: &[Letter]) -> String {
+    let mut out = String::new();
+    for (i, letter) in letters.iter().enumerate() {
+        if i > 0 {
+            out.push_str(between(&letters[i - 1], letter));
+        }
+        out.push_str(&letter.text);
+    }
+    let mut lines: Vec<&str> = out.lines().map(str::trim_end).collect();
+    lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
+    lines.join("\n").trim().to_string()
+}
+
+/// The letter that someone points at, or the gap next to it: how many letters come before it. Counts from the nearest
+/// line.
+pub fn letter_at(letters: &[Letter], x: f32, y: f32) -> Option<usize> {
+    let at = letter_under(letters, x, y)?;
+    Some(at + usize::from(x > letters[at].x + letters[at].wide / 2.))
+}
+
+/// The letter that is nearest
+pub fn letter_under(letters: &[Letter], x: f32, y: f32) -> Option<usize> {
+    // Most of a letter is above the line that it stands on.
+    let away = |l: &Letter| (y - (l.y - l.size * 0.35)).abs();
+    // Lines beside each other, as in two columns, are told apart by how far it is to the side.
+    let aside = |l: &Letter| (l.x - x).max(x - l.x - l.wide).max(0.);
+    let far = |l: &Letter| {
+        let down = (away(l) - l.size * 0.6).max(0.);
+        down * 4. + aside(l)
+    };
+    letters.iter().enumerate().min_by(|a, b| far(a.1).total_cmp(&far(b.1))).map(|(at, _)| at)
+}
+
+/// The word or the line around a letter
+pub fn around(letters: &[Letter], at: usize, line: bool) -> std::ops::Range<usize> {
+    let at = at.min(letters.len().saturating_sub(1));
+    let part = |i: usize| letters[i].text.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let joined = |i: usize| match line {
+        // Between this letter and the one before it
+        true => !between(&letters[i - 1], &letters[i]).contains('\n'),
+        false => part(i - 1) && part(i) && between(&letters[i - 1], &letters[i]).is_empty(),
+    };
+    if letters.is_empty() {
+        return 0..0;
+    }
+    let (mut from, mut to) = (at, at + 1);
+    while from > 0 && joined(from) {
+        from -= 1;
+    }
+    while to < letters.len() && joined(to) {
+        to += 1;
+    }
+    from..to
 }
 
 impl inside::Device<'_> for Words {
@@ -265,8 +341,8 @@ impl inside::Device<'_> for Words {
             let place: Affine = props.transform * glyph.transform();
             let [_, _, c, d, x, y] = place.as_coeffs();
             // Letters are drawn on a square of a thousand parts.
-            let size = c.hypot(d) * 1000.;
-            self.0.push(Letter { text, x, y, size });
+            let size = (c.hypot(d) * 1000.) as f32;
+            self.0.push(Letter { text, x: x as f32, y: y as f32, wide: 0., size });
         }
     }
     fn draw_image(&mut self, _: inside::Image<'_, '_>, _: inside::ImageDrawProps<'_>) {}
@@ -342,6 +418,25 @@ pub(crate) mod tests {
         let pdf = Pdf::open(sample(&[("Hello there\nSecond line", 0), ("", 0)]), None).unwrap();
         assert_eq!(pdf.text(0), "Hello there\nSecond line");
         assert_eq!((pdf.text(1), pdf.text(9)), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn knows_where_letters_stand() {
+        let pdf = Pdf::open(sample(&[("Hello there\nSecond line", 0)]), None).unwrap();
+        let letters = pdf.letters(0);
+        // The text begins 60 points from the left and 30 from the top, in letters of 12 points.
+        assert!((letters[0].x - 60.).abs() < 0.1 && (letters[0].y - 30.).abs() < 0.1, "{:?}", letters[0]);
+        assert!((letters[0].size - 12.).abs() < 0.1 && letters.iter().all(|l| l.wide > 1. && l.wide < 14.));
+        assert_eq!(letter_at(&letters, 0., 0.), Some(0));
+        assert_eq!(letter_at(&letters, 190., 26.), Some("Hello there".len()));
+        let second = letter_at(&letters, 61., 41.).unwrap();
+        assert_eq!(written(&letters[second..]), "Second line");
+        let middle = letters[second + 2].x + 1.;
+        let at = letter_at(&letters, middle, 41.).unwrap();
+        assert_eq!(written(&letters[around(&letters, at, false)]), "Second");
+        assert_eq!(written(&letters[around(&letters, at, true)]), "Second line");
+        assert_eq!((letter_at(&[], 1., 1.), around(&[], 3, true)), (None, 0..0));
+        assert_eq!(around(&letters, 500, true).end, letters.len());
     }
 
     #[test]

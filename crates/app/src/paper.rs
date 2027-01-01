@@ -1,6 +1,7 @@
 //! Word documents and slides, drawn on paper: white, whatever the theme is, because their colours are made for that.
 //! Markdown and the like have no colours of their own, so they are drawn in those of the theme.
 
+use crate::select::{self, Picking, Picks, Said};
 use crate::shell::Shell;
 use crate::shots::Shots;
 use crate::style::{Ui, ui};
@@ -76,6 +77,11 @@ struct Pen<'a> {
     links: Option<(WeakEntity<Paper>, usize)>,
     /// Texts with links need names of their own.
     count: Cell<usize>,
+    /// What is selected
+    picking: &'a Picking,
+    /// The piece that is drawn, and how many of its texts there were so far. See [`told`].
+    piece: usize,
+    texts: Cell<usize>,
 }
 
 #[derive(Clone)]
@@ -113,7 +119,7 @@ impl Pen<'_> {
         let mut text = String::new();
         let (mut runs, mut links) = (Vec::new(), Vec::new());
         for run in &p.runs {
-            let letters = if run.raised > 0 { raised(&run.text) } else { run.text.replace('\t', "    ") };
+            let letters = letters(run);
             let color = run.colour.map_or(usual, paint);
             let color = if run.link.is_some() && run.colour.is_none() { self.inks.link } else { color };
             let mut font = gpui::font(font(run.font.as_deref(), self.ui, cx));
@@ -154,7 +160,11 @@ impl Pen<'_> {
             Align::Centre => d.text_center(),
             Align::Right => d.text_right(),
         });
-        let words = if text.is_empty() { words.child(" ") } else { words.child(self.words(text, runs, links)) };
+        let number = self.next_text();
+        let words = match text.is_empty() {
+            true => words.child(" "),
+            false => words.child(self.words(text, runs, links, number, p.align)),
+        };
         div()
             .flex()
             .w_full()
@@ -168,16 +178,24 @@ impl Pen<'_> {
     }
 
     /// Text in which links can be clicked
-    fn words(&self, text: String, runs: Vec<TextRun>, links: Vec<(Range<usize>, SharedString)>) -> AnyElement {
+    fn words(
+        &self,
+        text: String,
+        runs: Vec<TextRun>,
+        links: Vec<(Range<usize>, SharedString)>,
+        number: usize,
+        align: Align,
+    ) -> Div {
         let text = StyledText::new(text).with_runs(runs);
+        let layout = text.layout().clone();
         let Some((page, block)) = self.links.clone().filter(|_| !links.is_empty()) else {
-            return text.into_any_element();
+            return self.picking.text((self.piece, number), align, layout, text);
         };
         self.count.set(self.count.get() + 1);
         let id = ElementId::NamedInteger("words".into(), (block * 10_000 + self.count.get()) as u64);
         let (places, to): (Vec<_>, Vec<_>) = links.into_iter().unzip();
         let (under, names) = (places.clone(), to.clone());
-        InteractiveText::new(id, text)
+        let text = InteractiveText::new(id, text)
             .on_click(places, move |at, window, cx| {
                 let link = to[at].clone();
                 let _ = page.update(cx, |page, cx| page.follow(&link, window, cx));
@@ -186,8 +204,13 @@ impl Pen<'_> {
             .tooltip(move |at, window, cx| {
                 let link = under.iter().position(|r| r.contains(&at))?;
                 Some(crate::widgets::tip(names[link].clone())(window, cx))
-            })
-            .into_any_element()
+            });
+        self.picking.text((self.piece, number), align, layout, text)
+    }
+
+    /// Counts the texts of a piece, in the order that [`told`] has as well.
+    fn next_text(&self) -> usize {
+        self.texts.replace(self.texts.get() + 1)
     }
 
     fn table(&self, t: &Table, width: f32, cx: &mut App) -> Div {
@@ -225,8 +248,10 @@ impl Pen<'_> {
         let mut look = TextStyle { color: self.inks.code, ..Default::default() };
         look.font_family = self.ui.mono.clone();
         let lines = lines.iter().map(|l| {
+            let number = self.next_text();
             let words = if l.text.is_empty() { SharedString::from(" ") } else { l.text.clone().into() };
-            StyledText::new(words).with_default_highlights(&look, crate::look::colours(l))
+            let text = StyledText::new(words).with_default_highlights(&look, crate::look::colours(l));
+            self.picking.text((self.piece, number), Align::Left, text.layout().clone(), text)
         });
         self.count.set(self.count.get() + 1);
         let block = self.links.as_ref().map_or(0, |l| l.1);
@@ -305,6 +330,57 @@ impl Pen<'_> {
     }
 }
 
+/// The letters of a run, as they are drawn
+fn letters(run: &Run) -> String {
+    if run.raised > 0 { raised(&run.text) } else { run.text.replace('\t', "    ") }
+}
+
+/// The texts of a block in the order in which they are drawn, for copying. `page` is for written pages, whose paragraphs
+/// have a line between them.
+fn told(block: &Block, page: bool, out: &mut Vec<Said>) {
+    match block {
+        Block::Text(p) => {
+            let text = p.runs.iter().map(letters).collect();
+            let before = p.mark.as_ref().map(|m| format!("{m} ")).unwrap_or_default();
+            let after = if page && p.mark.is_none() { "\n\n" } else { "\n" };
+            out.push(Said { before, text, after: after.into() });
+        }
+        Block::Table(t) => {
+            for row in &t.rows {
+                let cells = row.iter().filter(|c| !c.joined).enumerate();
+                for (n, cell) in cells {
+                    let start = out.len();
+                    cell.blocks.iter().for_each(|b| told(b, false, out));
+                    // Cells stand beside each other, and a text in them has no line of its own.
+                    if out.len() == start {
+                        if n > 0
+                            && let Some(last) = out.last_mut()
+                        {
+                            last.after.push('\t');
+                        }
+                        continue;
+                    }
+                    if let Some(last) = out.last_mut() {
+                        last.after = "\t".into();
+                    }
+                }
+                if let Some(last) = out.last_mut() {
+                    last.after = "\n".into();
+                }
+            }
+        }
+        Block::Code(lines) => {
+            out.extend(lines.iter().map(|l| Said {
+                text: l.text.to_string(),
+                after: "\n".into(),
+                ..Default::default()
+            }));
+        }
+        Block::Part { blocks, .. } => blocks.iter().for_each(|b| told(b, page, out)),
+        Block::Rule | Block::Picture(_) | Block::Page => {}
+    }
+}
+
 /// Only what is in sight is drawn, block by block. Very long ones are cut, so that they aren't drawn as a whole.
 struct Piece {
     block: Block,
@@ -357,6 +433,35 @@ pub struct Paper {
     list: ListState,
     zoom: f32,
     room: Size<Pixels>,
+    picking: Picking,
+}
+
+impl Picks for Paper {
+    fn picking(&self) -> &Picking {
+        &self.picking
+    }
+
+    fn pieces(&self) -> usize {
+        self.pieces.len()
+    }
+
+    fn texts(&self, piece: usize) -> Vec<Said> {
+        let mut out = Vec::new();
+        if let Some(piece) = self.pieces.get(piece) {
+            told(&piece.block, self.is_page(), &mut out);
+            // A table or some code that goes on with the next piece has no gap there.
+            if let (Block::Code(_) | Block::Table(_), true, true, Some(last)) =
+                (&piece.block, self.is_page(), piece.last, out.last_mut())
+            {
+                last.after = "\n\n".into();
+            }
+        }
+        out
+    }
+
+    fn roll(&mut self, by: Pixels) {
+        self.list.scroll_by(by);
+    }
 }
 
 impl Paper {
@@ -379,6 +484,7 @@ impl Paper {
             list,
             zoom: 1.,
             room: Size::default(),
+            picking: Picking::default(),
         };
         this.replace(document, cx);
         this
@@ -408,6 +514,7 @@ impl Paper {
             self.list.scroll_to(at);
         }
         self.pieces = Rc::new(pieces);
+        self.picking.clear();
         cx.notify();
     }
 
@@ -497,9 +604,20 @@ impl Render for Paper {
         let (pieces, shots, base, last) = (self.pieces.clone(), self.shots.clone(), ui.clone(), self.pieces.len());
         let inks = if page { Inks::screen(&ui) } else { Inks::paper() };
         let this = cx.weak_entity();
+        let picking = self.picking.clone();
         let list = list(self.list.clone(), move |at, _, cx| {
             let links = page.then(|| (this.clone(), at));
-            let pen = Pen { scale, inks: &inks, shots: &shots, ui: &base, links, count: Cell::new(0) };
+            let pen = Pen {
+                scale,
+                inks: &inks,
+                shots: &shots,
+                ui: &base,
+                links,
+                count: Cell::new(0),
+                picking: &picking,
+                piece: at,
+                texts: Cell::new(0),
+            };
             let piece = &pieces[at];
             let made = match &piece.block {
                 Block::Code(lines) => pen.code(lines, piece.first, piece.last),
@@ -515,13 +633,6 @@ impl Render for Paper {
                 .child(made);
             div().w_full().flex().justify_center().child(page).into_any_element()
         });
-        let copy = crate::widgets::tool("copy-text", crate::icons::Icon::copy, false, &ui)
-            .aria_label("Copy all of the text")
-            .tooltip(crate::widgets::tip("Copy all of the text"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(this.text.to_string()));
-                crate::state::toast(crate::state::Tone::Good, "The text is copied", None, cx);
-            }));
         div()
             .relative()
             .size_full()
@@ -537,8 +648,8 @@ impl Render for Paper {
                 }
             }))
             .on_pinch(cx.listener(|this, e: &PinchEvent, _, cx| this.resize(1. + e.delta, cx)))
+            .child(select::area(self, cx))
             .child(list.size_full())
-            .child(div().absolute().top_3().right_4().child(ui.floating().rounded(ui.radius).p_0p5().child(copy)))
             .child(zoom::buttons("", self.zoom, &ui, move |by, _, cx| {
                 view.update(cx, |this, cx| this.resize(by, cx));
             }))
@@ -553,6 +664,39 @@ pub struct Deck {
     list: UniformListScrollHandle,
     room: Size<Pixels>,
     notes: bool,
+    picking: Picking,
+}
+
+impl Picks for Deck {
+    fn picking(&self) -> &Picking {
+        &self.picking
+    }
+
+    fn pieces(&self) -> usize {
+        self.slides.slides.len()
+    }
+
+    /// In the order of its shapes, each of them with a table or with text
+    fn texts(&self, piece: usize) -> Vec<Said> {
+        let mut out = Vec::new();
+        let shapes = self.slides.slides.get(piece).map_or(&[][..], |s| &s.shapes);
+        for shape in shapes {
+            match &shape.table {
+                Some(table) => told(&Block::Table(table.clone()), false, &mut out),
+                None => shape.text.iter().for_each(|p| told(&Block::Text(p.clone()), false, &mut out)),
+            }
+        }
+        if let Some(last) = out.last_mut() {
+            last.after = "\n\n".into();
+        }
+        out
+    }
+
+    fn roll(&mut self, by: Pixels) {
+        let handle = self.list.0.borrow().base_handle.clone();
+        let (at, most) = (handle.offset(), handle.max_offset().y);
+        handle.set_offset(point(at.x, (at.y - by).clamp(-most, px(0.))));
+    }
 }
 
 impl Deck {
@@ -561,7 +705,8 @@ impl Deck {
         let shots = cx.new(|cx| Shots::new(pictures, cx));
         cx.observe(&shots, |_, _, cx| cx.notify()).detach();
         let notes = slides.slides.iter().any(|s| !s.notes.is_empty());
-        Self { slides: Rc::new(slides), shots, list: UniformListScrollHandle::new(), room: Size::default(), notes }
+        let list = UniformListScrollHandle::new();
+        Self { slides: Rc::new(slides), shots, list, room: Size::default(), notes, picking: Picking::default() }
     }
 
     pub fn about(&self) -> String {
@@ -708,10 +853,21 @@ impl Render for Deck {
         let notes = self.notes;
         let under = f32::from(ui.px(if notes { 58. } else { 14. }));
         let inks = Inks::paper();
+        let picking = self.picking.clone();
         let list = uniform_list("slides", slides.slides.len(), move |range, _, cx| {
-            let pen = Pen { scale, inks: &inks, shots: &shots, ui: &base, links: None, count: Cell::new(0) };
             range
                 .map(|n| {
+                    let pen = Pen {
+                        scale,
+                        inks: &inks,
+                        shots: &shots,
+                        ui: &base,
+                        links: None,
+                        count: Cell::new(0),
+                        picking: &picking,
+                        piece: n,
+                        texts: Cell::new(0),
+                    };
                     let slide = &slides.slides[n];
                     let whole = Shape { w, h, fill: slide.back.clone(), ..Default::default() };
                     let back = shape(&whole, &pen, cx);
@@ -755,6 +911,7 @@ impl Render for Deck {
             .bg(ui.muted.opacity(0.1))
             .seen("deck")
             .child(zoom::measure(&cx.entity(), self.room, |this, size, _| this.room = size))
+            .child(select::area(self, cx))
             .child(list.track_scroll(&self.list).size_full())
             .child(crate::widgets::scrollbar("deck-scroll", &handle, &ui))
     }

@@ -15,7 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use yonder_core::archive::Format;
 use yonder_core::fs::is_stopped;
-use yonder_core::ops::{Choice, Clash, ClashAnswer};
+use yonder_core::heavy::Weight;
+use yonder_core::ops::{Choice, Clash, ClashAnswer, Task};
 use yonder_core::ssh::{Lane, Question, QuestionKind};
 use yonder_core::walk::Counting;
 use yonder_core::{Entry, Kind, Location, Meta, Source, text};
@@ -48,6 +49,8 @@ enum What {
         yes: Option<Yes>,
         /// Another way to go on
         other: Option<(SharedString, Yes)>,
+        /// Whether to ask the next time, for questions that can be switched off
+        again: Option<bool>,
     },
     Name {
         title: SharedString,
@@ -144,6 +147,7 @@ impl Dialog {
                 danger,
                 yes: Some(Box::new(yes)),
                 other: None,
+                again: None,
             },
             cx,
         )
@@ -159,7 +163,58 @@ impl Dialog {
     ) -> Self {
         let (button, yes) = (main.0.into(), Some(main.1));
         let other = Some((other.0.into(), other.1));
-        Self::build(What::Confirm { title, text, button, danger: false, yes, other }, cx)
+        Self::build(What::Confirm { title, text, button, danger: false, yes, other, again: None }, cx)
+    }
+
+    /// Asks before very much is copied.
+    pub fn heavy(order: Task, weight: &Weight, cx: &mut Context<Self>) -> Self {
+        let what = match &order.items[..] {
+            [one] => format!("“{}”", one.name()),
+            many => text::items(many.len()),
+        };
+        let more = if weight.more { "more than " } else { "" };
+        let mut about = format!(
+            "There are {more}{} in it, {more}{}.",
+            text::items(weight.items as usize),
+            text::size(weight.bytes)
+        );
+        let names = weight.made.iter().take(2).map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" and ");
+        let made: u64 = weight.made.iter().map(|(_, n)| n).sum();
+        if made > 0 {
+            about += &format!(
+                " {} of them are in {names}, which the tools of a project can make again.",
+                text::count(made as usize)
+            );
+        }
+        let without = Task { without_made: true, ..order.clone() };
+        let other: Option<(SharedString, Yes)> = (made > 0).then(|| {
+            (
+                format!("Without {names}").into(),
+                Box::new(|_: &mut Window, cx: &mut App| crate::jobs::start(without, cx)) as Yes,
+            )
+        });
+        let yes: Yes = Box::new(move |_, cx| crate::jobs::start(order, cx));
+        let title = format!("Copy all of {what}?").into();
+        let button = "Copy all".into();
+        Self::build(
+            What::Confirm {
+                title,
+                text: about.into(),
+                button,
+                danger: false,
+                yes: Some(yes),
+                other,
+                again: Some(true),
+            },
+            cx,
+        )
+    }
+
+    /// What was said about being asked again counts when something is decided.
+    fn remember(&self, cx: &mut App) {
+        if let What::Confirm { again: Some(false), .. } = self.what {
+            crate::state::change_settings(|s| s.files.ask_before_large = false, cx);
+        }
     }
 
     pub fn name(
@@ -324,6 +379,7 @@ impl Dialog {
                 if let Some(yes) = yes.take() {
                     window.defer(cx, yes);
                 }
+                self.remember(cx);
             }
             What::Pack { input, format, then, .. } => {
                 let name = input.read(cx).text().trim().to_string();
@@ -356,6 +412,7 @@ impl Dialog {
         {
             window.defer(cx, other);
         }
+        self.remember(cx);
         cx.emit(Closed);
     }
 
@@ -690,7 +747,7 @@ impl Render for Dialog {
             What::Ssh { question, input, .. } => self.ssh(question, input, window, &ui, cx),
             What::Clash { clash, all, .. } => self.clash(clash, *all, &ui, cx),
             What::Admin { needs, .. } => self.admin(needs, &ui, cx),
-            What::Confirm { title, text, button: name, danger, other, .. } => {
+            What::Confirm { title, text, button: name, danger, other, again, .. } => {
                 let (which, color) = if *danger { (Icon::trash, ui.danger) } else { (Icon::info, ui.accent) };
                 let buttons = self.buttons(name.clone(), if *danger { Look::Danger } else { Look::Main }, &ui, cx);
                 let other = other.as_ref().map(|(name, _)| {
@@ -702,6 +759,23 @@ impl Render for Dialog {
                 });
                 self.frame(which, color, title.clone(), &ui)
                     .child(div().text_color(ui.muted).child(text.clone()))
+                    .children(again.map(|again| {
+                        let flip = cx.listener(|this, _, _, cx| {
+                            if let What::Confirm { again: Some(again), .. } = &mut this.what {
+                                *again = !*again;
+                            }
+                            cx.notify();
+                        });
+                        div()
+                            .id("again")
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(switch("again-switch", again, "Ask me about large copies", &ui))
+                            .child("Ask me about large copies")
+                            .on_click(flip)
+                            .seen("again")
+                    }))
                     .child(match other {
                         Some(other) => div().flex().items_center().pt_1().child(other).child(buttons.pt_0()),
                         None => buttons,

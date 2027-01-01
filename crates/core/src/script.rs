@@ -122,7 +122,14 @@ impl Drop for Script {
         let Some(mut child) = self.child.take() else { return };
         // This is what the leash notices.
         drop(child.stdin.take());
+        // Files and other scripts can share the connection that this one opened. Then ssh waits for those, and ending it by
+        // force would end them as well.
+        let shared = matches!(self.source, Source::Ssh { .. });
         std::thread::spawn(move || {
+            if shared {
+                let _ = child.wait();
+                return;
+            }
             for _ in 0..20 {
                 if let Ok(Some(_)) = child.try_wait() {
                     return;

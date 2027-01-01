@@ -110,6 +110,7 @@ commands! {
     Compare "compare" "Tools" "Compare two folders" Yonder ["cmd-shift-c"] ["ctrl-shift-c"],
     DiskMap "disk_map" "Tools" "See what fills this folder" Yonder ["cmd-shift-m"] ["ctrl-shift-m"],
     Duplicates "duplicates" "Tools" "Find duplicates below this folder" Yonder ["cmd-shift-u"] ["ctrl-shift-u"],
+    Overview "overview" "Tools" "Servers and what they do" Yonder ["cmd-shift-o"] ["ctrl-shift-o"],
     Friends "friends" "Tools" "Friends and sharing" Yonder ["cmd-alt-s"] ["ctrl-alt-s"],
     OwnCommands "own_commands" "Tools" "Your own commands" Yonder [] [],
 
@@ -163,6 +164,11 @@ pub struct ToTab(pub usize);
 #[action(namespace = yonder, no_json)]
 pub struct OpenPage(pub SharedString);
 
+/// Turns on a server that was turned off, and goes there.
+#[derive(Clone, PartialEq, Debug, Action)]
+#[action(namespace = yonder, no_json)]
+pub struct TurnOn(pub yonder_core::Location);
+
 /// Runs one of the person's own commands on the selected files, by its place in the settings.
 #[derive(Clone, PartialEq, Debug, Action)]
 #[action(namespace = yonder, no_json)]
@@ -212,6 +218,11 @@ pub fn key(stroke: &str, action: Box<dyn Action>, context: &str, cx: &App) -> Ke
     KeyBinding::load(stroke, action, Some(context), false, None::<SharedString>, cx).expect("a key")
 }
 
+/// The keys that go to one of the first nine tabs
+pub fn tab_key(at: usize) -> String {
+    format!("{}-{}", if cfg!(target_os = "macos") { "cmd" } else { "alt" }, at + 1)
+}
+
 /// Whether keys are written so that they can be used.
 pub fn is_shortcut(keys: &str, cx: &App) -> bool {
     KeyBinding::load(keys, Box::new(Cancel), None, false, None::<SharedString>, cx).is_ok()
@@ -236,9 +247,8 @@ pub fn bind(settings: &yonder_core::config::Settings, cx: &mut App) -> Vec<Strin
             debug_assert!(fine, "{key}");
         }
     }
-    let tab = if cfg!(target_os = "macos") { "cmd" } else { "alt" };
-    for n in 1..=9 {
-        add(&format!("{tab}-{n}"), Box::new(ToTab(n - 1)), "Yonder", cx);
+    for at in 0..9 {
+        add(&tab_key(at), Box::new(ToTab(at)), "Yonder", cx);
     }
     if vim {
         for (key, name) in VIM {
@@ -326,7 +336,8 @@ mod tests {
             let (mac, other) = (written(c.mac, true), written(c.other, false));
             writeln!(page, "| {} | {mac} | {other} | `{}` |", c.title, c.name).unwrap();
         }
-        page += "\n<kbd>Cmd+1</kbd> to <kbd>Cmd+9</kbd>, or with <kbd>Ctrl</kbd>, go to that tab. Typing letters in the list \
+        page += "\n<kbd>Cmd+1</kbd> to <kbd>Cmd+9</kbd>, or with <kbd>Alt</kbd> on Windows and Linux, go to that tab. Hold \
+                 <kbd>Cmd</kbd> or <kbd>Ctrl</kbd> for a moment\nto see the keys next to what they do. Typing letters in the list \
                  jumps to the first name that\nstarts with them.\n";
         page += "\n## Vim keys\n\nOff until you switch them on in Settings → Shortcuts. Then letters move instead of jumping to \
                  names.\n\n| Keys | |\n|---|---|\n";

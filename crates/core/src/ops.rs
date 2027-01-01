@@ -46,19 +46,31 @@ pub struct Task {
     pub targets: Vec<(Location, Location)>,
     /// What to call a new archive, without its ending
     pub name: String,
+    /// Copies without the folders that a tool can make again, see [`crate::heavy::is_made`]
+    pub without_made: bool,
     /// The second try, as administrator
     pub raised: bool,
 }
 
 impl Task {
     pub fn new(action: Action, items: Vec<Location>, into: Option<Location>) -> Self {
-        Self { action, items, into, again: None, targets: Vec::new(), name: String::new(), raised: false }
+        Self {
+            action,
+            items,
+            into,
+            again: None,
+            targets: Vec::new(),
+            name: String::new(),
+            without_made: false,
+            raised: false,
+        }
     }
 
     /// Goes on with a copy that broke off.
     pub fn again(from: Unfinished) -> Self {
         let action = if from.moving { Action::Move } else { Action::Copy };
-        Self { again: Some(from.clone()), ..Self::new(action, from.items, Some(from.into)) }
+        let without_made = from.without_made;
+        Self { again: Some(from.clone()), without_made, ..Self::new(action, from.items, Some(from.into)) }
     }
 
     /// What is left to do because rights were missing, as the administrator of the places that refused. None if that
@@ -82,11 +94,13 @@ impl Task {
                 into: into.clone(),
                 targets: pairs(&progress.targets.lock()),
                 parts: Vec::new(),
+                without_made: self.without_made,
             }),
             _ => None,
         };
         let targets = pairs(&self.targets);
-        Some(Self { action, items, into, again, targets, name: self.name.clone(), raised: true })
+        let (name, without_made) = (self.name.clone(), self.without_made);
+        Some(Self { action, items, into, again, targets, name, without_made, raised: true })
     }
 }
 
@@ -243,7 +257,7 @@ fn transfer(
         match ends {
             Ok((from, to)) => {
                 *progress.note.lock() = None;
-                let work = Transfer::new(&*from, &*to, moving, progress, judge, &kept);
+                let work = Transfer::new(&*from, &*to, task, progress, judge, &kept);
                 let before = out.done.len();
                 work.run(&items, into, out);
                 let Some(broke) = work.broken.into_inner() else {
@@ -291,7 +305,7 @@ fn transfer(
     let mut targets = progress.targets.lock().clone();
     targets.retain(|(from, _)| rest.contains(from));
     let parts = progress.parts.lock().iter().cloned().collect();
-    let more = Unfinished { moving, items: rest, into: into.clone(), targets, parts };
+    let more = Unfinished { moving, items: rest, into: into.clone(), targets, parts, without_made: task.without_made };
     match &mut out.unfinished {
         // Items can come from several servers.
         Some(all) => {
@@ -361,12 +375,7 @@ pub fn run(hub: &Hub, task: &Task, progress: &Progress, judge: Judge) -> Outcome
         }
         Action::Delete => {
             for item in &task.items {
-                let result = hub
-                    .locks
-                    .check(&item.source)
-                    .and_then(|()| hub.fs(&item.source, Lane::Transfer))
-                    .and_then(|fs| delete(&*fs, &item.path, progress));
-                match result {
+                match crate::away::delete(hub, item, progress) {
                     Ok(problems) if problems.is_empty() => out.done.push((item.clone(), None)),
                     Ok(problems) => {
                         let at = |path| Location::new(item.source.clone(), path);
@@ -683,6 +692,7 @@ struct Transfer<'a> {
     from: &'a dyn Fs,
     to: &'a dyn Fs,
     moving: bool,
+    without_made: bool,
     progress: &'a Progress,
     judge: Judge<'a>,
     kept: &'a Mutex<Kept>,
@@ -699,7 +709,7 @@ impl<'a> Transfer<'a> {
     fn new(
         from: &'a dyn Fs,
         to: &'a dyn Fs,
-        moving: bool,
+        task: &'a Task,
         progress: &'a Progress,
         judge: Judge<'a>,
         kept: &'a Mutex<Kept>,
@@ -707,7 +717,9 @@ impl<'a> Transfer<'a> {
         Self {
             from,
             to,
-            moving,
+            moving: task.action == Action::Move,
+            // Moving would leave them behind in a folder that is otherwise gone.
+            without_made: task.without_made && task.action == Action::Copy,
             progress,
             judge,
             kept,
@@ -983,6 +995,9 @@ impl<'a> Transfer<'a> {
             for (i, e) in listing.entries.iter().enumerate() {
                 let name = listing.name(i);
                 let (from, target) = (join(self.from.source(), &from, name), join(self.to.source(), &to, name));
+                if self.without_made && e.kind == Kind::Dir && crate::heavy::is_made(self.from, &from) {
+                    continue;
+                }
                 let meta =
                     Meta { kind: e.kind, size: e.size, modified: e.modified, mode: e.mode, uid: e.uid, gid: e.gid };
                 // In a folder that was just made, every name is free.

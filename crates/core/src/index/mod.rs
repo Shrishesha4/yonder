@@ -4,6 +4,8 @@
 #[cfg(target_os = "macos")]
 mod events;
 mod ignored;
+#[cfg(any(target_os = "macos", test))]
+mod pace;
 mod tree;
 
 pub use tree::Sum;
@@ -14,9 +16,9 @@ use crate::fs::Fs;
 use crate::local::Local;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use parking_lot::{Mutex, RwLock};
 #[cfg(target_os = "macos")]
-use std::collections::HashMap;
+use pace::Pace;
+use parking_lot::{Mutex, RwLock};
 use std::ffi::OsStr;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -34,6 +36,9 @@ const NEWS: Duration = Duration::from_millis(400);
 const FULL_AGAIN: i64 = if cfg!(target_os = "macos") { 45 * 86_400 } else { 86_400 };
 /// Where nobody tells of changes, folders are asked this often whether something came or went.
 const LOOK_AGAIN: Duration = Duration::from_secs(30 * 60);
+/// Changed folders are read together, not one by one as they come.
+#[cfg(target_os = "macos")]
+const TOGETHER: Duration = Duration::from_secs(5);
 /// It is written this long after a change. What isn't written yet is found again by itself.
 const WRITE_AFTER: Duration = Duration::from_secs(2 * 3600);
 
@@ -91,7 +96,10 @@ impl Rules {
         } else {
             &["/proc", "/sys", "/dev", "/run"]
         };
-        let system = Names { paths: system.iter().map(PathBuf::from).collect(), ..Default::default() };
+        let mut paths: Vec<PathBuf> = system.iter().map(PathBuf::from).collect();
+        // What is there is about to be gone.
+        paths.push(crate::away::room());
+        let system = Names { paths, ..Default::default() };
         Self { out: Names::new(out), quiet: Names::new(quiet), system }
     }
 
@@ -216,6 +224,9 @@ impl Index {
             orders: orders.clone(),
             later: Vec::new(),
             upto: 0,
+            #[cfg(target_os = "macos")]
+            pace: Pace::default(),
+            weighed: None,
             changed: None,
             told: Instant::now(),
             #[cfg(target_os = "macos")]
@@ -332,8 +343,12 @@ struct Worker {
     orders: Sender<Order>,
     /// What came while everything was read
     later: Vec<Order>,
-    /// The number of the last change that is in the index
+    /// The number of the last change that was heard of
     upto: u64,
+    #[cfg(target_os = "macos")]
+    pace: Pace,
+    /// When it was last counted how much memory it takes
+    weighed: Option<Instant>,
     /// Since when there is something that isn't written yet
     changed: Option<Instant>,
     told: Instant,
@@ -370,6 +385,12 @@ fn step_back() {
     }
 }
 
+/// Whether the person wants the battery to last. Changes can wait then.
+#[cfg(target_os = "macos")]
+pub fn saves_power() -> bool {
+    objc2_foundation::NSProcessInfo::processInfo().isLowPowerModeEnabled()
+}
+
 /// When a folder last changed, and on which disk it is
 fn look(dir: &Path) -> io::Result<(i64, u64)> {
     let meta = std::fs::symlink_metadata(dir)?;
@@ -400,19 +421,20 @@ impl Worker {
         let mut looked = Instant::now();
         while !self.ends() {
             let order = match self.later.is_empty() {
-                true => self.coming.recv_timeout(Duration::from_secs(60)),
+                true => self.coming.recv_timeout(self.patience()),
                 false => Ok(self.later.remove(0)),
             };
             match order {
                 #[cfg(target_os = "macos")]
                 Ok(Order::Changed { dirs, upto }) => {
-                    let mut all: HashMap<PathBuf, bool> = HashMap::new();
-                    dirs.into_iter().for_each(|(d, deep)| *all.entry(d).or_default() |= deep);
-                    for (dir, deep) in all {
-                        self.changed_in(&dir, deep);
+                    let now = Instant::now();
+                    for (dir, deep) in dirs {
+                        // Writing the index is a change as well, but not one to write it for.
+                        if self.file.parent() != Some(&dir) {
+                            self.pace.changed(dir, deep, self.upto, now);
+                        }
                     }
                     self.upto = self.upto.max(upto);
-                    self.rest();
                 }
                 Ok(Order::Seen(dir, listing)) => {
                     self.saw(&dir, &listing);
@@ -436,6 +458,8 @@ impl Worker {
                 Ok(Order::End) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {}
             }
+            #[cfg(target_os = "macos")]
+            self.read_changed();
             if self.changed.is_some_and(|c| c.elapsed() > WRITE_AFTER) {
                 self.save();
             }
@@ -465,6 +489,35 @@ impl Worker {
         self.events = events::Events::start(&self.tops, Some(self.upto), self.orders.clone());
     }
 
+    /// How long to wait for the next order
+    fn patience(&self) -> Duration {
+        #[cfg(target_os = "macos")]
+        if let Some(next) = self.pace.next().filter(|_| !saves_power() && !self.shared.pause.load(Relaxed)) {
+            return next.saturating_duration_since(Instant::now()).clamp(TOGETHER, Duration::from_secs(60));
+        }
+        Duration::from_secs(60)
+    }
+
+    /// Reads the folders in which something changed, as far as it is their turn.
+    #[cfg(target_os = "macos")]
+    fn read_changed(&mut self) {
+        if saves_power() || self.shared.pause.load(Relaxed) || !self.later.is_empty() {
+            return;
+        }
+        let due = self.pace.due(Instant::now());
+        for (dir, deep) in &due {
+            if self.ends() {
+                return;
+            }
+            let start = Instant::now();
+            let quiet = self.changed_in(dir, *deep);
+            self.pace.was_read(dir, start.elapsed(), quiet, Instant::now());
+        }
+        if !due.is_empty() {
+            self.rest();
+        }
+    }
+
     /// What says that the numbers of changes still mean the same
     fn record(&self) -> String {
         #[cfg(target_os = "macos")]
@@ -482,15 +535,23 @@ impl Worker {
 
     /// Says that nothing is to do for now.
     fn rest(&mut self) {
-        let (sum, memory) = {
-            let tree = self.shared.tree.read();
-            (tree.whole(), tree.memory())
-        };
-        let paused = self.shared.pause.load(Relaxed);
-        self.news(|s| {
-            s.doing = if paused { Doing::Paused } else { Doing::Resting };
-            (s.sum, s.memory, s.now) = (sum, memory, PathBuf::new());
+        let sum = self.shared.tree.read().whole();
+        let doing = if self.shared.pause.load(Relaxed) { Doing::Paused } else { Doing::Resting };
+        // Adding it up goes through all folders, so not each time.
+        let memory = self.weighed.is_none_or(|w| w.elapsed() > Duration::from_secs(300)).then(|| {
+            self.weighed = Some(Instant::now());
+            self.shared.tree.read().memory()
         });
+        let same = {
+            let s = self.shared.status.lock();
+            (s.sum, s.doing) == (sum, doing) && s.now.as_os_str().is_empty() && memory.is_none()
+        };
+        if !same {
+            self.news(|s| {
+                (s.doing, s.sum, s.now) = (doing, sum, PathBuf::new());
+                s.memory = memory.unwrap_or(s.memory);
+            });
+        }
     }
 
     fn pause(&mut self, on: bool) {
@@ -604,28 +665,31 @@ impl Worker {
         #[cfg(target_os = "macos")]
         {
             self.upto = self.upto.max(from);
+            self.pace.clear();
         }
         let took = start.elapsed();
         self.news(|s| (s.full, s.took, s.part) = (crate::text::now(), took, 1.));
         self.save();
     }
 
+    /// Reads a folder in which something changed. Says whether its names aren't of interest.
     #[cfg(any(target_os = "macos", test))]
-    fn changed_in(&mut self, dir: &Path, deep: bool) {
-        let Some((id, exact)) = self.shared.tree.read().find(dir) else { return };
+    fn changed_in(&mut self, dir: &Path, deep: bool) -> bool {
+        let Some((id, exact)) = self.shared.tree.read().find(dir) else { return true };
         let above = if exact { dir.to_path_buf() } else { self.shared.tree.read().path(id) };
         // Folders that are left out aren't in the tree. What happens in them isn't of interest.
         if !exact {
             let next = dir.strip_prefix(&above).ok().and_then(|r| r.components().next());
             let out = |name| self.rules.leaves_out(&above, name) || self.rules.is_system(&above, name);
             if next.is_some_and(|n| out(n.as_os_str())) {
-                return;
+                return true;
             }
         }
-        let disk = self.disk_of(&above);
+        let (disk, quiet) = (self.disk_of(&above), self.shared.tree.read().is_quiet(id));
         let new = self.read(id, &above, disk, deep);
         self.read_below(new, disk, deep, false, 0., 0.);
         self.changed.get_or_insert_with(Instant::now);
+        quiet
     }
 
     fn disk_of(&self, dir: &Path) -> u64 {
@@ -693,7 +757,11 @@ impl Worker {
                 put(&mut out, text.len() as u64)?;
                 out.write_all(text.as_bytes())?;
             }
-            for n in [self.upto, full as u64, took.as_millis() as u64] {
+            #[cfg(target_os = "macos")]
+            let upto = self.pace.upto(self.upto);
+            #[cfg(not(target_os = "macos"))]
+            let upto = self.upto;
+            for n in [upto, full as u64, took.as_millis() as u64] {
                 put(&mut out, n)?;
             }
             // Into memory first, so that nobody waits for the disk.
@@ -904,6 +972,9 @@ mod tests {
             orders: _orders,
             later: Vec::new(),
             upto: 0,
+            #[cfg(target_os = "macos")]
+            pace: Pace::default(),
+            weighed: None,
             changed: None,
             told: Instant::now(),
             #[cfg(target_os = "macos")]

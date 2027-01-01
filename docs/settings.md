@@ -34,6 +34,7 @@ what was open last, and `themes/` the themes you added. A file may be a link int
     "motion": "normal",        // off, quick or normal
     "colorful_icons": true,
     "path_bar": true,          // the whole way to a folder, below its files
+    "key_hints": true,         // the keys of tabs and tools, while Cmd or Ctrl is held
     "tiles": "medium"          // pictures in the grid: small, medium, large or huge
   },
   "files": {
@@ -44,6 +45,9 @@ what was open last, and `themes/` the themes you added. A file may be a link int
     "folder_sizes": false,     // work out those that the index doesn't know
     "thumbnails": true,
     "reopen_tabs": true,
+    "ask_before_large": true,  // before copying very much at once, see below
+    "large_items": 10000,      // what that is: more files and folders than this,
+    "large_gb": 10,            // or more gigabytes, unless the copy takes no room
     "git": true                // mark what Git finds changed, new or ignored
   },
   "index": {
@@ -65,6 +69,16 @@ what was open last, and `themes/` the themes you added. A file may be a link int
   },
   "storage": [],               // S3, R2 and others, see docs/servers.md
   "read_only": [],             // places Yonder must not change, such as "ssh://harbor"
+  "servers": {                 // see below
+    "groups": [],
+    "order": [],
+    "hidden": [],              // not in the sidebar
+    "off": []                  // Yonder never connects to these
+  },
+  "sidebar": {
+    "order": ["favourites", "views", "servers", "friends", "colours", "disks"],
+    "hidden": []
+  },
   "sharing": {
     "enabled": false,          // send files straight to friends, see docs/sharing.md
     "relay": null,             // for friends in other networks: "yonder", or the address of your own server
@@ -160,6 +174,22 @@ the whole server, also as the administrator. This computer can't be in the list.
 Without an `endpoint` it is Amazon S3. `bucket` is for a key that may only see that one. `profile` names a part of
 `~/.aws/credentials`. Without it, the key comes from the system's key store, where the window puts it when you add a storage.
 Keys are never in this file.
+
+`servers` puts all of them into groups, and hides some or turns them off. It is easier [in the window](servers.md#many-servers).
+
+```json
+"servers": {
+  "groups": [{ "name": "Home", "servers": ["ssh://harbor", "ssh://garden"] }],
+  "off": ["ssh://attic"]
+}
+```
+
+## Copying very much
+
+<kbd>Cmd+D</kbd> on a project with a hundred thousand files is quickly pressed by mistake. So Yonder counts first, and asks if a
+copy has more than `large_items` files and folders or writes more than `large_gb` gigabytes. It says what makes it so large. On the
+same disk of a Mac, or any other that can share the room of two copies, gigabytes don't count, since such a copy takes none. The switch
+in that question and Settings → Files turn it off.
 
 ## Filter
 

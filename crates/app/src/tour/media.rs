@@ -48,6 +48,48 @@ impl Tour {
         self.keys("space");
     }
 
+    fn clipboard(&mut self) -> String {
+        self.cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text())).unwrap_or_default()
+    }
+
+    /// Selects text in quick look with the mouse, and copies it.
+    fn selects_text(&mut self, what: &str, picture: &str) {
+        let empty =
+            |t: &mut Self| t.cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new())));
+        let body = self.at("look-body").expect("what is looked at");
+        let from = body.origin + point(body.size.width * 0.3, body.size.height * 0.2);
+        let to = body.origin + point(body.size.width * 0.6, body.size.height * 0.6);
+        // So that the letters of a PDF are known
+        let window = self.any();
+        self.cx.simulate_mouse_move(window, from, None, Modifiers::default());
+        self.wait(400);
+        empty(self);
+        self.drag(from, to, picture);
+        self.keys("cmd-c");
+        self.wait(300);
+        let text = self.clipboard();
+        self.check(&format!("text of {what} can be selected and copied ({} letters)", text.len()), text.len() > 20);
+        self.copies_all(what, &text);
+    }
+
+    /// All of it, with the keyboard and with the button
+    fn copies_all(&mut self, what: &str, text: &str) {
+        let empty =
+            |t: &mut Self| t.cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new())));
+        empty(self);
+        self.keys("cmd-a cmd-c");
+        self.wait(400);
+        let all = self.clipboard();
+        let much = all.len() > text.len() && all.contains(text.lines().next().unwrap_or("nothing").trim());
+        self.check(&format!("all of {what} can be copied ({} letters)", all.len()), much);
+        empty(self);
+        let at = self.at("copy-text").expect("the button").center();
+        self.click(at);
+        self.wait(400);
+        let again = self.clipboard();
+        self.check(&format!("the button copies {what} too"), again == all);
+    }
+
     /// Like `see`, but the window is drawn all the time, as films need.
     fn watch(&mut self, what: &str, look: Look) {
         let start = Instant::now();
@@ -65,6 +107,24 @@ pub fn viewing(t: &mut Tour, home: &Path) {
         t.look_at(&desk, "Star atlas.pdf");
         t.see("the pages of a PDF are shown", &shows("pages"));
         t.picture("look-pdf");
+        let view = t.with(|s, _, cx| s.quick.as_ref().and_then(|q| q.read(cx).pages())).expect("the pages");
+        let body = t.at("look-body").expect("what is looked at").center();
+        let window = t.any();
+        t.cx.simulate_mouse_move(window, body, None, Modifiers::default());
+        t.see("the letters of a PDF are found", &|_, cx| view.read(cx).letter(0, 12).is_some());
+        let (from, to) = t.with(|_, _, cx| (view.read(cx).letter(0, 0), view.read(cx).letter(0, 9)));
+        t.drag(from.expect("a letter"), to.expect("a letter") + point(px(30.), px(0.)), "pdf-selected");
+        t.keys("cmd-c");
+        t.wait(300);
+        let text = t.clipboard();
+        t.check(&format!("text of a PDF can be selected and copied ({text:?})"), text == "Star atlas");
+        t.copies_all("a PDF", &text);
+        for _ in 0..3 {
+            let at = t.at("larger").expect("the button").center();
+            t.click(at);
+        }
+        t.wait(300);
+        t.picture("pdf-larger");
         t.look_at(&desk, "Locked.pdf");
         t.see("a PDF with a password asks for it", &shows("locked"));
         t.with(|s, _, cx| s.quick.clone().expect("quick look").update(cx, |q, cx| q.unlock("rigel", cx)));
@@ -92,6 +152,7 @@ pub fn viewing(t: &mut Tour, home: &Path) {
         let at = t.at("as-text").expect("the way back to text").center();
         t.click(at);
         t.see("and can be shown as text", &shows("lines"));
+        t.selects_text("plain text", "lines-selected");
         t.keys("space");
     });
     t.part("documents", |t| {
@@ -99,10 +160,12 @@ pub fn viewing(t: &mut Tour, home: &Path) {
         t.see("a Word document is shown", &shows("paper"));
         t.wait(200);
         t.picture("look-document");
+        t.selects_text("a document", "document-selected");
         t.look_at(&desk, "Night sky.pptx");
         t.see("slides are shown", &shows("deck"));
         t.wait(300);
         t.picture("look-slides");
+        t.selects_text("slides", "slides-selected");
         t.keys("space");
     });
     t.part("written pages", |t| {
@@ -111,6 +174,7 @@ pub fn viewing(t: &mut Tour, home: &Path) {
         t.look_at(&desk, "Star guide.md");
         t.see("Markdown is shown as a page", &shows("page"));
         t.picture("look-markdown");
+        t.selects_text("a written page", "markdown-selected");
         let page = |s: &Shell, cx: &App| s.quick.as_ref().and_then(|q| q.read(cx).paper());
         t.see("without its signs", &|s, cx| {
             let words = page(s, cx).map(|p| p.read(cx).words().to_string()).unwrap_or_default();

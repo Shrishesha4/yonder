@@ -72,12 +72,12 @@ pub fn drop_here(into: Location, window: &mut Window, cx: &mut App) {
     // Within one computer files move, as they do everywhere, and to another they are copied. The key turns it round.
     let same = items.iter().all(|i| i.source.same_machine(&into.source));
     let action = if same != window.modifiers().alt { Work::Move } else { Work::Copy };
-    crate::jobs::start(yonder_core::ops::Task::new(action, items, Some(into)), cx);
+    crate::jobs::start_asking(yonder_core::ops::Task::new(action, items, Some(into)), cx);
 }
 
 pub fn drop_paths(paths: &ExternalPaths, into: Location, cx: &mut App) {
     let items = paths.paths().iter().map(Location::local).collect();
-    crate::jobs::start(yonder_core::ops::Task::new(Work::Copy, items, Some(into)), cx);
+    crate::jobs::start_asking(yonder_core::ops::Task::new(Work::Copy, items, Some(into)), cx);
 }
 
 pub fn drop_target<E: InteractiveElement + Styled>(element: E, into: Location, ui: &Rc<Ui>) -> E {
@@ -837,7 +837,13 @@ impl Render for Folder {
                 this.step((this.rows_in_sight * this.columns) as isize, false, cx)
             }))
             .on_action(cx.listener(|this, _: &crate::commands::Mark, _, cx| this.mark(cx)))
-            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
+                // What is looked at in front of the files comes first.
+                let quick = Shell::of(window).and_then(|s| s.read(cx).quick.clone());
+                if !quick.is_some_and(|q| q.update(cx, |q, cx| q.select_all(cx))) {
+                    this.select_all(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &InvertSelection, _, cx| this.invert(cx)))
             .on_action(cx.listener(|this, _: &Open, window, cx| this.open_chosen(false, window, cx)))
             .on_action(cx.listener(|this, _: &OpenInTab, window, cx| this.open_chosen(true, window, cx)))

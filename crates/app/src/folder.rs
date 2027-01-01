@@ -158,6 +158,10 @@ pub struct Folder {
     gits: HashMap<OsString, Status>,
     git_busy: bool,
     git_again: bool,
+    /// When it was last read, how long that took, and the next time if that has to wait
+    read_at: Instant,
+    took: Duration,
+    following: Option<Task<()>>,
     git_asked: Option<Instant>,
     typed: (String, Option<Instant>),
     /// Counts folder changes, so that each gets its own little movement
@@ -289,6 +293,9 @@ impl Folder {
             gits: HashMap::new(),
             git_busy: false,
             git_again: false,
+            read_at: Instant::now(),
+            took: Duration::ZERO,
+            following: None,
             git_asked: None,
             typed: (String::new(), None),
             turn: 0,
@@ -393,6 +400,29 @@ impl Folder {
         self.go(top(self.heading()), cx);
     }
 
+    /// Something changed in it, so it is read again. Where that never ends, such as in a program's cache, reading may
+    /// only take a small part of the time, and still less while nobody works with Yonder.
+    pub fn follow(&mut self, cx: &mut Context<Self>) {
+        if self.following.is_some() {
+            return;
+        }
+        let rest = match cx.active_window() {
+            Some(_) => self.took * 10,
+            None => (self.took * 100).max(Duration::from_secs(2)),
+        };
+        let wait = (self.read_at + rest.min(Duration::from_secs(60))).saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            return self.refresh(cx);
+        }
+        self.following = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.following = None;
+                this.refresh(cx);
+            });
+        }));
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.loading.is_some() {
             self.again = true;
@@ -431,6 +461,8 @@ impl Folder {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 let went = this.loading.take();
+                this.read_at = Instant::now();
+                this.took = went.as_ref().map_or(Duration::ZERO, |l| l.since.elapsed());
                 match result {
                     Ok(loaded) => this.loaded(loaded, way, cx),
                     Err(problem) => {

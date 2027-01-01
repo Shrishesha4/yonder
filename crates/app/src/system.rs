@@ -508,7 +508,7 @@ pub fn paste(into: Location, move_them: bool, cx: &mut App) {
         if action == Work::Move {
             cx.global_mut::<Yonder>().clip = None;
         }
-        return jobs::start(Order::new(action, items, Some(into)), cx);
+        return jobs::start_asking(Order::new(action, items, Some(into)), cx);
     }
     if let Some(picture) = picture {
         return save_picture(picture, into, cx);

@@ -7,7 +7,7 @@ use crate::menu;
 use crate::shell::Shell;
 use crate::state::{Yonder, yonder};
 use crate::style::{Ui, ui};
-use crate::widgets::{Seen, command_tool, field, tip, tip_for, tool};
+use crate::widgets::{Hint, Seen, command_tool, field, tip, tip_for, tool};
 use gpui::{prelude::*, *};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -254,6 +254,7 @@ impl Pane {
                     }))
                     .child(icon(which, ui.px(14.), if on { color } else { color.opacity(0.7) }))
                     .child(div().flex_1().min_w_0().truncate().child(name))
+                    .when(at < 9, |d| d.child(Hint::Inline(crate::commands::tab_key(at))))
                     .child(
                         tool("close", Icon::close, false, ui)
                             .aria_label("Close tab")
@@ -443,6 +444,8 @@ impl Pane {
                     .child(self.path_end.shade(ui.field)),
             )
             .children(branch)
+            .relative()
+            .child(Hint::End("go_to"))
     }
 
     fn home(&self, cx: &App) -> std::path::PathBuf {
@@ -595,6 +598,8 @@ impl Pane {
                 .tooltip(tip_for("filter"))
                 .child(icon(Icon::filter, ui.px(14.), if filtered { ui.accent } else { ui.muted }))
                 .child(input)
+                .relative()
+                .child(Hint::End("filter"))
                 .when(filtered, |d| {
                     d.child(
                         tool("clear-filter", Icon::close, false, ui)

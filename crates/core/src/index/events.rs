@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
 /// Changes are told together after so many seconds.
-const PAUSE: f64 = 6.;
+const PAUSE: f64 = 10.;
 
 pub struct Events {
     stream: FSEventStreamRef,

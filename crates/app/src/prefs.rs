@@ -12,7 +12,7 @@ use crate::style::{self, Ui, hue, ui};
 use crate::thumbs;
 use crate::widgets::{Look, Seen, button, field, pretty_keys, running, scrollbar, segments, slider, switch, tip, tool};
 use gpui::{prelude::*, *};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use yonder_core::cache::{self, Known, Shelf};
 use yonder_core::config::{Density, Mode, Motion, OwnCommand, SETTINGS, Settings, config_dir, ssh_config};
 use yonder_core::index::Doing;
-use yonder_core::theme::{Choice, Color, Colors, Online, Theme};
+use yonder_core::theme::{Choice, Color, Colors, Online, Preview, Theme};
 use yonder_core::{find, text, walk};
 use yonder_share::{FOR_ALL, Server};
 
@@ -81,6 +81,12 @@ pub struct Prefs {
     find_theme: Entity<Input>,
     search: Entity<Input>,
     online: Option<Result<Vec<Online>, String>>,
+    /// How the themes of those look. None while that is being fetched.
+    previews: HashMap<String, Option<Vec<Preview>>>,
+    /// Extensions that only have icons
+    colourless: HashSet<String>,
+    /// Which theme of an extension is drawn, if it isn't the first
+    shown: HashMap<String, usize>,
     searching: bool,
     installing: Option<String>,
     /// The colour being changed
@@ -211,6 +217,9 @@ impl Prefs {
             find_theme,
             search,
             online: None,
+            previews: HashMap::new(),
+            colourless: HashSet::new(),
+            shown: HashMap::new(),
             searching: false,
             installing: None,
             color: None,
@@ -308,7 +317,14 @@ impl Prefs {
         cx.notify();
     }
 
-    fn install(&mut self, title: String, work: blocking::Task<std::io::Result<Vec<Choice>>>, cx: &mut Context<Self>) {
+    /// Adds an extension's themes, and uses the one with this name or the first.
+    fn install(
+        &mut self,
+        title: String,
+        wanted: Option<String>,
+        work: blocking::Task<std::io::Result<Vec<Choice>>>,
+        cx: &mut Context<Self>,
+    ) {
         self.installing = Some(title.clone());
         cx.spawn(async move |this, cx| {
             let added = work.await;
@@ -321,7 +337,8 @@ impl Prefs {
                     }
                     Ok(themes) => {
                         state::reload_themes(cx);
-                        Self::use_theme(&themes[0], cx);
+                        let chosen = themes.iter().find(|t| Some(&t.name) == wanted.as_ref()).unwrap_or(&themes[0]);
+                        Self::use_theme(chosen, cx);
                         this.sample_themes(cx);
                         toast(
                             Tone::Good,
@@ -354,7 +371,7 @@ impl Prefs {
                     }
                     yonder_core::theme::install(&std::fs::read(&path)?)
                 });
-                this.install(title, work, cx);
+                this.install(title, None, work, cx);
             });
         })
         .detach();
@@ -399,9 +416,36 @@ impl Prefs {
                 )
                 .on_click(move |_, _, cx| Self::use_theme(&choice, cx))
         });
-        div().flex().flex_wrap().gap_3().children(cards.collect::<Vec<_>>())
+        div().seen("themes").flex().flex_wrap().gap_3().children(cards.collect::<Vec<_>>())
     }
 
+    /// Gets the colours of an extension that came into sight. A few at a time, and each once.
+    fn preview(&mut self, online: &Online, cx: &mut Context<Self>) {
+        const AT_ONCE: usize = 6;
+        let id = online.id();
+        let busy = self.previews.values().filter(|p| p.is_none()).count();
+        if self.previews.contains_key(&id) || busy >= AT_ONCE {
+            return;
+        }
+        self.previews.insert(id.clone(), None);
+        let online = online.clone();
+        let work = off(move || online.previews());
+        cx.spawn(async move |this, cx| {
+            let found = work.await;
+            let _ = this.update(cx, |this, cx| {
+                if found.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::Unsupported) {
+                    this.colourless.insert(id.clone());
+                }
+                let found = found.unwrap_or_default();
+                this.previews.insert(id, Some(found));
+                // There is room for the next one now.
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// What the search found, each with a drawing of how it looks
     fn online(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let results: Vec<AnyElement> = match &self.online {
             None => Vec::new(),
@@ -409,46 +453,141 @@ impl Prefs {
             Some(Ok(found)) if found.is_empty() => {
                 vec![div().text_color(ui.muted).child("Nothing found").into_any_element()]
             }
-            Some(Ok(found)) => found
-                .iter()
-                .enumerate()
-                .map(|(at, theme)| {
-                    let title = theme.title.clone().unwrap_or_else(|| theme.name.clone());
-                    let busy = self.installing.as_ref() == Some(&title);
-                    let about = format!("{}, {} downloads", theme.namespace, text::count(theme.downloads as usize));
-                    let (online, name) = (theme.clone(), title.clone());
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .py_1p5()
-                        .border_b_1()
-                        .border_color(ui.border)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().flex().gap_2().child(title).child(div().text_color(ui.muted).child(about)))
-                                .children(
-                                    theme
-                                        .description
-                                        .clone()
-                                        .map(|d| div().truncate().text_size(ui.small()).text_color(ui.muted).child(d)),
-                                ),
-                        )
-                        .child(button(("install", at), if busy { "Adding…" } else { "Add" }, Look::Plain, ui).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                if this.installing.is_none() {
-                                    let online = online.clone();
-                                    this.install(name.clone(), off(move || online.install()), cx);
-                                }
-                            }),
-                        ))
-                        .into_any_element()
-                })
-                .collect(),
+            Some(Ok(found)) => found.iter().enumerate().map(|(at, one)| self.online_card(at, one, ui, cx)).collect(),
         };
-        div().flex().flex_col().children(results)
+        div().flex().flex_wrap().gap_3().children(results)
+    }
+
+    fn online_card(&self, at: usize, online: &Online, ui: &Rc<Ui>, cx: &mut Context<Self>) -> AnyElement {
+        let id = online.id();
+        let title = online.title.clone().unwrap_or_else(|| online.name.clone());
+        let previews = self.previews.get(&id).and_then(|p| p.as_deref());
+        let shown = self.shown.get(&id).copied().unwrap_or(0);
+        let preview = previews.and_then(|p| p.get(shown).or(p.first()));
+        let words = match (self.previews.get(&id), preview) {
+            (_, Some(_)) => "",
+            _ if self.colourless.contains(&id) => "Only icons, no colours",
+            (Some(Some(_)), None) => "No picture of this one",
+            _ => "Looking…",
+        };
+        let blank = || {
+            let back = div().h(px(64.)).flex().items_center().justify_center().bg(ui.muted.opacity(0.1));
+            back.text_size(ui.small()).text_color(ui.muted).child(words).into_any_element()
+        };
+        // Its colours are only asked for once it is in sight.
+        let (view, wanted) = (cx.entity(), online.clone());
+        let known = self.previews.contains_key(&id);
+        let sight = canvas(
+            move |bounds, window, cx| {
+                if !known && window.content_mask().bounds.intersects(&bounds) {
+                    view.update(cx, |this, cx| this.preview(&wanted, cx));
+                }
+            },
+            |_, _, _, _| {},
+        );
+        // The themes in it, to look at each
+        let some = previews.filter(|p| p.len() > 1).unwrap_or_default();
+        let dots = some.iter().enumerate().map(|(n, one)| {
+            let (c, id) = (&one.theme.colors, id.clone());
+            div()
+                .id(("preview", n))
+                .role(Role::Button)
+                .aria_label(one.name.clone())
+                .tooltip(tip(one.name.clone()))
+                .size(ui.px(18.))
+                .rounded_full()
+                .border_2()
+                .border_color(if n == shown { ui.accent } else { ui.border })
+                .bg(hue(c.background))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().size(ui.px(7.)).rounded_full().bg(hue(c.accent)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.shown.insert(id.clone(), n);
+                    cx.notify();
+                }))
+        });
+        let name = preview.map_or(title.clone(), |p| p.name.clone());
+        let here = preview.and_then(|p| yonder(cx).themes.iter().find(|c| c.name == p.name).cloned());
+        let busy = self.installing.as_ref() == Some(&title);
+        let (about, downloads) = (online.namespace.clone(), text::count(online.downloads as usize));
+        let (wanted, heading, description) = (online.clone(), title.clone(), online.description.clone());
+        let add = button(
+            ("install", at),
+            match (busy, here.is_some()) {
+                (true, _) => "Adding…",
+                (_, true) => "Use",
+                _ => "Add",
+            },
+            Look::Plain,
+            ui,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(here) = &here {
+                return Self::use_theme(here, cx);
+            }
+            if this.installing.is_none() {
+                let (online, name) = (wanted.clone(), Some(name.clone()));
+                this.install(heading.clone(), name, off(move || online.install()), cx);
+            }
+        }));
+        let add = (!self.colourless.contains(&id)).then_some(add);
+        div()
+            .id(("online", at))
+            .seen(&format!("online-{at}"))
+            .w(ui.px(214.))
+            .flex()
+            .flex_col()
+            .rounded(ui.radius)
+            .overflow_hidden()
+            .border_1()
+            .border_color(ui.border)
+            .child(div().absolute().size_full().child(sight.size_full()))
+            .child(preview.map_or_else(blank, |p| sample(&p.theme)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_2()
+                    .py_1p5()
+                    .child(
+                        div()
+                            .id("title")
+                            .truncate()
+                            .child(title)
+                            .when_some(description, |d, about| d.tooltip(tip(about))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .text_size(ui.small())
+                            .text_color(ui.muted)
+                            .child(div().flex_1().min_w_0().truncate().child(about))
+                            .child(div().flex_none().child(format!("{downloads} downloads"))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .h(ui.px(30.))
+                            .children(dots)
+                            .child(div().flex_1())
+                            .children(add),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// For the tour, which never asks the registry
+    #[cfg(feature = "tour")]
+    pub fn show_made_up(&mut self, found: Vec<(Online, Vec<Preview>)>, cx: &mut Context<Self>) {
+        self.previews = found.iter().map(|(o, p)| (o.id(), Some(p.clone()))).collect();
+        self.online = Some(Ok(found.into_iter().map(|f| f.0).collect()));
+        cx.notify();
     }
 
     fn pick_color(&mut self, name: &'static str, cx: &mut Context<Self>) {
@@ -651,11 +790,19 @@ impl Prefs {
                 ui,
             ),
             line(
+                if cfg!(target_os = "macos") { "Keys while Cmd is held" } else { "Keys while Ctrl is held" },
+                "Shows them next to tabs and tools after a moment.",
+                on_off("key-hints", s.look.key_hints, |s, v| s.look.key_hints = v, ui),
+                ui,
+            ),
+            line(
                 "Movement",
                 if cfg!(target_os = "macos") { "None if the Mac is set to reduce motion." } else { "" },
                 motion,
                 ui,
             ),
+            title("Sidebar", ui),
+            self.sidebar(ui, cx),
             title("Theme", ui),
             div()
                 .flex()
@@ -714,10 +861,119 @@ impl Prefs {
         ]
     }
 
+    /// The parts of the sidebar, to hide or move each
+    fn sidebar(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> AnyElement {
+        let sidebar = &yonder(cx).settings.sidebar;
+        let parts = sidebar.parts();
+        let last = parts.len() - 1;
+        let rows = parts.into_iter().enumerate().map(|(at, part)| {
+            let shown = !sidebar.hidden.contains(&part);
+            let shift = |id: &'static str, which, name: &'static str, by: isize, can: bool| {
+                tool((id, at), which, false, ui)
+                    .aria_label(format!("{name}: {}", part.label()))
+                    .tooltip(tip(name))
+                    .when(!can, |d| d.opacity(0.3))
+                    .on_click(move |_, _, cx| change_settings(|s| s.sidebar.shift(part, by), cx))
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .h(ui.px(32.))
+                .border_b_1()
+                .border_color(ui.border)
+                .child(div().flex_1().when(!shown, |d| d.text_color(ui.muted)).child(part.label()))
+                .child(shift("part-up", Icon::up, "Move up", -1, at > 0))
+                .child(shift("part-down", Icon::down, "Move down", 1, at < last))
+                .child(
+                    switch(("part", at), shown, part.label(), ui)
+                        .seen(&format!("part-{at}"))
+                        .on_click(move |_, _, cx| change_settings(|s| s.sidebar.hide(part, shown), cx)),
+                )
+        });
+        div().flex().flex_col().children(rows.collect::<Vec<_>>()).into_any_element()
+    }
+
+    /// Everything elsewhere, in its groups, to show, hide or turn off each
+    fn fleet(&self, ui: &Rc<Ui>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Way {
+            Shown,
+            Hidden,
+            Off,
+        }
+        let y = yonder(cx);
+        let all = y.far();
+        if all.is_empty() {
+            return Vec::new();
+        }
+        let servers = &y.settings.servers;
+        let mut rows = vec![
+            title("All of them", ui),
+            note(
+                "What is hidden stays out of the sidebar, but can be opened. Yonder doesn't connect to what is turned off. In the sidebar, servers can be dragged into groups.",
+                ui,
+            ),
+            div()
+                .flex()
+                .gap_2()
+                .py_2()
+                .child(
+                    button("show-overview", "See what they do", Look::Plain, ui)
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::commands::Overview), cx)),
+                )
+                .child(
+                    button("new-group", "New group…", Look::Plain, ui)
+                        .on_click(|_, window, cx| crate::servers::new_group(None, window, cx)),
+                )
+                .into_any_element(),
+        ];
+        for (at, far) in all.into_iter().enumerate() {
+            let source = far.place.source.clone();
+            let now = match (servers.is_off(&source), servers.is_hidden(&source)) {
+                (true, _) => Way::Off,
+                (_, true) => Way::Hidden,
+                _ => Way::Shown,
+            };
+            let what = source.clone();
+            let way = segments(
+                "ways",
+                now,
+                &[(Way::Shown, "Shown"), (Way::Hidden, "Hidden"), (Way::Off, "Off")],
+                ui,
+                move |way, _, cx| {
+                    change_settings(
+                        |s| {
+                            s.servers.hide(&what, way == Way::Hidden);
+                            s.servers.turn_off(&what, way == Way::Off);
+                        },
+                        cx,
+                    )
+                },
+            );
+            // Each has buttons of the same names, so each gets a name of its own.
+            let way = div().id(("way", at)).seen(&format!("way-{}", source.label())).child(way);
+            let group = servers.group_of(&source).map(str::to_string);
+            let what = source.clone();
+            let group = button(("group", at), group.unwrap_or_else(|| "No group".into()), Look::Plain, ui).on_click(
+                move |e, window, cx| {
+                    let items = crate::servers::groups_for(&what, cx);
+                    crate::menu::open(e.position(), items, window, cx)
+                },
+            );
+            let about = Some(far.about).filter(|a| *a != source.label()).unwrap_or_default();
+            rows.push(line(&source.label(), &about, div().flex().items_center().gap_2().child(group).child(way), ui));
+        }
+        rows
+    }
+
     // ---- Files and servers
 
     fn files(&self, ui: &Rc<Ui>, _: &mut Context<Self>, s: &Settings) -> Vec<AnyElement> {
         let f = &s.files;
+        let amounts = [(2_000, "2,000"), (10_000, "10,000"), (50_000, "50,000"), (200_000, "200,000")];
+        let large =
+            segments("large", f.large_items, &amounts, ui, |v, _, cx| change_settings(|s| s.files.large_items = v, cx));
         let mut rows = vec![
             line(
                 "Show hidden files",
@@ -753,6 +1009,21 @@ impl Prefs {
                 "Ask before using the trash",
                 "Deleting for good always asks.",
                 on_off("confirm", f.confirm_trash, |s, v| s.files.confirm_trash = v, ui),
+                ui,
+            ),
+            line(
+                "Ask before copying very much",
+                "So that a slip of the finger doesn't copy a hundred thousand files. Counts for duplicating, pasting and dropping.",
+                on_off("ask-large", f.ask_before_large, |s, v| s.files.ask_before_large = v, ui),
+                ui,
+            ),
+            line(
+                "Very much is more items than",
+                &format!(
+                    "Or more than {} GB, unless a copy takes no room, as on one and the same Mac disk.",
+                    f.large_gb
+                ),
+                large,
                 ui,
             ),
             line(
@@ -1052,6 +1323,7 @@ impl Prefs {
                 .on_click(|_, window, cx| crate::accounts::NewStorage::open(window, cx)),
             ui,
         ));
+        rows.extend(self.fleet(ui, cx));
         rows.push(title("Read-only", ui));
         rows.push(note(
             "On these, Yonder changes nothing: no copying to them, no renaming, no deleting, and none of your own commands. Right-click a server in the sidebar to add or remove it.",

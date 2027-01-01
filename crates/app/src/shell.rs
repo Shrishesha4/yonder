@@ -9,6 +9,7 @@ use crate::icons::{Icon, icon};
 use crate::jobs::{self, Jobs};
 use crate::look::{self, Quick, Way, way};
 use crate::menu::Menu;
+use crate::overview::{Level, Overview as Board};
 use crate::palette::{self, Mode, Palette};
 use crate::pane::{Pane, PaneEvent};
 use crate::prefs::{Prefs, Section};
@@ -17,7 +18,7 @@ use crate::sidebar::Sidebar;
 use crate::state::{self, Asking, Tone, Yonder, change_places, change_settings, change_state, dismiss, toast, yonder};
 use crate::style::{Ui, ui};
 use crate::system;
-use crate::widgets::{Look, bar, button, command_tool, scrollbar, tool};
+use crate::widgets::{Hints, Look, bar, button, command_tool, scrollbar, tool};
 use gpui::{prelude::*, *};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -38,6 +39,10 @@ pub struct Shell {
     pub dialogs: VecDeque<Entity<Dialog>>,
     pub palette: Option<Entity<Palette>>,
     pub prefs: Option<Entity<Prefs>>,
+    /// All servers, and a closer look at one
+    pub overview: Option<Entity<Board>>,
+    /// Waits a moment before the keys are shown
+    hinting: Option<Task<()>>,
     /// Quick look in the middle
     pub quick: Option<Entity<Quick>>,
     /// One of the larger tools
@@ -73,6 +78,12 @@ impl Shell {
         let subscriptions = vec![
             cx.observe(&jobs, |_, _, cx| cx.notify()),
             cx.observe_window_appearance(window, |_, _, cx| state::restyle(cx)),
+            cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+                // Letting go of a key isn't told to a window in the background.
+                if !window.is_window_active() {
+                    this.hint(Modifiers::default(), window, cx);
+                }
+            }),
             cx.observe_window_bounds(window, |_, window, cx| {
                 if let WindowBounds::Windowed(b) = window.window_bounds() {
                     let at = [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f32::from);
@@ -90,6 +101,8 @@ impl Shell {
             dialogs: VecDeque::new(),
             palette: None,
             prefs: None,
+            overview: None,
+            hinting: None,
             quick: None,
             sheet: None,
             contents: None,
@@ -207,7 +220,7 @@ impl Shell {
     pub fn go(place: Location, in_tab: bool, window: &mut Window, cx: &mut App) {
         let Some(shell) = Shell::of(window) else { return };
         shell.update(cx, |shell, cx| {
-            shell.prefs = None;
+            (shell.prefs, shell.overview) = (None, None);
             if in_tab {
                 shell.open_tab(place, true, window, cx);
             } else {
@@ -330,15 +343,84 @@ impl Shell {
             self.focus_prefs(window, cx);
         } else if let Some(sheet) = &self.sheet {
             window.focus(&sheet.focus.clone(), cx);
+        } else if let Some(overview) = &self.overview {
+            window.focus(&overview.focus_handle(cx), cx);
         } else {
             self.focus_files(window, cx);
         }
     }
 
+    /// Shows the keys next to what they do once Cmd or Ctrl was held for a moment, and nothing else with it.
+    fn hint(&mut self, held: Modifiers, window: &mut Window, cx: &mut Context<Self>) {
+        const PATIENCE: Duration = Duration::from_millis(450);
+        let main = |m: Modifiers| if cfg!(target_os = "macos") { m.platform } else { m.control };
+        let shown = cx.try_global::<Hints>().is_some_and(|h| h.0);
+        if !main(held) {
+            self.hinting = None;
+            if shown {
+                cx.set_global(Hints(false));
+                window.refresh();
+            }
+            return;
+        }
+        if shown {
+            return;
+        }
+        // With another one, it is the start of a shortcut that the person knows.
+        let alone = held.number_of_modifiers() == 1 && yonder(cx).settings.look.key_hints;
+        self.hinting = alone.then(|| {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(PATIENCE).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.hinting = None;
+                    if main(window.modifiers()) {
+                        cx.set_global(Hints(true));
+                        window.refresh();
+                    }
+                });
+            })
+        });
+    }
+
+    /// Shows all servers, or the files again.
+    fn toggle_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leaving(window, cx, |shell, window, cx| {
+            if shell.overview.is_some() && shell.prefs.is_none() {
+                return shell.close_overview(window, cx);
+            }
+            (shell.palette, shell.prefs, shell.quick, shell.sheet) = (None, None, None, None);
+            if shell.overview.is_none() {
+                shell.overview = Some(cx.new(|cx| Board::new(window, cx)));
+            }
+            shell.refocus(window, cx);
+            cx.notify();
+        });
+    }
+
+    /// Shows how one server is doing.
+    pub fn look_at(source: Source, window: &mut Window, cx: &mut App) {
+        let Some(shell) = Shell::of(window) else { return };
+        shell.update(cx, |shell, cx| {
+            if shell.overview.is_none() || shell.prefs.is_some() {
+                shell.toggle_overview(window, cx);
+            }
+            // Not if something unsaved is in the way
+            if let Some(overview) = shell.overview.clone() {
+                overview.update(cx, |o, cx| o.enter(Level::One(source), Point::default(), cx));
+            }
+        });
+    }
+
+    pub fn close_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overview = None;
+        self.refocus(window, cx);
+        cx.notify();
+    }
+
     pub fn show_view(view: View, window: &mut Window, cx: &mut App) {
         let Some(shell) = Shell::of(window) else { return };
         shell.update(cx, |shell, cx| {
-            shell.prefs = None;
+            (shell.prefs, shell.overview) = (None, None);
             shell.folder(cx).update(cx, |f, cx| f.show_view(&view, cx));
             shell.focus_files(window, cx);
         });
@@ -452,11 +534,16 @@ impl Shell {
             self.close_palette(window, cx);
         } else if self.prefs.is_some() {
             self.prefs = None;
-            self.focus_files(window, cx);
+            self.refocus(window, cx);
         } else if self.quick.is_some() {
             self.quick = None;
         } else if self.sheet.is_some() {
             self.close_sheet(window, cx);
+        } else if let Some(overview) = self.overview.clone() {
+            // Out of one server first, and then out of all of them
+            if !overview.update(cx, |o, cx| o.back(cx)) {
+                self.close_overview(window, cx);
+            }
         } else if folder.read(cx).renaming.is_some() {
             folder.update(cx, |f, cx| f.finish_renaming(None, window, cx));
         } else if self.transfers {
@@ -543,7 +630,7 @@ impl Shell {
             return toast(Tone::Plain, "Split the window first, to have another half", None, cx);
         };
         let (items, into) = (self.folder(cx).read(cx).chosen_places(), other.read(cx).place().clone());
-        jobs::start(Order::new(action, items, Some(into)), cx);
+        jobs::start_asking(Order::new(action, items, Some(into)), cx);
     }
 
     // ---- The larger tools
@@ -719,6 +806,7 @@ impl Shell {
         let covered = !self.dialogs.is_empty()
             || self.palette.is_some()
             || self.prefs.is_some()
+            || self.overview.is_some()
             || self.quick.is_some()
             || self.sheet.is_some();
         if covered {
@@ -1135,6 +1223,12 @@ impl Render for Shell {
                             if split { d.flex_basis(relative(share)).flex_grow_1().flex_shrink_1() } else { d.flex_1() }
                         })
                         .when(split && at != lead, |d| d.opacity(0.8))
+                        // Whoever works with the files wants to copy them, and not what was selected beside them.
+                        .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                            if let Some(dock) = this.dock.clone() {
+                                dock.update(cx, |d, cx| d.select_none(cx));
+                            }
+                        }))
                         .child(pane.clone())
                         .into_any_element();
                     edge.into_iter().chain([half])
@@ -1172,6 +1266,10 @@ impl Render for Shell {
         });
         let palette = self.palette.clone().map(|p| self.over("palette-in", true, p.into_any_element(), &ui));
         let dialog = self.dialogs.front().cloned().map(|d| self.over("dialog-in", false, d.into_any_element(), &ui));
+        let overview = self.overview.clone().map(|o| {
+            let whole = div().absolute().top_0().left_0().size_full().bg(ui.background).occlude();
+            whole.when(mac && hidden, |d| d.pt(px(26.))).child(o)
+        });
         let prefs = self.prefs.clone().map(|p| {
             div().absolute().top_0().left_0().size_full().bg(ui.background).occlude().child(p).with_animation(
                 "prefs-in",
@@ -1190,10 +1288,16 @@ impl Render for Shell {
             .when(mac && hidden, |d| d.pt(px(26.)))
             .children(panes)
             .children(dock)
+            .children(overview)
             .children(prefs);
         div()
             .id("yonder")
             .key_context("Yonder")
+            .on_modifiers_changed(
+                cx.listener(|this, e: &ModifiersChangedEvent, window, cx| this.hint(e.modifiers, window, cx)),
+            )
+            .capture_key_down(cx.listener(|this, _, _, _| this.hinting = None))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.hinting = None))
             .relative()
             .flex()
             .size_full()
@@ -1221,9 +1325,13 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &NewFile, window, cx| this.act_on_folder(cx, |f, cx| f.make(false, window, cx))),
             )
-            .on_action(
-                cx.listener(|this, _: &Copy, _, cx| system::copy(this.folder(cx).read(cx).chosen_places(), false, cx)),
-            )
+            .on_action(cx.listener(|this, _: &Copy, _, cx| {
+                // Text that is selected in what is looked at, and otherwise the files
+                let looked = this.quick.clone().or_else(|| this.dock.clone());
+                if !looked.is_some_and(|q| q.update(cx, |q, cx| q.copy(cx))) {
+                    system::copy(this.folder(cx).read(cx).chosen_places(), false, cx);
+                }
+            }))
             .on_action(
                 cx.listener(|this, _: &Cut, _, cx| system::copy(this.folder(cx).read(cx).chosen_places(), true, cx)),
             )
@@ -1240,7 +1348,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Duplicate, _, cx| {
                 let folder = this.folder(cx);
                 let (items, into) = (folder.read(cx).chosen_places(), folder.read(cx).place().clone());
-                jobs::start(Order::new(Work::Copy, items, Some(into)), cx);
+                jobs::start_asking(Order::new(Work::Copy, items, Some(into)), cx);
             }))
             .on_action(cx.listener(|this, _: &CopyPath, _, cx| {
                 let folder = this.folder(cx).read(cx);
@@ -1326,6 +1434,7 @@ impl Render for Shell {
                 let hidden = this.folder(cx).read(cx).hidden;
                 crate::twins::open(this.folder_meant(cx), hidden, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &Overview, window, cx| this.toggle_overview(window, cx)))
             .on_action(cx.listener(|this, _: &OwnCommands, window, cx| this.open_prefs(Section::Commands, window, cx)))
             .on_action(cx.listener(|_, _: &AddStorage, window, cx| crate::accounts::NewStorage::open(window, cx)))
             .on_action(cx.listener(|_, _: &Welcome, window, cx| crate::welcome::open(window, cx)))
@@ -1438,6 +1547,11 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &PreviousTab, window, cx| {
                 this.pane().clone().update(cx, |p, cx| p.cycle(-1, window, cx))
             }))
+            .on_action(|e: &TurnOn, window, cx| {
+                crate::servers::turn_off(&e.0.source, false, cx);
+                let place = e.0.clone();
+                window.defer(cx, move |window, cx| Shell::go(place, false, window, cx));
+            })
             .on_action(cx.listener(|this, tab: &ToTab, window, cx| {
                 this.pane().clone().update(cx, |p, cx| p.show(tab.0, window, cx))
             }))

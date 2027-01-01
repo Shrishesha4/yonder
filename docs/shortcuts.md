@@ -96,6 +96,7 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Compare two folders | <kbd>Cmd+Shift+C</kbd> | <kbd>Ctrl+Shift+C</kbd> | `compare` |
 | See what fills this folder | <kbd>Cmd+Shift+M</kbd> | <kbd>Ctrl+Shift+M</kbd> | `disk_map` |
 | Find duplicates below this folder | <kbd>Cmd+Shift+U</kbd> | <kbd>Ctrl+Shift+U</kbd> | `duplicates` |
+| Servers and what they do | <kbd>Cmd+Shift+O</kbd> | <kbd>Ctrl+Shift+O</kbd> | `overview` |
 | Friends and sharing | <kbd>Cmd+Option+S</kbd> | <kbd>Ctrl+Alt+S</kbd> | `friends` |
 | Your own commands |  |  | `own_commands` |
 
@@ -150,7 +151,8 @@ or in the [settings file](settings.md#shortcuts) with the name in the last colum
 | Page down | <kbd>Page Down</kbd> | <kbd>Page Down</kbd> | `page_down` |
 | Add to the selection and go on | <kbd>Ctrl+Space</kbd> | <kbd>Ctrl+Space</kbd> <kbd>Insert</kbd> | `mark` |
 
-<kbd>Cmd+1</kbd> to <kbd>Cmd+9</kbd>, or with <kbd>Ctrl</kbd>, go to that tab. Typing letters in the list jumps to the first name that
+<kbd>Cmd+1</kbd> to <kbd>Cmd+9</kbd>, or with <kbd>Alt</kbd> on Windows and Linux, go to that tab. Hold <kbd>Cmd</kbd> or <kbd>Ctrl</kbd> for a moment
+to see the keys next to what they do. Typing letters in the list jumps to the first name that
 starts with them.
 
 ## Vim keys

@@ -1,5 +1,24 @@
 # Changes
 
+## 0.5.0-alpha.1 (2027-01-01)
+
+See what all of your servers do, copy text out of anything, and less work for the battery.
+
+- All servers on a board without edges: click “Servers” in the sidebar, or press <kbd>Cmd+Shift+O</kbd> or <kbd>Ctrl+Shift+O</kbd>.
+  Cards say which ones are connected, answer, or don't. A click shows processor, memory, graphics, disks, network, processes and
+  containers, and a click on a container shows its state, ports and log. Your own computer is there too
+- Servers can be put into groups, hidden, or turned off. The parts of the sidebar can be moved, folded and hidden
+- Text can be selected and copied in quick look, in the preview and beside the editor: PDFs, Markdown, web pages, Word and PowerPoint
+  files, notebooks and tables
+- Deleting a huge folder, such as `node_modules`, takes it away at once. The rest happens in the background
+- Yonder asks before it copies very much, such as after <kbd>Cmd+D</kbd> on a large project, and says what makes it so large.
+  Settings → Files turns that off, or sets how much is too much
+- Hold <kbd>Cmd</kbd> or <kbd>Ctrl</kbd> for a moment to see the keys of tabs and tools
+- Themes on Open VSX show how they look before you add them
+- Fixed: with the index on, folders that change all the time were read again and again, which used the battery. On the Mac where
+  this was found, Yonder in the background went from half a processor core to less than 1 % of one
+- Fixed: the corners of quick look were square and white with some files
+
 ## 0.4.0-alpha.1 (2026-12-31)
 
 More ways to look at a folder, pages as they are meant to look, an index, and a relay server for everybody or of your own.

@@ -329,6 +329,18 @@ impl Grid {
         Some((a.0.min(b.0)..a.0.max(b.0) + 1, a.1.min(b.1)..a.1.max(b.1) + 1))
     }
 
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let (rows, columns) = self.size();
+        self.selected = (rows > 0 && columns > 0).then(|| [(0, 0), (rows - 1, columns - 1)]);
+        cx.notify();
+    }
+
+    pub fn select_none(&mut self, cx: &mut Context<Self>) {
+        if self.selected.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// Copies what is selected, or the whole row or table if nothing is.
     pub fn copy(&self, cx: &mut Context<Self>) {
         let Some((rows, columns)) = self.range() else { return };
